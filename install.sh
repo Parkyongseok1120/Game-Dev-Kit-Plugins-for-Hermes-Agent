@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Hermes Game Dev-Kit Plugins Installer (macOS / Linux)
 # One-liner:
-#   curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.sh | bash
 # Options:
 #   --plugins calculator,fresh-facts,dev-kit[,unreal-autoindex]
 #   --hermes-home PATH   --repo OWNER/REPO   --ref BRANCH_OR_TAG   --restart yes|no   --quiet
 set -euo pipefail
 
-REPO="${HERMES_PLUGINS_REPO:-Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins}"
+REPO="${HERMES_PLUGINS_REPO:-Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent}"
 REF="${HERMES_PLUGINS_REF:-main}"
 HERMES_HOME_ARG="${HERMES_HOME:-$HOME/.hermes}"
 PLUGINS_ARG="${HERMES_PLUGINS_SELECT:-calculator,fresh-facts,dev-kit}"
@@ -30,6 +30,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 CFG="$HERMES_HOME_ARG/config.yaml"
+# hermes must act on the same home as this script, not on the default one
+export HERMES_HOME="$HERMES_HOME_ARG"
 HERMES_BIN="$(command -v hermes || true)"
 if [[ -z "$HERMES_BIN" && -x "$HERMES_HOME_ARG/bin/hermes" ]]; then
   HERMES_BIN="$HERMES_HOME_ARG/bin/hermes"
@@ -55,7 +57,7 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
 fi
 
 TMP_DIR=""
-cleanup() { [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]] && rm -rf "$TMP_DIR"; }
+cleanup() { if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then rm -rf "$TMP_DIR"; fi; }
 trap cleanup EXIT
 
 if [[ -n "$SCRIPT_DIR" && -d "$SCRIPT_DIR/plugins" ]]; then
@@ -121,11 +123,11 @@ done
 
 for p in "${SELECTED[@]}"; do
   [[ -z "$p" ]] && continue
-  "$HERMES_BIN" plugins enable "$p" || true
+  "$HERMES_BIN" plugins enable "$p" </dev/null || true
 done
 
 if [[ "$RESTART" == "yes" ]]; then
-  "$HERMES_BIN" gateway restart || echo "Note: restart Hermes gateway manually to apply plugins."
+  "$HERMES_BIN" gateway restart </dev/null || echo "Note: restart Hermes gateway manually to apply plugins."
 else
   echo "Done! Restart Hermes gateway ('hermes gateway restart') to load the new plugins."
 fi

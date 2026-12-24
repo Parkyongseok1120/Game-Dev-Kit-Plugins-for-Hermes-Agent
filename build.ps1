@@ -19,10 +19,6 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $pkg = Join-Path $root "plugins"
 $skillsPkg = Join-Path $root "skills"
 
-# Keep root install.ps1 / uninstall.ps1 in sync with installer\
-Copy-Item (Join-Path $root "installer\install.ps1") (Join-Path $root "install.ps1") -Force
-Copy-Item (Join-Path $root "installer\uninstall.ps1") (Join-Path $root "uninstall.ps1") -Force
-
 if (-not $FromRepo) {
     $hh = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:LOCALAPPDATA "hermes" }
     if (-not $From) { $From = Join-Path $hh "plugins" }

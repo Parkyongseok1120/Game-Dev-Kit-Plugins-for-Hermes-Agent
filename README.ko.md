@@ -2,9 +2,13 @@
 
 [English README](README.md)
 
-[Hermes Agent](https://github.com/NousResearch/hermes-agent)에서 일반 소프트웨어 및 게임(언리얼 포함) 개발 작업을 안정적으로 돌리기 위한 플러그인 4종·스킬 3종 번들입니다. 로컬 30B급 모델(`Muse-Glimmer-1.5-30B`, `Qwen` 등)로 코딩할 때 자주 생기는 생략 덮어쓰기·게임 에셋 손상·긴 빌드 로그 폭주를 스크립트로 보완합니다.
+[Hermes Agent](https://github.com/NousResearch/hermes-agent)에서 일반 소프트웨어 및 게임(언리얼 포함) 개발 작업을 안정적으로 돌리기 위한 플러그인 4종·스킬 3종 묶음입니다. 로컬 30B급 모델(`Muse-Glimmer-1.5-30B`, `Qwen` 등)로 코딩할 때 자주 생기는 생략 덮어쓰기·게임 에셋 손상·긴 빌드 로그 폭주를 스크립트로 보완합니다.
 
 Hermes 코어가 이미 제공하는 기능(파일 체크포인트 `/rollback`·`/undo`, 위험 터미널 명령 승인, `.py`/`.json`/`.yaml`/`.toml`/LSP 기본 린트)과는 겹치지 않게 설계했고, 언리얼을 쓰지 않는 경우 `calculator`, `fresh-facts`, `dev-kit`만 골라 설치할 수 있습니다.
+
+**Windows 내려받기:** [설치 프로그램](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases/latest/download/HermesPluginsSetup.exe) · [제거 프로그램](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases/latest/download/HermesPluginsUninstall.exe) · [모든 버전](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases)
+
+![설치 프로그램: 인트로, 플러그인 선택, 완료 화면](docs/images/installer-ko.png)
 
 ---
 
@@ -23,23 +27,35 @@ Hermes 코어가 이미 제공하는 기능(파일 체크포인트 `/rollback`·
 
 ## 빠른 설치
 
-### Windows — PowerShell 한 줄 설치 (권장, SmartScreen 경고 없음)
-```powershell
-irm https://raw.githubusercontent.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/main/install.ps1 | iex
-```
-실행하면 짧은 인트로(약 6초, 클릭하거나 아무 키나 누르면 건너뜀) 뒤에 설치 화면이 열립니다. 플러그인마다 새로 설치인지 업데이트인지 보여 주고, 설치 단계와 결과, 사용 예시까지 한 창에서 안내합니다. 인트로 없이 열려면 `-NoIntro`를 붙입니다. 화면 언어는 Windows 언어를 따르며(한국어가 아니면 영어) 창 위쪽 버튼이나 `-Lang ko`, `-Lang en`으로 바꿀 수 있습니다. 한 줄 설치에서는 먼저 `$env:HERMES_PLUGINS_LANG="en"`을 실행합니다. Windows에서 애니메이션 효과를 꺼 두었다면 인트로는 나오지 않습니다.
+먼저 Hermes Agent를 설치하고 한 번 실행해 두세요.
 
-언리얼을 제외하고 CLI로 바로 설치하려면:
+### Windows — 설치 프로그램
+1. [HermesPluginsSetup.exe](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases/latest/download/HermesPluginsSetup.exe)를 내려받아 실행합니다. 필요한 파일이 모두 들어 있어 오프라인에서도 설치됩니다.
+2. 설치할 플러그인을 고르고 **설치하기**를 누릅니다. 새로 설치인지 업데이트인지 플러그인마다 표시됩니다.
+
+코드 서명을 하지 않아 Windows SmartScreen 경고가 뜰 수 있습니다. **추가 정보 → 실행**을 누르거나 아래 한 줄 설치를 쓰세요. 파일이 원본인지는 릴리즈의 `SHA256SUMS.txt`와 비교해 확인할 수 있습니다.
+
+### Windows — PowerShell 한 줄 설치
 ```powershell
-$env:HERMES_PLUGINS_SELECT="calculator,fresh-facts,dev-kit"; irm https://raw.githubusercontent.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.ps1 | iex
 ```
-오프라인 실행 파일이 필요하면 [GitHub Releases](https://github.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/releases)에서 `HermesPluginsSetup.exe`를 내려받아 실행합니다.
+같은 설치 화면이 열리고, 최신 파일을 GitHub에서 받습니다. 화면 없이 원하는 플러그인만 설치하려면:
+```powershell
+$env:HERMES_PLUGINS_SELECT="calculator,fresh-facts,dev-kit"; irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.ps1 | iex
+```
+
+**언어:** 한국어 Windows에서는 한국어, 그 밖에는 영어로 열립니다. 창 위쪽 버튼으로 바꾸거나 `-Lang ko|en`, 한 줄 설치에서는 `$env:HERMES_PLUGINS_LANG="en"`으로 지정합니다.
+
+**인트로:** 약 6초이고, 클릭하거나 아무 키나 누르면 건너뜁니다. `-NoIntro`를 붙이거나 Windows 애니메이션 효과를 꺼 두면 나오지 않습니다.
 
 ### macOS / Linux
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.sh | bash
 ```
-기본값으로 `calculator`, `fresh-facts`, `dev-kit`을 설치합니다. (`unreal-autoindex`까지 포함하려면 `--plugins all`)
+`calculator`, `fresh-facts`, `dev-kit`을 설치합니다. `unreal-autoindex`까지 넣으려면:
+```bash
+curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.sh | bash -s -- --plugins all
+```
 
 ### 저장소 클론 후 로컬 설치
 ```powershell
@@ -83,13 +99,13 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
 
 ## 제거
 
+Windows에서는 [HermesPluginsUninstall.exe](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases/latest/download/HermesPluginsUninstall.exe)를 실행하거나 한 줄 명령을 씁니다.
 ```powershell
-# Windows
-irm https://raw.githubusercontent.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/main/uninstall.ps1 | iex
+irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/uninstall.ps1 | iex
 ```
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/main/uninstall.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/uninstall.sh | bash
 ```
 제거해도 `~/.dev-kit` 기록과 `~/.evidence-first/indexes` 인덱스 파일은 지우지 않습니다.
 

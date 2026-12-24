@@ -1,6 +1,6 @@
 ﻿# Hermes Game Dev-Kit Plugins Installer (Windows)
 # Supports:
-#   1) One-liner: irm https://raw.githubusercontent.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/main/install.ps1 | iex
+#   1) One-liner: irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.ps1 | iex
 #   2) Local git clone: powershell -ExecutionPolicy Bypass -File install.ps1 [-Plugins calculator,dev-kit] [-Quiet]
 #   3) Offline SFX EXE: HermesPluginsSetup.exe (bundles install.ps1 + payload.zip)
 param(
@@ -22,7 +22,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$DefaultRepo = "Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins"
+$DefaultRepo = "Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent"
 if (-not $Repo) { $Repo = if ($env:HERMES_PLUGINS_REPO) { $env:HERMES_PLUGINS_REPO } else { $DefaultRepo } }
 if (-not $Ref)  { $Ref  = if ($env:HERMES_PLUGINS_REF)  { $env:HERMES_PLUGINS_REF }  else { "main" } }
 if (-not $Plugins.Count -and $env:HERMES_PLUGINS_SELECT) {
