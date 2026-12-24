@@ -72,6 +72,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
 ## Safety & Non-Overlap Design
 
 - **Built on Hermes native safety:** Use Hermes's built-in `checkpoints.enabled: true` (`/rollback`, `/undo`, `/diff session`), built-in dangerous command approval, and built-in `.py`/`.json`/`.yaml`/LSP linters. The Windows installer offers a one-click checkbox to enable Hermes's native checkpoints.
+- **Optional skill lock:** After a chat, Hermes may rewrite the skills it just used. To keep the four dev-kit skills (`bug-verdict`, `code-review`, `dev-plan`, `plan-preview`) as shipped, tick **Lock the dev-kit skills** in the installer, or pass `-LockSkills yes` (Windows) / `--lock-skills yes` (macOS / Linux). It is off by default; `no` unlocks, and leaving it out keeps the current state. It uses Hermes's own `hermes curator lock` / `unlock <skill>`. While locked, the agent cannot change them even when asked; your own edits and reinstalls still work.
 - **Zero repository pollution:** `dev-kit` stores all logs and handoff notes under `~/.dev-kit` (`DEVKIT_HOME`), never inside your git repositories.
 - **Read-only Unreal MCP:** `unreal-autoindex` keeps `ALLOW_WRITE=0`, `ALLOW_COMMANDS=0`, `ALLOW_UNREAL_BUILD=0`, never launches Unreal Editor, and never overwrites a user-configured `unreal-rag` entry.
 - **Automatic backups:** Install and uninstall back up `config.yaml`, `SOUL.md`, and replaced plugins/skills under `<HERMES_HOME>/backups/`.

@@ -85,6 +85,14 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
   - `quicklint`: `on | off` (기본 `on` — `.uproject`/`.uplugin`, C++/C#/GDScript 괄호·매크로, `.ps1` 검사)
   - `lang`: `auto | ko | en` (기본 `auto` — OS 로케일 자동 감지)
 
+### 스킬 잠그기 (선택)
+
+Hermes는 대화가 끝나면 방금 쓴 스킬을 스스로 고칠 수 있습니다. dev-kit 스킬 4개(`bug-verdict`, `code-review`, `dev-plan`, `plan-preview`)를 그대로 두고 싶으면 설치 화면에서 **dev-kit 스킬 잠그기**를 켜세요. 기본은 꺼짐입니다.
+
+- 명령으로 설치할 때: Windows는 `-LockSkills yes`, macOS / Linux는 `--lock-skills yes` (`no`는 잠금 해제, 생략하면 지금 상태 유지)
+- Hermes 내장 기능인 `hermes curator lock`을 씁니다. 하나씩 바꾸려면 `hermes curator lock dev-plan`, `hermes curator unlock dev-plan`을 실행합니다.
+- 잠그면 AI에게 부탁해도 고치지 못합니다. 직접 편집하거나 다시 설치해 업데이트하는 것은 됩니다.
+
 파일 되돌리기는 Hermes 내장 `checkpoints.enabled: true`의 `/rollback`·`/undo`·`/diff session`을 사용합니다.
 
 ---

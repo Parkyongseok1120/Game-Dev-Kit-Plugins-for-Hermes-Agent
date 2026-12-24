@@ -9,6 +9,7 @@ param(
     [string[]]$Plugins = @(),
     [string]$AdminId = "",
     [ValidateSet("", "yes", "no")][string]$Checkpoints = "",
+    [ValidateSet("", "yes", "no")][string]$LockSkills = "",   # dev-kit 스킬 잠금. 비우면 지금 상태 유지
     [ValidateSet("", "yes", "no")][string]$Restart = "",
     [ValidateSet("", "yes", "no")][string]$BuildIndex = "",
     [string]$Repo = "",
@@ -68,6 +69,8 @@ $script:Lang = $Lang
 function Tx([string]$ko, [string]$en) { if ($script:Lang -eq "en") { $en } else { $ko } }
 function Pick($pair) { if ($script:Lang -eq "en") { $pair[1] } else { $pair[0] } }
 
+$KitVersion = "v0.4.0"   # 묶음 전체 버전 = 릴리즈 태그. 플러그인별 버전은 $PluginMeta
+
 $DevKitSkills = [ordered]@{
     "bug-verdict"  = @("SKILL.md", "scripts\verdict_facts.py")
     "code-review"  = @("SKILL.md", "scripts\review_facts.py")
@@ -117,6 +120,16 @@ function Test-CheckpointsAlreadyEnabled([string]$cfgFile) {
     } catch { return $false }
 }
 
+function Get-LockedSkills([string]$homeDir) {
+    # Hermes가 잠근 스킬 이름 (hermes curator lock). 기록이 없거나 못 읽으면 빈 목록
+    $f = Join-Path $homeDir "skills\.usage.json"
+    if (-not (Test-Path $f)) { return }
+    try {
+        $o = [IO.File]::ReadAllText($f) | ConvertFrom-Json
+        foreach ($p in $o.PSObject.Properties) { if ($p.Value.locked -eq $true) { $p.Name } }
+    } catch { }
+}
+
 # Shared installation engine (runs synchronously in CLI mode or inside a background Runspace in WPF mode)
 $InstallEngine = {
     param($Opts, $OnProgress, $OnLog)
@@ -131,6 +144,8 @@ $InstallEngine = {
     $selected   = @($Opts.Selected)
     $adminId    = [string]$Opts.AdminId
     $enableCp   = [bool]$Opts.EnableCheckpoints
+    $lockSkills = [string]$Opts.LockSkills
+    $lockedNow  = @($Opts.LockedSkills)
     $buildIdx   = [bool]$Opts.BuildIndex
     $restartGw  = [bool]$Opts.Restart
     $repo       = [string]$Opts.Repo
@@ -395,6 +410,28 @@ $InstallEngine = {
             }
         }
 
+        # Optional: lock (or unlock) the dev-kit skills with Hermes's own skill lock. Reinstalling still works: the
+        # lock stops the agent, not this installer.
+        if ($lockSkills -and ($selected -contains "dev-kit")) {
+            $want = ($lockSkills -eq "yes")
+            $todo = @($skillsMap.Keys | Where-Object { ($lockedNow -contains $_) -ne $want })
+            if ($todo.Count) {
+                Emit-Step 83 $(if ($want) { Tx "dev-kit 스킬 잠그는 중..." "Locking the dev-kit skills..." } else { Tx "dev-kit 스킬 잠금 푸는 중..." "Unlocking the dev-kit skills..." })
+            }
+            $lockFailed = @()
+            foreach ($s in $todo) {
+                $lk = Run-Hermes curator $(if ($want) { "lock" } else { "unlock" }) $s
+                if ($lk.Code -eq 0) { Emit-Log ($(if ($want) { "LOCK    skills/" } else { "UNLOCK  skills/" }) + $s) }
+                else { $lockFailed += $s; Emit-Log ("WARN    skills/" + $s + ": " + $lk.Out) }
+            }
+            if ($lockFailed.Count) {
+                $names = $lockFailed -join ", "
+                $result.Warnings += $(if ($want) { Tx "스킬을 잠그지 못했습니다: $names (Hermes가 오래된 버전이면 업데이트 후 다시 설치해 주세요)" "Could not lock these skills: $names (if Hermes is old, update it and install again)" } else { Tx "스킬 잠금을 풀지 못했습니다: $names" "Could not unlock these skills: $names" })
+            } elseif (-not $todo.Count -and $want) {
+                Emit-Log (Tx "LOCK    dev-kit 스킬이 이미 잠겨 있음" "LOCK    dev-kit skills are already locked")
+            }
+        }
+
         # Unreal MCP setup
         if ($selected -contains "unreal-autoindex") {
             Emit-Step 86 (Tx "언리얼 검색 서버(unreal-rag) 확인 중..." "Checking the Unreal search server (unreal-rag)...")
@@ -487,6 +524,8 @@ if (-not $UseWpf) {
         Selected           = $Selected
         AdminId            = $AdminId
         EnableCheckpoints  = ($Checkpoints -eq "yes")
+        LockSkills         = $LockSkills
+        LockedSkills       = @(Get-LockedSkills $HermesHome)
         BuildIndex         = ($BuildIndex -eq "yes")
         Restart            = ($Restart -eq "yes")
         Repo               = $Repo
@@ -512,6 +551,9 @@ if (-not $UseWpf) {
 $HasExistingAdmin = Test-HasExistingUnrealAdmin $HermesHome
 $HermesFound      = (Test-Path $CfgPath) -and (Test-Path $HermesBin)
 $CpAlreadyOn      = Test-CheckpointsAlreadyEnabled $CfgPath
+$LockedAtStart    = @(Get-LockedSkills $HermesHome)
+$KitSkillsHere    = @($DevKitSkills.Keys | Where-Object { Test-Path (Join-Path $HermesHome "skills\$_\SKILL.md") })
+$KitLocked        = $KitSkillsHere.Count -gt 0 -and -not @($KitSkillsHere | Where-Object { $LockedAtStart -notcontains $_ }).Count
 $UiMs             = @{ Page = 260; HeadDraw = 420; HeadStagger = 45 }
 
 function Get-InstalledVersion([string]$name) {
@@ -1011,6 +1053,12 @@ $TypoGlyphs = @{
                   <TextBlock x:Name="SubCheckpoints" Style="{StaticResource Sub}"/>
                 </StackPanel>
               </CheckBox>
+              <CheckBox x:Name="ChkLockSkills" Style="{StaticResource SharpCheck}" IsChecked="False" Margin="0,0,0,11">
+                <StackPanel>
+                  <TextBlock x:Name="LblLockSkills" FontSize="13"/>
+                  <TextBlock x:Name="SubLockSkills" Style="{StaticResource Sub}"/>
+                </StackPanel>
+              </CheckBox>
               <CheckBox x:Name="ChkRestart" Style="{StaticResource SharpCheck}" IsChecked="True" Margin="0,0,0,11">
                 <StackPanel>
                   <TextBlock x:Name="LblRestart" FontSize="13"/>
@@ -1207,11 +1255,11 @@ function Set-Heading([string]$hostName, [string]$key) {
 }
 
 # ---- 선택 화면 채우기 ----
-$KitVersion = $PluginMeta["dev-kit"].Version
 (Ui "TxtKitVersion").Text = $KitVersion
 (Ui "TxtTargetPath").ToolTip = $HermesHome
 if ($CpAlreadyOn) { (Ui "ChkCheckpoints").IsEnabled = $false }
 elseif ($Checkpoints -eq "no") { (Ui "ChkCheckpoints").IsChecked = $false }
+(Ui "ChkLockSkills").IsChecked = ($LockSkills -eq "yes") -or ($KitLocked -and $LockSkills -ne "no")
 if ($Restart -eq "no")     { (Ui "ChkRestart").IsChecked = $false }
 if ($BuildIndex -eq "yes") { (Ui "ChkBuildIndex").IsChecked = $true }
 if ($AdminId) { (Ui "TxtAdminId").Text = $AdminId }
@@ -1273,6 +1321,7 @@ function Update-SelectionUi {
     if ($picked.Count -gt ($new + $upd)) { $parts += (Tx "다시 설치 $($picked.Count - $new - $upd)" "$($picked.Count - $new - $upd) to reinstall") }
     (Ui "FooterStatus").Text = if (-not $HermesFound) { (Tx "Hermes가 있어야 설치할 수 있어요." "Hermes is required.") } elseif ($picked.Count) { $parts -join "  ·  " } else { (Tx "설치할 플러그인을 하나 이상 골라 주세요." "Choose at least one plugin.") }
     (Ui "BtnInstall").Content = if ($picked.Count) { (Tx "$($picked.Count)개 설치하기" "Install $($picked.Count)") } else { (Tx "설치하기" "Install") }
+    (Ui "ChkLockSkills").Visibility = if ($picked -contains "dev-kit") { "Visible" } else { "Collapsed" }
     (Ui "UnrealOptions").Visibility = if ($picked -contains "unreal-autoindex") { "Visible" } else { "Collapsed" }
 
     # Discord ID는 숫자만 받는다
@@ -1307,6 +1356,8 @@ function Set-Language([string]$to) {
         Tab3Txt        = Tx "3 완료" "3 Done"
         LblCheckpoints = Tx "파일 되돌리기 켜기" "Turn on file rollback"
         SubCheckpoints = if ($CpAlreadyOn) { Tx "이미 켜져 있어요. /rollback으로 되돌릴 수 있어요." "Already on. Use /rollback to undo changes." } else { Tx "AI가 파일을 바꾸기 전에 저장해 두고, /rollback으로 되돌릴 수 있어요." "Saves files before the AI changes them, so you can undo with /rollback." }
+        LblLockSkills  = Tx "dev-kit 스킬 잠그기" "Lock the dev-kit skills"
+        SubLockSkills  = Tx "Hermes가 대화 뒤에 스킬을 스스로 고치는 것을 막아요. 나중에 풀 수 있어요." "Stops Hermes from rewriting these skills on its own. You can unlock them later."
         LblRestart     = Tx "설치가 끝나면 Hermes 재시작" "Restart Hermes when finished"
         LblIndex       = Tx "언리얼 검색 인덱스 미리 만들기" "Build the Unreal search index now"
         SubIndex       = Tx "뒤에서 몇 분쯤 걸려요. 끄면 언리얼 관련 첫 질문 때 만들어요." "Takes a few minutes in the background. If off, it is built on your first Unreal question."
@@ -1588,6 +1639,9 @@ function Show-Result($r, $picked) {
         Selected           = $picked
         AdminId            = if ($ShowAdminRow) { [string](Ui "TxtAdminId").Text } else { "" }
         EnableCheckpoints  = (-not $CpAlreadyOn) -and [bool](Ui "ChkCheckpoints").IsChecked
+        # 체크를 끈 경우에만 잠금을 푼다. 원래 꺼져 있었으면 사용자가 따로 잠근 스킬을 건드리지 않는다
+        LockSkills         = if ((Ui "ChkLockSkills").IsChecked) { "yes" } elseif ($KitLocked -or $LockSkills -eq "no") { "no" } else { "" }
+        LockedSkills       = $LockedAtStart
         BuildIndex         = [bool](Ui "ChkBuildIndex").IsChecked
         Restart            = [bool](Ui "ChkRestart").IsChecked
         Repo               = $Repo
@@ -1608,6 +1662,7 @@ function Show-Result($r, $picked) {
         @(32, (Tx "플러그인 $($picked.Count)개 복사" "Copy $($picked.Count) plugin(s)"), $true),
         @(74, (Tx "Hermes에 플러그인 등록" "Enable plugins in Hermes"), $true),
         @(80, (Tx "파일 되돌리기 켜기" "Turn on file rollback"), $opts.EnableCheckpoints),
+        @(83, $(if ($opts.LockSkills -eq "yes") { Tx "dev-kit 스킬 잠그기" "Lock the dev-kit skills" } else { Tx "dev-kit 스킬 잠금 풀기" "Unlock the dev-kit skills" }), ($opts.LockSkills -and ($picked -contains "dev-kit"))),
         @(86, (Tx "언리얼 검색 연결 확인" "Check Unreal search"), ($picked -contains "unreal-autoindex")),
         @(95, (Tx "Hermes 재시작" "Restart Hermes"), $opts.Restart)
     )

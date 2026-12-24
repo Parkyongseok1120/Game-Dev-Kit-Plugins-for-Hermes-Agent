@@ -42,6 +42,10 @@ for p in "${SELECTED[@]}"; do
   if [[ "$p" == "dev-kit" ]]; then
     for skill in bug-verdict code-review dev-plan plan-preview; do
       if [[ -d "$HERMES_HOME_ARG/skills/$skill" ]]; then
+        # a leftover lock record would lock any later skill of the same name
+        if [[ -n "$HERMES_BIN" ]] && grep -Eq '"locked": *true' "$HERMES_HOME_ARG/skills/.usage.json" 2>/dev/null; then
+          "$HERMES_BIN" curator unlock "$skill" </dev/null >/dev/null 2>&1 || true
+        fi
         mkdir -p "$BACKUP/skills"
         cp -R "$HERMES_HOME_ARG/skills/$skill" "$BACKUP/skills/$skill"
         rm -rf "$HERMES_HOME_ARG/skills/$skill"

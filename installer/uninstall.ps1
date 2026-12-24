@@ -13,7 +13,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $PluginMeta = [ordered]@{
-    "dev-kit"          = @{ Accent = "#8B5CFF"; Desc = @("dev-kit 플러그인 + 스킬 3종 + SOUL.md 판정 규칙 (~/.dev-kit 기록은 보존)", "dev-kit plugin, its 3 skills and the SOUL.md review rule (~/.dev-kit records are kept)") }
+    "dev-kit"          = @{ Accent = "#8B5CFF"; Desc = @("dev-kit 플러그인 + 스킬 4종 + SOUL.md 판정 규칙 (~/.dev-kit 기록은 보존)", "dev-kit plugin, its 4 skills and the SOUL.md review rule (~/.dev-kit records are kept)") }
     "unreal-autoindex" = @{ Accent = "#5FE3F0"; Desc = @("언리얼 자동 감지 플러그인 + 내장 unreal-rag 설정 (인덱스 파일은 보존)", "Unreal auto-detect plugin and its unreal-rag setup (index files are kept)") }
     "fresh-facts"      = @{ Accent = "#F2661A"; Desc = @("오늘 날짜·웹 검색 우선 리마인더 플러그인", "Today's date and web-first reminder plugin") }
     "calculator"       = @{ Accent = "#FF4B9E"; Desc = @("오프라인 공학용 계산기 플러그인", "Offline scientific calculator plugin") }
@@ -121,9 +121,23 @@ $UninstallEngine = {
 
         if ($selected -contains "dev-kit") {
             Emit-Step 80 (Tx "dev-kit 스킬 및 SOUL.md 규칙 정리 중..." "Removing dev-kit skills and the SOUL.md rule...")
+            # 잠금 기록을 남기면 나중에 같은 이름으로 만든 스킬까지 잠긴다. 지우기 전에 푼다
+            $locked = @()
+            $usage = Join-Path $hermesHome "skills\.usage.json"
+            if (Test-Path $usage) {
+                try {
+                    $o = [IO.File]::ReadAllText($usage) | ConvertFrom-Json
+                    $locked = @($o.PSObject.Properties | Where-Object { $_.Value.locked -eq $true } | ForEach-Object { $_.Name })
+                } catch { }
+            }
             foreach ($s in $skills) {
                 $dst = Join-Path $hermesHome "skills\$s"
                 if (Test-Path $dst) {
+                    if ($locked -contains $s) {
+                        $un = Run-Hermes curator unlock $s
+                        if ($un.Code -eq 0) { Emit-Log ("UNLOCK  skills/" + $s) }
+                        else { $result.Warnings += (Tx "스킬 잠금 기록을 지우지 못했습니다: $s" "Could not clear the lock record of: $s"); Emit-Log ("WARN    skills/" + $s + ": " + $un.Out) }
+                    }
                     New-Item -ItemType Directory -Force -Path (Join-Path $backup "skills") | Out-Null
                     Copy-Item $dst (Join-Path $backup "skills\$s") -Recurse
                     Remove-Item $dst -Recurse -Force

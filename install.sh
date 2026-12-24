@@ -5,6 +5,7 @@
 # Options:
 #   --plugins calculator,fresh-facts,dev-kit[,unreal-autoindex]
 #   --hermes-home PATH   --repo OWNER/REPO   --ref BRANCH_OR_TAG   --restart yes|no   --quiet
+#   --lock-skills yes|no   stop Hermes from rewriting the dev-kit skills on its own (default: leave as is)
 set -euo pipefail
 
 REPO="${HERMES_PLUGINS_REPO:-Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent}"
@@ -12,6 +13,7 @@ REF="${HERMES_PLUGINS_REF:-main}"
 HERMES_HOME_ARG="${HERMES_HOME:-$HOME/.hermes}"
 PLUGINS_ARG="${HERMES_PLUGINS_SELECT:-calculator,fresh-facts,dev-kit}"
 RESTART="no"
+LOCK_SKILLS=""
 QUIET=0
 
 while [[ $# -gt 0 ]]; do
@@ -21,9 +23,13 @@ while [[ $# -gt 0 ]]; do
     --repo) REPO="$2"; shift 2 ;;
     --ref) REF="$2"; shift 2 ;;
     --restart) RESTART="$2"; shift 2 ;;
+    --lock-skills)
+      LOCK_SKILLS="${2:-}"
+      [[ "$LOCK_SKILLS" == "yes" || "$LOCK_SKILLS" == "no" ]] || { echo "--lock-skills takes yes or no" >&2; exit 1; }
+      shift 2 ;;
     --quiet|-q) QUIET=1; shift ;;
     -h|--help)
-      echo "Usage: install.sh [--plugins calculator,fresh-facts,dev-kit] [--hermes-home PATH] [--restart yes|no] [--quiet]"
+      echo "Usage: install.sh [--plugins calculator,fresh-facts,dev-kit] [--hermes-home PATH] [--restart yes|no] [--lock-skills yes|no] [--quiet]"
       exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -132,6 +138,17 @@ for p in "${SELECTED[@]}"; do
   [[ -z "$p" ]] && continue
   "$HERMES_BIN" plugins enable "$p" </dev/null || true
 done
+
+if [[ -n "$LOCK_SKILLS" && " ${SELECTED[*]} " == *" dev-kit "* ]]; then
+  VERB="lock"; [[ "$LOCK_SKILLS" == "no" ]] && VERB="unlock"
+  for skill in bug-verdict code-review dev-plan plan-preview; do
+    if "$HERMES_BIN" curator "$VERB" "$skill" </dev/null >/dev/null 2>&1; then
+      echo "Skill ${VERB}ed: $skill"
+    else
+      echo "Warning: could not $VERB skill $skill (an old Hermes has no skill lock; update it and run this again)" >&2
+    fi
+  done
+fi
 
 if [[ "$RESTART" == "yes" ]]; then
   "$HERMES_BIN" gateway restart </dev/null || echo "Note: restart Hermes gateway manually to apply plugins."
