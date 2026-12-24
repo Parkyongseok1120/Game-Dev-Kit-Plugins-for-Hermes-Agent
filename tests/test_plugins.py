@@ -779,14 +779,17 @@ class TestWithoutGit(unittest.TestCase):
 
     def test_a_repository_of_another_owner_is_not_called_broken(self):
         folder = self.m("folder")
-        os.environ["GIT_TEST_ASSUME_DIFFERENT_OWNER"] = "1"
+        # without the machine's own git settings: CI runners trust every folder (safe.directory=*)
+        env = {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        os.environ.update(env)
         try:
             with self.assertRaises(self.m("util").Fail) as got:
                 self.m("gitio").find_repo(str(self.git))
             repo = folder.find_root(self.git)
             line = folder.status_line(repo)
         finally:
-            del os.environ["GIT_TEST_ASSUME_DIFFERENT_OWNER"]
+            for k in env:
+                del os.environ[k]
         self.assertIn("safe.directory", str(got.exception))
         self.assertIn("깨진 것이 아니다", line)
         self.assertFalse(folder.is_plain(folder.find_root(self.git)))          # readable again: git is used again
