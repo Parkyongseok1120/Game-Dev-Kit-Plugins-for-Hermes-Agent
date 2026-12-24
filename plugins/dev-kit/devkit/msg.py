@@ -540,7 +540,7 @@ M = {
     "state.k.mutate": ("변경 호출", "mutating call"), "state.k.byref": ("참조 전달", "by reference"),
     "state.note": ("주의: %s", "Note: %s"),
     "state.note.multi": ("'%s'를 하는 함수가 %d개다 (%s). 한 프레임에 둘 다 돌면 두 번 적용된다. 누가 주인인지 정한다.",
-                         "%d functions do '%s' (%s). If both run in one frame it is applied twice. Decide which one owns it."),
+                         "'%s' is done by %d functions (%s). If both run in one frame it is applied twice. Decide which one owns it."),
     "state.note.byref": ("참조로 넘기는 곳이 있다. 그 함수 안에서도 바뀔 수 있다.", "It is passed by reference somewhere; that function may change it too."),
     "state.quiet": ("쓰는 함수가 하나 이하다. 소유는 분명하다.", "At most one function writes it; ownership is clear."),
     # ---- review

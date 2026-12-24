@@ -413,6 +413,8 @@ class TestReviewTools(unittest.TestCase):
     def setUpClass(cls):
         cls._tmp_home = tempfile.TemporaryDirectory()
         os.environ["DEVKIT_HOME"] = cls._tmp_home.name
+        cls._old_lang = os.environ.get("DEVKIT_LANG")
+        os.environ["DEVKIT_LANG"] = "ko"          # the checks below read the Korean wording; CI runners are English
         sys.path.insert(0, str(PLUGINS / "dev-kit"))
         import devkit.config as config
         import devkit.refs as refs
@@ -443,6 +445,10 @@ class TestReviewTools(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if cls._old_lang is None:
+            os.environ.pop("DEVKIT_LANG", None)
+        else:
+            os.environ["DEVKIT_LANG"] = cls._old_lang
         cls._td.cleanup()
         cls._tmp_home.cleanup()
 
