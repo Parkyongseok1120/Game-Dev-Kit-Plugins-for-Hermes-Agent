@@ -17,6 +17,7 @@ import subprocess
 import hashlib
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -640,6 +641,7 @@ def clear_engine_header_catalog_cache() -> None:
     global _LOCAL_CACHE_GENERATION
     _LOCAL_CACHE_GENERATION += 1
     _LOCAL_CATALOGS.clear()
+    _RUNTIME_TYPES.clear()
     _HEADER_CATALOGS.clear()
     _TYPE_DECLARATION_PATHS.clear()
 
@@ -703,9 +705,13 @@ def _lexical_source(text: str) -> str:
 
 
 def _owner_region(masked: str, owner: str) -> tuple[int, int, int] | None:
-    pattern = r"\b(?:class|struct|enum(?:\s+class)?)\s+(?:\w+_API\s+)?" + re.escape(owner) + r"\b"
+    pattern = r"\b(?:class|struct|enum(?:\s+class)?)\s+(?:alignas\s*\([^;{}]*?\)\s*)?(?:\w+_API\s+)?" + re.escape(owner) + r"\b"
     regions = []
+    primary = []
     for declaration in re.finditer(pattern, masked):
+        following = masked[declaration.end():declaration.end() + 64].lstrip()[:1]
+        if following and following in ">,)*&=":        # `TIsZeroConstruct<class FName> {`: a mention, not a definition
+            continue
         opening = masked.find("{", declaration.end(), declaration.end() + 2048)
         if opening < 0 or ";" in masked[declaration.end():opening]:
             continue
@@ -716,6 +722,10 @@ def _owner_region(masked: str, owner: str) -> tuple[int, int, int] | None:
             end += 1
         if depth == 0:
             regions.append((declaration.start(), opening, end))
+            if following != "<":
+                primary.append(regions[-1])
+    # `class TMap {` is the type; `class TMap<Special> {` next to it is a specialisation
+    regions = primary or regions
     return regions[0] if len(regions) == 1 else None
 
 
@@ -725,13 +735,25 @@ def _without_reflection_annotations(prefix: str) -> str:
     # UE_DEPRECATED* precedes many engine declarations; without stripping it
     # a deprecated API was never found as a declaration at all.
     for match in reversed(list(re.finditer(
-            r"\b(?:UFUNCTION|UPROPERTY|UMETA|GENERATED_BODY|GENERATED_UCLASS_BODY|UE_DEPRECATED\w*)\s*\(", prefix))):
+            r"\b(?:UFUNCTION|UPROPERTY|UMETA|GENERATED_\w*BODY|SLATE_\w+|UE_DEPRECATED\w*)\s*\(", prefix))):
         depth, end = 1, match.end()
         while end < len(prefix) and depth:
             depth += (prefix[end] == "(") - (prefix[end] == ")")
             end += 1
         if depth == 0:
             prefix = prefix[:match.start()] + " " + prefix[end:]
+    # `template <typename T, bool B = (A > 0)>` in front of a declaration: its "=" and "()" are not the declaration's
+    while match := re.match(r"\s*(?:(?:public|protected|private)\s*:\s*)*template\s*<", prefix):
+        depth, parens, end = 1, 0, match.end()
+        while end < len(prefix) and depth:
+            char = prefix[end]
+            parens += (char == "(") - (char == ")")
+            if not parens and prefix[end - 1] != "-":
+                depth += (char == "<") - (char == ">")
+            end += 1
+        if depth:
+            break
+        prefix = prefix[end:]
     return prefix
 
 
@@ -973,6 +995,108 @@ def _type_candidates(index: dict[str, list[Path]], type_name: str) -> list[Path]
     return [p for _, name in ranked[:_CANDIDATES_PER_TYPE] for p in sorted(index[name], key=str)]
 
 
+# Where Runtime types are defined, for headers not named after the type (FMath -> UnrealMathUtility.h), and what an
+# alias stands for (FVector -> TVector). One pass over the public Runtime headers, kept per engine identity.
+_RUNTIME_TYPES: dict[tuple[str, str], tuple[dict[str, list[Path]], dict[str, list[str]]]] = {}
+_RUNTIME_SCAN_SECONDS = 6.0
+_RUNTIME_SCAN_FILES = 16384
+_RUNTIME_SCAN_BYTES = 268435456
+_TYPE_DEFINITION_RE = re.compile(
+    rb"^[ \t]*(?:template\s*<[^;{}]*>\s*)?(?:class|struct|enum(?:\s+class)?)\s+(?:alignas\s*\([^;{}]*?\)\s*)?"
+    rb"(?:\w+_API\s+)?([A-Za-z_]\w*)\b(?=[^;{]*\{)", re.M)
+_TYPE_ALIAS_RE = re.compile(
+    # column 0 only: an indented alias belongs to a class or a function
+    rb"^(?:using\s+(\w+)\s*=\s*([\w:]+)\s*(?:<[^;{}]*>)?\s*;|typedef\s+([\w:]+)\s*(?:<[^;{}]*>)?\s+(\w+)\s*;)", re.M)
+# `#define UE_STRING_CLASS FString` in front of a shared body `class UE_STRING_CLASS {`
+_TYPE_MACRO_RE = re.compile(rb"^#define[ \t]+([A-Z][A-Z0-9_]*)[ \t]+([A-Za-z_]\w*)[ \t\r]*$", re.M)
+# `#define TMAP UE_JOIN(UE_TMAP_PREFIX, Map)` with `#define UE_TMAP_PREFIX T`: TMap
+_TYPE_JOIN_RE = re.compile(rb"^#define[ \t]+([A-Z][A-Z0-9_]*)[ \t]+UE_JOIN\(\s*(\w+)\s*,\s*(\w+)\s*\)", re.M)
+
+
+def _runtime_types(root: Path, identity: str, index: dict[str, list[Path]], host_platform: str | None,
+                   reasons: set[str]) -> tuple[dict[str, list[Path]], dict[str, list[str]]]:
+    key = (_cache_root_identity(root, host_platform=host_platform), identity)
+    if key in _RUNTIME_TYPES:
+        return _RUNTIME_TYPES[key]
+    base = (root / "Engine/Source/Runtime").as_posix() + "/"
+    order = {"Core": 0, "CoreUObject": 1, "Engine": 2}
+    headers = [path for paths in index.values() for path in paths if path.as_posix().startswith(base)
+               and path.name != "NoExportTypes.h"]       # mirrors for the header tool, never compiled as C++
+
+    def rank(path: Path) -> int:
+        return order.get(path.as_posix()[len(base):].split("/")[0], 3)
+
+    headers.sort(key=lambda path: (rank(path), path.as_posix()))
+    generation, deadline, size = _LOCAL_CACHE_GENERATION, time.monotonic() + _RUNTIME_SCAN_SECONDS, 0
+    complete = len(headers) <= _RUNTIME_SCAN_FILES
+    defined: dict[str, list[Path]] = {}
+    aliases: dict[str, tuple[int, set[str]]] = {}
+    macros: list[tuple[str, str]] = []
+    joins: list[tuple[str, str, str]] = []
+
+    def add_alias(name: str, target: str, level: int) -> None:
+        # Core's own alias wins over one a later module declares for itself (Chaos has its own FQuat), and those of
+        # the many other modules are not trusted at all (uLang has its own TSet)
+        if level < 3 and level <= aliases.get(name, (level,))[0]:
+            if name not in aliases or level < aliases[name][0]:
+                aliases[name] = (level, set())
+            aliases[name][1].add(target)
+
+    def read(path: Path) -> bytes:
+        try:
+            with path.open("rb") as stream:
+                return stream.read(_READ_LIMIT_BYTES)
+        except OSError:
+            return b""
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for start in range(0, min(len(headers), _RUNTIME_SCAN_FILES), 256):
+            if time.monotonic() >= deadline or size >= _RUNTIME_SCAN_BYTES:
+                complete = False
+                break
+            batch = headers[start:start + 256]
+            for path, raw in zip(batch, pool.map(read, batch)):
+                size += len(raw)
+                for match in _TYPE_DEFINITION_RE.finditer(raw):
+                    paths = defined.setdefault(match.group(1).decode("ascii", "replace"), [])
+                    if path not in paths:
+                        paths.append(path)
+                for match in _TYPE_ALIAS_RE.finditer(raw):
+                    name, target = (match.group(1), match.group(2)) if match.group(1) else (match.group(4), match.group(3))
+                    add_alias(name.decode("ascii", "replace"), _unqualified(target.decode("ascii", "replace")), rank(path))
+                macros.extend((match.group(2).decode(), match.group(1).decode()) for match in _TYPE_MACRO_RE.finditer(raw))
+                joins.extend(tuple(item.decode() for item in match.groups()) for match in _TYPE_JOIN_RE.finditer(raw))
+    macros.extend((prefix + suffix, macro) for macro, holder, suffix in joins for prefix, name in list(macros) if name == holder)
+    for name, target in macros:
+        if target in defined:
+            add_alias(name, target, 0)
+    # An alias with several targets is not resolved by a guess, except FPlatformX: the host platform's, then the generic one.
+    single: dict[str, list[str]] = {}
+    for name, (_, targets) in aliases.items():
+        known = [target for target in sorted(targets) if target != name and (target in defined or target in aliases)]
+        if name.startswith("FPlatform"):
+            host = "FWindows" if is_windows_host_platform(host_platform) else ""
+            known = [t for t in (f"{host}{name[1:]}" if host else "", f"FGeneric{name[1:]}") if t in defined]
+        elif len(targets) != 1:
+            continue
+        if known:
+            single[name] = known
+    for name in [name for name in single if name in defined]:
+        if aliases[name][0] < min(rank(path) for path in defined[name]):
+            del defined[name]
+        else:
+            del single[name]
+    # The same name in several other modules: which one is meant is not known.
+    for name in [name for name, paths in defined.items() if len(paths) > 1 and rank(paths[0]) == 3]:
+        del defined[name]
+    if not complete:
+        reasons.add("runtime_type_scan_limit")
+    elif generation == _LOCAL_CACHE_GENERATION:
+        _RUNTIME_TYPES.clear()
+        _RUNTIME_TYPES[key] = (defined, single)
+    return defined, single
+
+
 def _read_bounded_header(header: Path, root: Path, budget: int, limit: int = 262144) -> tuple[bytes, bool] | str:
     """Read a source prefix with identity/stability checks; a reason on failure."""
     if not _contained(header, root):
@@ -1012,11 +1136,32 @@ def _bounded_local_lookup(engine_root: str | Path | None, claims: list[dict[str,
     # Type definitions actually read on the owner chain. They locate where the
     # requested member was not declared; they never prove where it is.
     observed_types: list[dict[str, str]] = []
+    aliases: dict[str, list[str]] = {}
+    later: list[tuple[str, list[str]]] = []
     stop = False
+
+    def candidate_headers(type_name: str) -> Iterable[Path]:
+        """Headers named like the type; when none of them defines it, those a pass over the Runtime found."""
+        nonlocal deadline
+        named = _type_candidates(index, type_name)[:_CANDIDATES_PER_TYPE]
+        yield from named
+        started = time.monotonic()
+        if started >= deadline:
+            return
+        defined, known_aliases = _runtime_types(root, identity, index, host_platform, reasons)
+        deadline += time.monotonic() - started       # the pass has its own time limit
+        if type_name in known_aliases:
+            aliases[type_name] = known_aliases[type_name]
+        ranked = sorted((path for path in defined.get(type_name, []) if path not in named),
+                        key=lambda path: _candidate_header_rank(path, host_platform=host_platform))
+        yield from ranked[:_CANDIDATES_PER_TYPE]
+
     # Breadth-first from the requested owner. The nearest declaration on a
     # branch hides that name in its parents, so a found branch stops there.
     queue: list[tuple[str, list[str]]] = [(owner or symbol, [owner or symbol])]
-    while queue and not stop:
+    while (queue or (later and not results)) and not stop:
+        if not queue:
+            queue.append(later.pop(0))
         type_name, chain = queue.pop(0)
         if type_name in visited:
             continue
@@ -1026,7 +1171,7 @@ def _bounded_local_lookup(engine_root: str | Path | None, claims: list[dict[str,
         visited.append(type_name)
         parents: list[str] | None = None
         declared_here = False
-        for header in _type_candidates(index, type_name)[:_CANDIDATES_PER_TYPE]:
+        for header in candidate_headers(type_name):
             if time.monotonic() >= deadline:
                 reasons.add("deadline")
                 stop = True
@@ -1079,6 +1224,9 @@ def _bounded_local_lookup(engine_root: str | Path | None, claims: list[dict[str,
                     break
         if declared_here or not owner or stop:
             continue
+        if parents is None and type_name in aliases:
+            parents = aliases[type_name][:1]
+            later.extend((other, chain + [other]) for other in aliases[type_name][1:])
         if parents is None:
             unresolved.append(type_name)
             continue
@@ -1112,6 +1260,8 @@ def _bounded_local_lookup(engine_root: str | Path | None, claims: list[dict[str,
                                                 "ambiguity": "multiple_declaring_types" if len(declaring) > 1 else None,
                                                 "limits": {"depth": _INHERITANCE_MAX_DEPTH, "types": _INHERITANCE_MAX_TYPES,
                                                            "files": _INHERITANCE_MAX_FILES}}}
+    if aliases:
+        coverage["typeAliases"] = aliases
     if observed_types and not results:
         coverage["observedTypeCandidates"] = [{**item, "meaning": "type_observed_member_not_found"}
                                               for item in observed_types[:8]]

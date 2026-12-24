@@ -69,7 +69,7 @@ $script:Lang = $Lang
 function Tx([string]$ko, [string]$en) { if ($script:Lang -eq "en") { $en } else { $ko } }
 function Pick($pair) { if ($script:Lang -eq "en") { $pair[1] } else { $pair[0] } }
 
-$KitVersion = "v0.4.1"   # 묶음 전체 버전 = 릴리즈 태그. 플러그인별 버전은 $PluginMeta
+$KitVersion = "v0.4.2"   # 묶음 전체 버전 = 릴리즈 태그. 플러그인별 버전은 $PluginMeta
 
 $DevKitSkills = [ordered]@{
     "bug-verdict"  = @("SKILL.md", "scripts\verdict_facts.py")
