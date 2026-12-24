@@ -38,6 +38,15 @@ if (-not $FromRepo) {
     }
 
     # 1-2) dev-kit + skills + SOUL.md line
+    # An installed skill has one SKILL.md, in the language it was installed in. The repository keeps both languages:
+    # SKILL.md (Korean) and SKILL.en.md, so the English one, and the Korean one when English is installed, stay as they are.
+    $docs = @{}
+    foreach ($s in $Skills.Keys) {
+        foreach ($d in "SKILL.md", "SKILL.en.md") {
+            $f = Join-Path $skillsPkg "$s\$d"
+            if (Test-Path $f) { $docs["$s\$d"] = [System.IO.File]::ReadAllBytes($f) }
+        }
+    }
     if (Test-Path $skillsPkg) { Remove-Item $skillsPkg -Recurse -Force }
     $dk = Join-Path $pkg "dev-kit"
     if ($DevKitSource) {
@@ -67,10 +76,18 @@ if (-not $FromRepo) {
             New-Item -ItemType Directory -Force -Path (Split-Path -Parent $d) | Out-Null
             Copy-Item $f $d
         }
+        # the English document has a few Korean words too (the words that call the skill), so count them
+        $korean = [regex]::Matches([System.IO.File]::ReadAllText((Join-Path $skillsPkg "$s\SKILL.md")), "[\uAC00-\uD7A3]").Count -gt 500
+        foreach ($d in "SKILL.md", "SKILL.en.md") {
+            if ($docs.ContainsKey("$s\$d") -and ($d -eq "SKILL.en.md" -or -not $korean)) {
+                [System.IO.File]::WriteAllBytes((Join-Path $skillsPkg "$s\$d"), $docs["$s\$d"])
+            }
+        }
     }
     [System.IO.File]::WriteAllText((Join-Path $skillsPkg "bug-verdict\SOUL-addition.md"), $soulLine + "`n", (New-Object System.Text.UTF8Encoding($false)))
     Get-ChildItem $dk -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
     Get-ChildItem $dk -Recurse -File -Include "*.pyc", "*.tmp" | Remove-Item -Force
+    Remove-Item (Join-Path $dk "installed_lang") -Force -ErrorAction SilentlyContinue      # this PC's language, not everyone's
     Write-Host "dev-kit: 파일 $((Get-ChildItem $dk -Recurse -File).Count)개, 스킬 $($Skills.Count)개"
 } else {
     if (-not (Test-Path $pkg) -or -not (Test-Path $skillsPkg)) {

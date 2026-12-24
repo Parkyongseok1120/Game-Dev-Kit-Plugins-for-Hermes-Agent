@@ -34,7 +34,8 @@ def _find_devkit():
 
 _root = _find_devkit()
 if _root is None:
-    print("오류: devkit 패키지를 찾지 못했다. 이 파일 옆에 devkit 폴더를 두거나 DEVKIT_PATH로 알려 준다.")
+    print("오류: devkit 패키지를 찾지 못했다. 이 파일 옆에 devkit 폴더를 두거나 DEVKIT_PATH로 알려 준다.\n"
+          "error: found no devkit package. Put the devkit folder next to this file or name it with DEVKIT_PATH.")
     sys.exit(2)
 sys.path.insert(0, _root)
 

@@ -21,7 +21,8 @@ def file_sha256(path: Path) -> str:
 
 
 def _unique_temp_path(path: Path) -> Path:
-    return path.with_name(f"{path.name}.{os.getpid()}.{int(time.time() * 1000)}.{uuid.uuid4().hex}.tmp")
+    # Short on purpose: Windows refuses paths over 259 characters, and staged index folders are already deep.
+    return path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
 
 
 def _cleanup_stale_temp_files(path: Path) -> None:

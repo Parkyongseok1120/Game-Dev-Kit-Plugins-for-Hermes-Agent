@@ -173,6 +173,8 @@ $InstallEngine = {
         $psi.RedirectStandardError  = $true
         $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
         $psi.StandardErrorEncoding  = [System.Text.Encoding]::UTF8
+        # another home than the default one: hermes has to act on that one too
+        if ($hermesHome.TrimEnd("\/") -ne (Join-Path $env:LOCALAPPDATA "hermes")) { $psi.EnvironmentVariables["HERMES_HOME"] = $hermesHome }
         $p = [System.Diagnostics.Process]::Start($psi)
         $so = $p.StandardOutput.ReadToEndAsync()
         $se = $p.StandardError.ReadToEndAsync()
@@ -292,6 +294,18 @@ $InstallEngine = {
                     Remove-Item $keepDir -Recurse -Force -ErrorAction SilentlyContinue
                 }
                 Emit-Log ("COPY    plugins/" + $n)
+                if ($n -eq "dev-kit") {            # the kit speaks the language chosen here (its own setting still wins)
+                    [System.IO.File]::WriteAllText((Join-Path $dst "installed_lang"), $(if ($lang -eq "en") { "en" } else { "ko" }))
+                }
+                if ($n -eq "calculator") {         # the calculator prefers this shared copy, so an old one would stay in use
+                    $shared = Join-Path $hermesHome "toolkit\hcalc.py"
+                    if (Test-Path $shared) {
+                        New-Item -ItemType Directory -Force -Path (Join-Path $backup "toolkit") | Out-Null
+                        Copy-Item $shared (Join-Path $backup "toolkit\hcalc.py")
+                        Copy-Item (Join-Path $dst "hcalc.py") $shared -Force
+                        Emit-Log "COPY    toolkit/hcalc.py"
+                    }
+                }
             }
 
             if ($selected -contains "dev-kit") {
@@ -299,6 +313,10 @@ $InstallEngine = {
                 foreach ($s in $skillsMap.Keys) {
                     foreach ($rel in $skillsMap[$s]) {
                         $src = Join-Path $srcSkillsRoot "$s\$rel"
+                        if ($rel -eq "SKILL.md" -and $lang -eq "en") {       # the English document, installed under the usual name
+                            $english = Join-Path $srcSkillsRoot "$s\SKILL.en.md"
+                            if (Test-Path $english) { $src = $english }
+                        }
                         if (-not (Test-Path $src)) { throw (Tx "설치 소스에 스킬 $s 의 $rel 이 없습니다." "$rel of skill $s is missing from the install files.") }
                         $dst = Join-Path $hermesHome "skills\$s\$rel"
                         if (Test-Path $dst) {

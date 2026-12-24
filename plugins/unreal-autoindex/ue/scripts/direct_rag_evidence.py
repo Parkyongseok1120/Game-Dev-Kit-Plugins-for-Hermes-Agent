@@ -178,6 +178,39 @@ def evidence_metadata_minimum(payload: dict[str, Any], *, reserve_chars: int = 2
     return len(render_model_json(projected)) + max(0, reserve_chars)
 
 
+def slim_target_resolution(resolution: dict[str, Any], limit: int = 5) -> dict[str, Any]:
+    """The identity of each candidate, not its whole index row: `matches` and `evidence` already carry that, and eight
+    full rows alone are larger than the compact transport budget."""
+
+    def slim(item: Any) -> Any:
+        if not isinstance(item, dict):
+            return item
+        row = item.get("candidate") if isinstance(item.get("candidate"), dict) else {}
+        keys = ("symbol", "qualifiedSymbol", "filePath", "score", "matchKind", "exact")
+        return {**({"chunkId": row["chunk_id"]} if row.get("chunk_id") else {}), **{key: item[key] for key in keys if key in item}}
+
+    out = dict(resolution)
+    if out.get("selected"):
+        out["selected"] = slim(out["selected"])
+    if isinstance(out.get("candidates"), list):
+        out["candidates"] = [slim(item) for item in out["candidates"][:limit]]
+    return out
+
+
+def shrink_symbol_metadata(payload: dict[str, Any], *, max_chars: int) -> bool:
+    """A short query must not fail because the answer is rich: drop the least likely candidates, then matches.
+    True when a match reference had to go."""
+
+    candidates = (payload.get("targetResolution") or {}).get("candidates") or []
+    while len(candidates) > 1 and not evidence_metadata_fits(payload, max_chars=max_chars):
+        candidates.pop()
+    matches, dropped = payload.get("matches") or [], False
+    while len(matches) > 1 and not evidence_metadata_fits(payload, max_chars=max_chars):
+        matches.pop()
+        dropped = True
+    return dropped
+
+
 def fit_evidence_payload(
     payload: dict[str, Any],
     *,
@@ -216,6 +249,8 @@ def fit_evidence_payload(
 
 
 __all__ = [
+    "shrink_symbol_metadata",
+    "slim_target_resolution",
     "compact_match_refs",
     "evidence_metadata_fits",
     "factual_rows",

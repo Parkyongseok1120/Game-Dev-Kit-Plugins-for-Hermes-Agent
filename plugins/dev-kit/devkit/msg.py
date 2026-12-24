@@ -1,7 +1,7 @@
 """Every sentence the kit prints, in one place: Korean (default) and English.
 
 The language is DEVKIT_LANG (ko | en), else `lang` in the settings, else Korean. The bug-verdict facts and form
-stay Korean only: their words (충족, 미충족, ...) are part of the format the checker reads.
+are written in Korean in the code; `tr` gives their English from en.py. The check reads forms in either language.
 """
 from __future__ import annotations
 
@@ -392,6 +392,8 @@ M = {
     "impact.together": ("- 같이 바뀌던 파일 %d개 (최근 커밋 %d개 기준):", "- %d files changed with it (last %d commits):"),
     "impact.tests": ("- 관련 테스트 %d개:", "- %d related tests:"),
     "impact.notests": ("- 관련 테스트를 찾지 못했다. 테스트가 없을 수 있다.", "- No related test found. There may be none."),
+    "impact.places": ("%d곳", "%d places"),
+    "impact.pair": ("%s (%s와 %d/%d번)", "%s (with %s, %d of %d times)"),
     "impact.defs": ("- 이 파일의 최상위 정의 %d개:", "- %d top-level definitions in this file:"),
     "impact.uses.summary": ("- 정의마다 다른 파일에서 쓰는 곳 (낱말 검색):", "- Uses of each definition in other files (word search):"),
     "impact.general.export": ("내보냄 (export)", "exported (export)"),
@@ -464,6 +466,8 @@ M = {
                    "mistakes, so tell the user this first. Until it is repaired (a new clone from the remote, or .git restored) everything that "
                    "looks at commits (gate, verdict, verify, dev_status) fails for the same reason: do not retry with other --repo values. The "
                    "code review tools work when given the project folder."),
+    "gate.nowhere": ("커밋할 폴더를 알 수 없다: %s", "cannot tell which folder it commits in: %s"),
+    "gate.newrepo": ("명령 실행 전에는 저장소가 없었다: %s", "there was no repository before the command ran: %s"),
     "gate.skipped": ("[dev-kit 게이트] 이번 커밋을 검사하지 못했다 (%s). 커밋은 막지 않았다. 검사를 통과한 것이 아니니 "
                      "dev_status나 `gate --range HEAD`로 따로 확인한다.",
                      "[dev-kit gate] This commit was not checked (%s). It was not stopped, and it did not pass either: check it with "
@@ -536,6 +540,8 @@ M = {
                               "%s (%s) is a binary game-engine asset. Writing text to it will corrupt the asset."),
     "editguard.game_asset": ("%s(%s)는 게임 엔진이 관리하는 직렬화 에셋이다. 직접 편집하면 참조·GUID가 깨질 수 있다.",
                              "%s (%s) is an engine-serialized asset. Hand-editing can break references or GUIDs."),
+    "editguard.many": ("%s에 맞는 파일은 게임 엔진이 관리하는 직렬화 에셋이다. 터미널에서 한꺼번에 고치면 참조·GUID가 깨질 수 있다.",
+                       "Files matching %s are engine-serialized assets. Rewriting them from the terminal can break references or GUIDs."),
     "editguard.block.head": ("[dev-kit 편집 가드] 파일 손상 위험으로 막았다: %s (허용하려면 /dev config edit_guard approve 또는 off)",
                              "[dev-kit edit guard] Blocked risky edit: %s (change with /dev config edit_guard approve|off)"),
     "editguard.approve.head": ("[dev-kit 편집 가드] 확인이 필요하다: %s",
@@ -646,32 +652,39 @@ M = {
     "review.p.nofacts": ("사실 부분(dev-kit review facts)이 없다. review new로 만든 틀에 쓴다.", "The facts part (dev-kit review facts) is missing. Write in the skeleton review new made."),
     "review.p.edited": ("사실 부분이 고쳐졌다. 틀을 다시 만들거나 원래대로 되돌린다.", "The facts part was edited. Remake the skeleton or restore it."),
     "review.p.section": ("절 '%s'이 없다. 절 제목은 틀 그대로 둔다.", "Section '%s' is missing. Keep the section titles as in the skeleton."),
-    "review.p.blocked": ("0절 '막힌 것'이 비었다. 막힌 것이 없으면 `없음`이라고 쓴다.", "Section 0 (blocked) is empty. Write `없음` when nothing blocked the review."),
+    "review.p.blocked": ("0절 '막힌 것'이 비었다. 막힌 것이 없으면 `없음`이라고 쓴다.", "Section 0 (blocked) is empty. Write `none` when nothing blocked the review."),
     "review.p.nogit": ("0절: git이 없거나 깨져 있다는 것이 빠졌다. 되돌릴 수단이 없으니 0절에 적고 보고할 때 먼저 말한다.",
                        "Section 0: it does not say that git is missing or broken. There is no way back, so write it there and say it first in the report."),
     "review.p.title": ("%s: 제목이 아직 틀의 글이다. 한 줄 요약으로 바꾼다.", "%s: the title is still the skeleton's text. Replace it with a one-line summary."),
     "review.p.cite": ("%s: 증거 %s", "%s: evidence %s"),
-    "review.p.conf": ("%s: 확신도가 비었거나 형식이 다르다. 확실, 가능성 있음, 추측 중 하나를 쓴다.", "%s: confidence is empty or malformed. One of 확실, 가능성 있음, 추측."),
+    "review.p.conf": ("%s: 확신도가 비었거나 형식이 다르다. 확실, 가능성 있음, 추측 중 하나를 쓴다.", "%s: confidence is empty or malformed. One of certain, possible, guess."),
     "review.p.input": ("%s: '확실'인데 `- 입력:`이 비었다. 어떤 상황·입력에서 생기는지 적는다. 모르면 '가능성 있음'으로 내린다.",
-                       "%s: marked 확실 but `- 입력:` is empty. Name the situation or input. Lower it to 가능성 있음 if unknown."),
+                       "%s: marked certain but `- Input:` is empty. Name the situation or input. Lower it to possible if unknown."),
     "review.p.result": ("%s: '확실'인데 `- 결과:`가 비었다. 지금 무엇이 되고 무엇이 되어야 하는지 적는다.",
-                        "%s: marked 확실 but `- 결과:` is empty. Say what happens now and what should happen."),
+                        "%s: marked certain but `- Result:` is empty. Say what happens now and what should happen."),
     "review.p.unsure": ("%s: '확실'인데 5절(확인하지 못한 것)에 이 버그가 나온다. 입력이 실제로 생기는지 확인하지 못했으면 '가능성 있음'으로 내린다. "
                         "확인했으면 그 줄을 증거에 더하고 5절을 고친다. 5절에서 번호만 지우지 않는다.",
-                        "%s: marked 확실, but section 5 (not confirmed) mentions this bug. Lower it to 가능성 있음 if you could not confirm that the input "
+                        "%s: marked certain, but section 5 (not confirmed) mentions this bug. Lower it to possible if you could not confirm that the input "
                         "happens. If you did confirm it, add that line as evidence and correct section 5. Do not just delete the number from section 5."),
     "review.p.noevidence": ("%s: '%s'인데 확인된 증거가 없다. `파일:줄 >> 내용`을 붙이거나 '추측'으로 내린다.",
-                            "%s: '%s' without verified evidence. Add `file:line >> text` or lower it to 추측."),
-    "review.p.noevidence.item": ("%s: 확인된 증거가 없다. `- 증거: 파일:줄 >> 내용`을 붙인다.", "%s: no verified evidence. Add `- 증거: file:line >> text`."),
+                            "%s: '%s' without verified evidence. Add `file:line >> text` or lower it to guess."),
+    "review.p.noevidence.item": ("%s: 확인된 증거가 없다. `- 증거: 파일:줄 >> 내용`을 붙인다.", "%s: no verified evidence. Add `- Evidence: file:line >> text`."),
     "review.p.negative": ("%s: '%s' 같은 부정 주장에 도구 기록이 없다. `refs <이름>`(또는 `state <이름>`)을 돌리고 항목에 `[refs 이름]`을 붙인다.",
                           "%s: the negative claim '%s' has no tool record. Run `refs <name>` (or `state <name>`) and put `[refs name]` in the item."),
     "review.p.norecord": ("%s: [%s %s]를 적었지만 그 도구를 돌린 기록이 없다. 실제로 돌린 뒤 다시 검사한다.",
                           "%s: [%s %s] is written, but there is no record of running that tool. Run it, then check again."),
+    "review.p.oldrecord": ("%s: [%s %s]의 기록이 오래됐다. 그 뒤에 %s 파일이 바뀌었다. 도구를 다시 돌린다.",
+                           "%s: the record of [%s %s] is out of date: %s changed after it. Run the tool again."),
+    "review.w.contrary": ("%s: 없다고 했는데 [%s %s] 기록에는 쓰는 곳이 있다: %s. 주장을 고치거나, 그곳이 왜 해당하지 않는지 항목에 적는다.",
+                          "%s: the item says there is none, but the record of [%s %s] shows a use: %s. Correct the claim, or say in the item why that place does not count."),
+    "review.w.partial": ("%s: [%s %s]는 일부 파일을 읽지 못한 채 나온 결과다. '없다'고 단정하지 말고 못 본 곳이 있다고 적는다.",
+                         "%s: [%s %s] could not read every file. Do not state that there is none; say that some places were not searched."),
+    "review.c.look": ("다시 볼 것 %d개 (검사는 이것 때문에 실패하지 않는다):", "%d to look at again (the check does not fail because of these):"),
     "review.p.noitems": ("항목(B1, R1, D1, N1 ...)이 하나도 없다. 버그가 없으면 1절에 `없음`을 쓰고, 확인한 것을 4절에 N 항목으로 적는다.",
-                         "No items (B1, R1, D1, N1 ...). If there are no bugs, write `없음` in section 1 and list what you checked as N items in section 4."),
+                         "No items (B1, R1, D1, N1 ...). If there are no bugs, write `none` in section 1 and list what you checked as N items in section 4."),
     "review.c.head": ("# 검토 검사: %s", "# Review check: %s"),
     "review.c.item": ("항목", "item"), "review.c.conf": ("확신도", "confidence"),
-    "review.c.bugs": ("버그: 확실 %d / 가능성 있음 %d / 추측 %d", "Bugs: 확실 %d / 가능성 있음 %d / 추측 %d"),
+    "review.c.bugs": ("버그: 확실 %d / 가능성 있음 %d / 추측 %d", "Bugs: certain %d / possible %d / guess %d"),
     "review.c.fix": ("고칠 것 %d개 (검토문을 고친 뒤 review check를 다시 실행한다. 증거를 못 대면 확신도를 내리거나 5절로 옮긴다):",
                      "%d things to fix (fix the review, then run review check again. Lower the confidence or move it to section 5 when you cannot show evidence):"),
     "review.c.pass": ("검사 통과: 항목마다 확인된 증거가 있고, 부정 주장에는 도구 기록이 있다.", "Check passed: every item has verified evidence and every negative claim has a tool record."),
@@ -692,6 +705,21 @@ def set_lang(code: str | None) -> None:
     global _lang
     if code in ("ko", "en"):
         _lang = code
+
+
+def tr(korean: str) -> str:
+    """A sentence written in Korean in the code, in the language in use."""
+    if lang() != "en":
+        return korean
+    from .en import EN
+    return EN.get(korean, korean)
+
+
+def names(text: str) -> str:
+    if lang() != "en":
+        return text
+    from .en import names as english
+    return english(text)
 
 
 def t(key: str, *args) -> str:

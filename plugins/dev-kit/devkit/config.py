@@ -22,7 +22,7 @@ DEFAULTS = {
     "plan_step_files_max": 5,
     "profile": "auto",            # auto | none | unreal | unity | godot
     "large_binary_kb": 1024,
-    "lang": "auto",               # auto | ko | en (auto detects OS locale)
+    "lang": "auto",               # auto | ko | en (auto: the installer's language, else the OS locale)
     "history_commits": 500,
     "hook_budget_s": 5.0,
     "judge_words": ["판정", "채점", "검수", "리뷰", "review", "grade", "verdict", "bug-verdict"],
@@ -88,7 +88,16 @@ def resolve_lang(configured: str | None) -> str:
         return env
     if configured in ("ko", "en"):
         return configured
-    return detect_os_lang()
+    return installed_lang() or detect_os_lang()
+
+
+def installed_lang() -> str | None:
+    """The language the installer was run in: it left the word next to the plugin."""
+    try:
+        word = (Path(__file__).resolve().parent.parent / "installed_lang").read_text(encoding="utf-8-sig").strip().lower()
+    except (OSError, ValueError):
+        return None
+    return word if word in ("ko", "en") else None
 
 
 def _read(path: Path, issues: list | None = None) -> dict:

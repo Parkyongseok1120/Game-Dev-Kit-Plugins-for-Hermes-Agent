@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .lang import kind_of
-from .msg import t
+from .msg import t, tr
 from .util import Fail, decode, native_path, path_chunks, read_file, short, to_lines
 
 INDEX = "<index>"           # the staged content: what `git commit` would record
@@ -90,6 +90,29 @@ def git(repo, *args: str, check: bool = True) -> str:
 
 def git_ok(repo, *args: str) -> bool:
     return run_git(repo, *args).returncode == 0
+
+
+_aliases: dict = {}
+
+
+def git_aliases(folder: str) -> dict:
+    """The git aliases that hold in this folder, {name: command line}. Kept for a minute."""
+    key = os.path.normcase(os.path.abspath(folder))
+    kept = _aliases.get(key)
+    if kept and time.monotonic() - kept[0] < 60:
+        return kept[1]
+    out: dict = {}
+    try:
+        for row in git(folder, "config", "-z", "--get-regexp", r"^alias\.", check=False).split("\0"):
+            name, _, value = row.partition("\n")
+            if name.lower().startswith("alias.") and value.strip():
+                out[name[6:].lower()] = value.strip()
+    except (Fail, OSError):
+        return out
+    if len(_aliases) > 50:
+        _aliases.clear()
+    _aliases[key] = (time.monotonic(), out)
+    return out
 
 
 def rev(repo, name: str) -> str | None:
@@ -189,14 +212,14 @@ def default_base(repo, given: str | None) -> tuple[str | None, str]:
     if given:
         if not rev(repo, given):
             raise Fail(t("git.nobase", given))
-        return given, "--base로 지정"
+        return given, tr("--base로 지정")
     head = git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False).strip()
     local = head.split("/", 1)[1] if "/" in head else ""
-    for name, why in ((local, "origin의 기본 브랜치와 같은 이름"), (head, "origin의 기본 브랜치"), ("main", "이름으로 추정"),
-                      ("master", "이름으로 추정"), ("trunk", "이름으로 추정"), ("develop", "이름으로 추정")):
+    for name, why in ((local, tr("origin의 기본 브랜치와 같은 이름")), (head, tr("origin의 기본 브랜치")), ("main", tr("이름으로 추정")),
+                      ("master", tr("이름으로 추정")), ("trunk", tr("이름으로 추정")), ("develop", tr("이름으로 추정"))):
         if name and rev(repo, name):
             return name, why
-    return None, "찾지 못함"
+    return None, tr("찾지 못함")
 
 
 def branch_tip(repo, name: str) -> str | None:

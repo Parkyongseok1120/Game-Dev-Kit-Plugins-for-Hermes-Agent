@@ -5,6 +5,7 @@
 # Options:
 #   --plugins calculator,fresh-facts,dev-kit[,unreal-autoindex]
 #   --hermes-home PATH   --repo OWNER/REPO   --ref BRANCH_OR_TAG   --restart yes|no   --quiet
+#   --lang ko|en           language of the dev-kit skills and messages (default: HERMES_PLUGINS_LANG, else the locale)
 #   --lock-skills yes|no   stop Hermes from rewriting the dev-kit skills on its own (default: leave as is)
 set -euo pipefail
 
@@ -15,6 +16,7 @@ PLUGINS_ARG="${HERMES_PLUGINS_SELECT:-calculator,fresh-facts,dev-kit}"
 RESTART="no"
 LOCK_SKILLS=""
 QUIET=0
+LANG_ARG="${HERMES_PLUGINS_LANG:-}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -23,17 +25,23 @@ while [[ $# -gt 0 ]]; do
     --repo) REPO="$2"; shift 2 ;;
     --ref) REF="$2"; shift 2 ;;
     --restart) RESTART="$2"; shift 2 ;;
+    --lang) LANG_ARG="${2:-}"; shift 2 ;;
     --lock-skills)
       LOCK_SKILLS="${2:-}"
       [[ "$LOCK_SKILLS" == "yes" || "$LOCK_SKILLS" == "no" ]] || { echo "--lock-skills takes yes or no" >&2; exit 1; }
       shift 2 ;;
     --quiet|-q) QUIET=1; shift ;;
     -h|--help)
-      echo "Usage: install.sh [--plugins calculator,fresh-facts,dev-kit] [--hermes-home PATH] [--restart yes|no] [--lock-skills yes|no] [--quiet]"
+      echo "Usage: install.sh [--plugins calculator,fresh-facts,dev-kit] [--hermes-home PATH] [--restart yes|no] [--lang ko|en] [--lock-skills yes|no] [--quiet]"
       exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
+
+if [[ -z "$LANG_ARG" ]]; then
+  case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ko*|KO*) LANG_ARG=ko ;; *) LANG_ARG=en ;; esac
+fi
+[[ "$LANG_ARG" == "ko" || "$LANG_ARG" == "en" ]] || { echo "--lang takes ko or en" >&2; exit 1; }
 
 CFG="$HERMES_HOME_ARG/config.yaml"
 # hermes must act on the same home as this script, not on the default one
@@ -103,6 +111,16 @@ for p in "${SELECTED[@]}"; do
   cp -R "$SRC_PLUGINS/$p" "$DST"
   find "$DST" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
   echo "Installed plugin: $p"
+  if [[ "$p" == "dev-kit" ]]; then
+    printf '%s' "$LANG_ARG" > "$DST/installed_lang"      # the kit speaks this language (its own setting still wins)
+  fi
+  SHARED="$HERMES_HOME_ARG/toolkit/hcalc.py"
+  if [[ "$p" == "calculator" && -f "$SHARED" ]]; then    # the calculator prefers this shared copy: an old one would stay in use
+    mkdir -p "$BACKUP/toolkit"
+    cp "$SHARED" "$BACKUP/toolkit/hcalc.py"
+    cp "$DST/hcalc.py" "$SHARED"
+    echo "Updated the shared calculator: $SHARED"
+  fi
 done
 
 for p in "${SELECTED[@]}"; do
@@ -111,7 +129,10 @@ for p in "${SELECTED[@]}"; do
       if [[ -d "$SRC_SKILLS/$skill" ]]; then
         mkdir -p "$HERMES_HOME_ARG/skills/$skill"
         cp -R "$SRC_SKILLS/$skill/." "$HERMES_HOME_ARG/skills/$skill/"
-        rm -f "$HERMES_HOME_ARG/skills/$skill/SOUL-addition.md"
+        if [[ "$LANG_ARG" == "en" && -f "$SRC_SKILLS/$skill/SKILL.en.md" ]]; then
+          cp "$SRC_SKILLS/$skill/SKILL.en.md" "$HERMES_HOME_ARG/skills/$skill/SKILL.md"
+        fi
+        rm -f "$HERMES_HOME_ARG/skills/$skill/SOUL-addition.md" "$HERMES_HOME_ARG/skills/$skill/SKILL.en.md"
         echo "Installed skill: $skill"
       fi
     done

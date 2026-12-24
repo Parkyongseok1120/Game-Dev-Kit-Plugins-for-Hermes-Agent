@@ -1,8 +1,0 @@
-{
-  "recommendations": [
-    "ms-vscode.cpptools",
-    "ms-vscode.cmake-tools",
-    "ms-dotnettools.csharp",
-    "EditorConfig.EditorConfig"
-  ]
-}

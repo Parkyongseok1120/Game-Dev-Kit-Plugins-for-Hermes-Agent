@@ -73,7 +73,7 @@ t = msg.t
 
 _ctx = None
 _lock = threading.Lock()
-_pending = {}            # tool_call_id -> (repo, gate result, decision): read back by transform_tool_result
+_pending = {}            # tool_call_id -> [(repo, gate result, decision)]: read back by transform_tool_result
 _edit_paths = {}         # tool_call_id -> (repo, path, optional warn text): post-edit quicklint/warn
 _fresh = set()           # conversations that just started
 _errors = []             # the kit's own recent errors: (time, hook, text)
@@ -213,7 +213,19 @@ def on_pre_tool_call(tool_name="", args=None, task_id="", session_id="", tool_ca
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         return None
-    if not gate.mentions_commit(command):
+    note = None
+    if editguard.may_write(command):
+        try:
+            folder = _command_folder(args, task_id)
+            eg = editguard.check_command(command, folder, _load_cfg(_repo_of(folder)))
+            if eg is not None and eg["action"] in ("block", "approve"):
+                return {k: eg[k] for k in ("action", "message", "rule_key") if k != "rule_key" or eg["action"] == "approve"}
+            note = eg["message"] if eg else None
+        except Exception as exc:
+            _note_error("pre_tool_call edit", exc)
+    if note:
+        _keep(tool_call_id, [(None, None, {"message": note})])
+    if not (gate.mentions_commit(command) or gate.may_alias(command)):
         return None                                   # the common case: plain string checks only
     try:
         return _gate_commit(command, args, task_id, tool_call_id)
@@ -222,38 +234,51 @@ def on_pre_tool_call(tool_name="", args=None, task_id="", session_id="", tool_ca
         return None
 
 
-def _gate_commit(command, args, task_id, tool_call_id):
-    info = gate.parse_command(command, _command_folder(args, task_id))
-    if not info or info.get("dry_run"):
-        return None
-    repo = _repo_of(info["cwd"])
-    if repo is None:
-        return None
-    cfg = _load_cfg(repo)
-    if cfg.get("gate") == "off":
-        return None
-    result, err = gate.run_budgeted(lambda: gate.evaluate(repo, cfg, info=info, source="hook"), _budget(cfg))
-    if result is None:
-        _note_error("gate", err or "no result")
-        gate.log(repo, {"source": "hook", "mode": cfg.get("gate"), "findings": [], "title": "", "target": None},
-                 "skipped", {"error": err})
-        if tool_call_id:                              # not silent: the model reads under the result that nothing was checked
-            with _lock:
-                _pending[tool_call_id] = (repo, None, {"message": t("gate.skipped", err or "no result")})
-        return None
-    decision = gate.decide(repo, result)
-    gate.log(repo, result, decision["action"], {"tool_call_id": tool_call_id or ""})
-    if decision["action"] == "block":
-        return {"action": "block", "message": t("gate.block.head") + "\n" + decision["message"]}
+def _keep(tool_call_id, items):
+    """What transform_tool_result will say under the result of this call."""
+    if not tool_call_id or not items:
+        return
     with _lock:
-        if tool_call_id:
-            _pending[tool_call_id] = (repo, result, decision)
-            while len(_pending) > 50:
-                _pending.pop(next(iter(_pending)))
-    if decision["action"] == "approve":
-        first = next((f for f in result["findings"] if f["cls"] == "approve"), None)
-        return {"action": "approve", "message": t("gate.approve.head") + "\n" + decision["message"],
-                "rule_key": "dev-kit:%s" % (first["key"] if first else "gate")}
+        _pending[tool_call_id] = _pending.get(tool_call_id, []) + items
+        while len(_pending) > 50:
+            _pending.pop(next(iter(_pending)))
+
+
+def _gate_commit(command, args, task_id, tool_call_id):
+    first = gate.parse_command(command, _command_folder(args, task_id), gitio.git_aliases)
+    if not first or first.get("dry_run"):
+        return None
+    infos = [first] + first.pop("others", [])
+    approvals, items = [], []
+    for info in infos:
+        repo = None if info.get("lost") else _repo_of(info["cwd"])
+        if repo is None:
+            why = t("gate.nowhere", info["lost"]) if info.get("lost") else \
+                t("gate.newrepo", info["cwd"]) if re.search(r"\b(?:init|clone|worktree)\b", command) else ""
+            if why:                                       # not silent: the model reads under the result that nothing was checked
+                items.append((None, None, {"message": t("gate.skipped", why)}))
+            continue
+        cfg = _load_cfg(repo)
+        if cfg.get("gate") == "off":
+            continue
+        result, err = gate.run_budgeted(lambda: gate.evaluate(repo, cfg, info=info, source="hook"), _budget(cfg) / len(infos))
+        if result is None:
+            _note_error("gate", err or "no result")
+            gate.log(repo, {"source": "hook", "mode": cfg.get("gate"), "findings": [], "title": "", "target": None},
+                     "skipped", {"error": err})
+            items.append((repo, None, {"message": t("gate.skipped", err or "no result")}))
+            continue
+        decision = gate.decide(repo, result)
+        gate.log(repo, result, decision["action"], {"tool_call_id": tool_call_id or ""})
+        if decision["action"] == "block":
+            return {"action": "block", "message": t("gate.block.head") + "\n" + decision["message"]}
+        items.append((repo, result, decision))
+        if decision["action"] == "approve":
+            approvals.append((decision["message"], next((f["key"] for f in result["findings"] if f["cls"] == "approve"), "gate")))
+    _keep(tool_call_id, items)
+    if approvals:
+        return {"action": "approve", "message": t("gate.approve.head") + "\n" + "\n".join(m for m, _ in approvals),
+                "rule_key": "dev-kit:%s" % approvals[0][1]}
     return None
 
 
@@ -441,18 +466,16 @@ def _tool_notes(tool_name, result, tool_call_id):
     if tool_name != TERMINAL:
         return None
     with _lock:
-        item = _pending.pop(tool_call_id, None)
-    if not item:
+        kept = _pending.pop(tool_call_id, None)
+    if not kept:
         return None
     try:
-        repo, res, decision = item
         notes = []
-        if res is None:
-            res = {"findings": []}
-            notes.append(decision["message"])
-        if res["findings"]:
-            notes.append(decision["message"])
-        if _exit_code(result) == 0:
+        for repo, res, decision in kept:
+            if res is None or res["findings"]:
+                notes.append(decision["message"])
+            if res is None or _exit_code(result) != 0:
+                continue
             done = anchor.commit_passed(repo, res)
             if done:
                 notes.append(t("hook.task_done", done["id"], done["id"]))

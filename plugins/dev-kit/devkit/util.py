@@ -190,3 +190,41 @@ def locate(repo: Path, given: str) -> Path:
     if path.is_absolute():
         return path
     return repo / path if (repo / path).exists() else path.resolve()
+
+
+# ------------------------------------------------------------------ keys in saved output
+SECRET_RE = re.compile(
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{60,}\b"
+    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}\b"
+    r"|\bsk-(?:proj-|ant-(?:api\d+-)?)?[A-Za-z0-9_-]{32,}"
+    r"|\bAIza[0-9A-Za-z_-]{35}\b"
+    r"|\b[rs]k_live_[0-9a-zA-Z]{24,}\b"
+    r"|\bglpat-[A-Za-z0-9_-]{20,}\b|\bnpm_[A-Za-z0-9]{36}\b")
+_KEY_LINES = re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY[A-Z ]*-----)(.*?)(-----END [A-Z ]*PRIVATE KEY[A-Z ]*-----|\Z)", re.S)
+_KEY_VALUE = re.compile(
+    r"(\b[A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|ACCESS_KEY)[A-Z0-9_]*[ \t]*=[ \t]*[\"']?)([^\s\"']{6,})"
+    r"|((?i:authorization)[\"']?[ \t]*[:=][ \t]*[\"']?(?i:bearer|basic)[ \t]+)([^\s\"']{6,})"
+    r"|([\"'](?i:password|passwd|secret|client_secret|api_?key|access_token|refresh_token)[\"'][ \t]*:[ \t]*[\"'])([^\s\"']{6,})")
+MASK = "****"
+
+
+def mask_secrets(text: str) -> str:
+    """Keys and passwords -> `****`, for output that is kept on disk. The number of lines stays the same."""
+    if "PRIVATE KEY" in text:
+        text = _KEY_LINES.sub(lambda m: m.group(1) + re.sub(r"[^\s]+", MASK, m.group(2)) + m.group(3), text)
+    text = _KEY_VALUE.sub(lambda m: next(g for g in m.groups()[::2] if g) + MASK, text)
+    return SECRET_RE.sub(lambda m: m.group(0) if "PRIVATE KEY" in m.group(0) else m.group(0)[:4] + MASK, text)
+
+
+def mask_file(path: Path) -> None:
+    """The same for a log that a command has just written; an unchanged file is not touched."""
+    try:
+        raw = path.read_bytes()
+        text = decode(raw)
+        clean = mask_secrets(text)
+        if clean != text:
+            path.write_bytes(clean.encode("utf-8", "replace"))
+    except OSError:
+        pass

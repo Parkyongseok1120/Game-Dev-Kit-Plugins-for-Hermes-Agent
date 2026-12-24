@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 from direct_rag_freshness_rows import project_collection_fingerprint, project_row_facts
 from direct_rag_generation_identity import read_consistent_index_manifest
-from direct_rag_project_selectors import exact_project_descriptor
+from direct_rag_project_selectors import descriptor_for_indexed_root, exact_project_descriptor
 from direct_rag_source_snapshot import source_snapshot
 from workspace_paths import filesystem_path_identity, resolve_active_project_path
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -35,6 +35,23 @@ def _selected_projects(projects: Any, workspace: Path | None) -> tuple[list[Path
         elif descriptor not in selected:
             selected.append(descriptor)
     return selected, selectors, unresolved
+
+
+def _resolve_by_index(index: Path, selected: list[Path], names: list[str], generation: str | None) -> list[str]:
+    """A bare project name that the index knows under exactly one root is that project. Adds to `selected`; returns the rest."""
+    if not names or not index.is_file():
+        return names
+    from direct_rag_selection import exact_project_roots
+
+    left = []
+    for name in names:
+        roots, ambiguous = exact_project_roots(index, [name], active_project=None, use_active=False, expected_generation=generation)
+        descriptor = descriptor_for_indexed_root(str(roots[0]), name) if len(roots) == 1 and not ambiguous else None
+        if descriptor is None:
+            left.append(name)
+        elif descriptor not in selected:
+            selected.append(descriptor)
+    return left
 
 
 def _index_fingerprint(index: Path, expected_generation: str | None) -> str:
@@ -68,6 +85,7 @@ def _project_state(index: Path, project: Path, snapshot: dict, generation: str |
 def project_freshness(index: Path, *, search_mode: str = "auto", projects: Any = None,
                       workspace: Path | None = None, expected_generation: str | None = None) -> dict[str, Any]:
     selected, selectors, unresolved = _selected_projects(projects, workspace)
+    unresolved = _resolve_by_index(index, selected, unresolved, expected_generation)
     fingerprint = _index_fingerprint(index, expected_generation)
     # A cache hit must observe current inputs first, including additions/deletions.
     snapshots = [source_snapshot(project) for project in selected]

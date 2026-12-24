@@ -19,7 +19,7 @@ from pathlib import Path
 from . import config, folder, profiles, repomap
 from .gitio import run_git
 from .lang import Lang, code_mask, kind_of
-from .msg import t
+from .msg import names, t
 from .util import Fail, decode, say, short
 
 GENERAL_SURFACE = (
@@ -249,7 +249,7 @@ def render(res: dict, limit: int = 60) -> str:
                 for p in group:
                     first.setdefault(p["path"], p["line"])
                 for path, n in per.most_common():
-                    L.append("    %s:%d (%d곳)" % (path, first[path], n))
+                    L.append("    %s:%d (%s)" % (path, first[path], t("impact.places", n)))
         if total > budget:
             L.append("  " + t("impact.capped", total, budget))
         if res["docs"]:
@@ -263,14 +263,14 @@ def render(res: dict, limit: int = 60) -> str:
     if res["together"]:
         L.append(t("impact.together", len(res["together"]), res["history_commits"]))
         for p, other, n, c in res["together"][:15]:
-            L.append("    %s (%s와 %d/%d번)" % (other, p, n, c))
+            L.append("    " + t("impact.pair", other, p, n, c))
     if res["tests"]:
         L.append(t("impact.tests", len(res["tests"])))
         for p, why in res["tests"][:15]:
             L.append("    %s (%s)" % (p, why))
     elif res["mode"] == "file" or not [p for p in res.get("places", []) if p["role"] == "test"]:
         L.append(t("impact.notests"))
-    return "\n".join(L)
+    return names("\n".join(L))
 
 
 # ------------------------------------------------------------------ command line

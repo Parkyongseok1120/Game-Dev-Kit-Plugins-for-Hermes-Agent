@@ -146,7 +146,7 @@ def skeleton(f: dict) -> str:
         "| C1. <기준> | <충족|미충족|미확인|해당 없음> | <증거> |"
     if not ko:
         rows = rows.replace("<충족|미충족|미확인|해당 없음>", "<met|not met|unchecked|n/a>").replace(
-            "<증거: `파일:줄 >> 내용`, 또는 사실[검증]>", "<evidence: `file:line >> text`, or facts[verify]>")
+            "<증거: `파일:줄 >> 내용`, 또는 사실[검증]>", "<evidence: `file:line >> text`, or facts[verify]>").replace("<기준>", "<criterion>").replace("<증거>", "<evidence>")
     head_ = t("report.s.title", title)
     facts_block = "%s sha1:%s -->\n%s\n%s" % (BEGIN, _digest(body), body, END)
     if ko:

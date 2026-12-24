@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from .lang import DOC_EXT, EXT_ALT, SKIP_DIRS
+from .msg import tr
 from .util import Fail, indent_of, read_file
 
 LIST_RE = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?(.*)$")
@@ -188,7 +189,7 @@ def find_task_text(repo: Path, task_id: str, sheet: str | None) -> dict | None:
             lines = read_file(path)
         except OSError:
             if sheet:
-                raise Fail("지시서 파일을 읽지 못했다: %s" % path)
+                raise Fail(tr("지시서 파일을 읽지 못했다: %s") % path)
             continue
         hits = 0
         for no, line in enumerate(lines, 1):

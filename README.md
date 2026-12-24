@@ -42,7 +42,7 @@ This opens the same installer and downloads the latest files from GitHub. To ins
 $env:HERMES_PLUGINS_SELECT="calculator,fresh-facts,dev-kit"; irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/install.ps1 | iex
 ```
 
-**Language:** Korean on Korean Windows, English everywhere else. Switch with the button in the title bar, `-Lang ko|en`, or `$env:HERMES_PLUGINS_LANG="en"` for the one-liner.
+**Language:** Korean on Korean Windows, English everywhere else. Switch with the button in the title bar, `-Lang ko|en`, or `$env:HERMES_PLUGINS_LANG="en"` for the one-liner (`--lang ko|en` for `install.sh`). The four skills are installed in the same language, and the review, verdict and plan checks read forms in either one.
 
 **Intro:** about 6 seconds; click or press any key to skip. It is not shown with `-NoIntro` or when Windows animation effects are off.
 
@@ -93,12 +93,12 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
 
 | Setting | Values | Default |
 |---|---|---|
-| `gate` | `off`, `warn`, `block` | `warn` |
-| `edit_guard` | `off`, `warn`, `approve`, `block` | `block` |
-| `output_trim` | `on`, `off` | `on` |
+| `gate` | `off`, `warn`, `block` | `warn` (follows git aliases, variables set in the same command, and `cd` into another repository) |
+| `edit_guard` | `off`, `warn`, `approve`, `block` | `block` (also covers terminal commands that write to a protected file: `>`, `tee`, `sed -i`, `Set-Content`; files written from inside a script such as `python -c` are not seen) |
+| `output_trim` | `on`, `off` | `on` (the full output is saved under `~/.dev-kit` with keys and passwords masked, and removed after 14 days) |
 | `quicklint` | `on`, `off` | `on` |
 | `answer_check` | `on`, `off` | `on` (adds a note under the final answer when a cited `file:line` does not match the file, or when a code review skipped `review check`; the answer itself is not changed) |
-| `lang` | `auto`, `ko`, `en` | `auto` (OS locale) |
+| `lang` | `auto`, `ko`, `en` | `auto` (the language chosen in the installer, else the OS locale) |
 
 ---
 
@@ -122,7 +122,10 @@ User history (`~/.dev-kit`) and Unreal indexes (`~/.evidence-first/indexes`) are
 python -m unittest discover -s tests -v
 hermes plugins validate plugins/dev-kit
 hermes plugins validate plugins/unreal-autoindex
+python tools/bundle_ue.py --check                       # the Unreal search server has every file it needs
+python tools/bundle_ue.py --from <original folder>      # rebuild plugins/unreal-autoindex/ue from its own project
 ```
+The tests also run the install and uninstall scripts against a made-up Hermes home; your own Hermes is not touched.
 Rebuild Windows SFX installers from the repo tree:
 ```powershell
 powershell -ExecutionPolicy Bypass -File build.ps1 -FromRepo

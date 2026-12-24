@@ -17,7 +17,7 @@ from pathlib import Path
 from . import verify
 from .gitio import kit_home, state_dir
 from .msg import t
-from .util import short
+from .util import mask_secrets, short
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _API_HALLUCINATION = re.compile(
@@ -50,6 +50,8 @@ _COMPILER_NOISE_RE = re.compile(
 )
 
 KEEP_OUTPUTS = 50
+KEEP_DAYS = 14
+_swept = False
 _lock = threading.Lock()
 _recent_errors: "OrderedDict[str, tuple[str, int]]" = OrderedDict()  # session_key -> (sig, streak)
 
@@ -89,6 +91,21 @@ def _track_error(session_key: str, err_line: str | None, returncode) -> int:
         return streak
 
 
+def _sweep() -> None:
+    """Once per run: saved outputs of every project that are older than KEEP_DAYS go away."""
+    global _swept
+    if _swept:
+        return
+    _swept = True
+    limit = time.time() - KEEP_DAYS * 86400
+    for p in kit_home().glob("*/outputs/*.log"):
+        try:
+            if p.stat().st_mtime < limit:
+                p.unlink()
+        except OSError:
+            continue
+
+
 def _save_full(text: str, repo: Path | None) -> Path | None:
     try:
         base = (state_dir(repo, make=True) if repo is not None else (kit_home() / "global")) / "outputs"
@@ -96,10 +113,11 @@ def _save_full(text: str, repo: Path | None) -> Path | None:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         digest = hashlib.sha1(text[:4096].encode("utf-8", "replace")).hexdigest()[:6]
         path = base / f"{stamp}-{digest}.log"
-        path.write_text(text, encoding="utf-8", errors="replace")
+        path.write_text(mask_secrets(text), encoding="utf-8", errors="replace")
         old = sorted(base.glob("*.log"))
         for p in old[:-KEEP_OUTPUTS]:
             p.unlink(missing_ok=True)
+        _sweep()
         return path
     except OSError:
         return None

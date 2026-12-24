@@ -19,9 +19,14 @@ Tests:
 """
 from __future__ import annotations
 
+import ast
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -949,6 +954,75 @@ class TestDefectsOfTheFullReview(unittest.TestCase):
             shell = os.path.join(p, "..") + "/repo"
             self.assertEqual(self.commit("git add . && git commit -m x", workdir=shell), "block")
 
+    def make_repo(self, name):
+        r = self.box / name
+        r.mkdir()
+        _git(r, "init", "-b", "main")
+        for k, v in (("user.email", "t@example.com"), ("user.name", "T"), ("core.autocrlf", "false")):
+            _git(r, "config", k, v)
+        (r / "a.py").write_text("x = 1\n", encoding="utf-8")
+        _git(r, "add", "-A")
+        _git(r, "commit", "-m", "init")
+        return r
+
+    def after(self, command, code=0):
+        return self.dk.on_transform_tool_result("terminal", {"command": command}, json.dumps({"exit_code": code}), tool_call_id="c") or ""
+
+    def test_commits_behind_variables_aliases_and_other_folders(self):
+        self.ctx.cfg["gate"] = "block"
+        good, bad = self.make_repo("good"), self.make_repo("bad one")
+        (bad / "z.py").write_text(self.CONFLICT, encoding="utf-8")
+        for k, v in (("alias.ci", "commit"), ("alias.save", "!git add -A && git commit"), ("alias.st", "status"),
+                     ("alias.cam", "commit -a -m"), ("alias.loop", "loop")):
+            _git(bad, "config", k, v)
+        b = str(bad).replace("\\", "/")
+        self.ctx.cwd = str(good)
+        for command in ('D="%s"; cd "$D" && git add -A && git commit -m x' % b, 'export D="%s"\ncd "${D}"\ngit add . && git commit -m x' % b,
+                        'git commit --allow-empty -m a && cd "%s" && git add -A && git commit -m b' % b,
+                        'cd "%s" && git add -A && git ci -m x' % b, 'cd "%s" && git save -m x' % b,
+                        'cd "%s" && cd "$(git rev-parse --show-toplevel)" && git add -A && git commit -m x' % b,
+                        '$d = "%s"; cd $d; git add -A; git commit -m x' % b, 'git -C "%s" save -m x' % b):
+            with self.subTest(command):
+                shutil.rmtree(os.environ["DEVKIT_HOME"], ignore_errors=True)      # the same finding is let through the second time
+                self.assertEqual(self.commit(command), "block", self.dk._errors)
+        self.ctx.cwd = str(bad)
+        for command in ("git st", "git loop", "git ci --dry-run", 'cd "%s" && git add -A && git commit -m x' % str(good).replace("\\", "/"),
+                        "git add -A; cd '%s' && git commit --allow-empty -m x" % str(good).replace("\\", "/")):
+            with self.subTest(command):
+                self.assertIsNone(self.commit(command), self.dk._errors)
+                self.assertNotIn("검사하지 못했다", self.after(command))
+        unknown = 'cd "$(some-tool)" && git commit -m x'
+        self.assertIsNone(self.commit(unknown))
+        self.assertIn("some-tool", self.after(unknown))
+        parse = self.dk.gate.parse_command
+        self.assertEqual(parse("git commit -m 'costs $FIVE `a`'", str(good))["message"], "costs $FIVE `a`")
+        self.assertFalse(parse('git commit -m "costs $FIVE_X"', str(good))["message_known"])
+        self.assertFalse(self.dk.gate.may_alias("git status && git log -1 && echo digit xx"))
+
+    def test_terminal_writes_to_engine_files_are_guarded(self):
+        d = self.box / "Game"
+        (d / "Assets").mkdir(parents=True)
+        (d / "Assets" / "P.prefab").write_text("%YAML 1.1\n", encoding="utf-8")
+        (d / "big.cpp").write_text("".join("int a%d;\n" % i for i in range(200)), encoding="utf-8")
+        self.ctx.cwd = str(d)
+        for command in ("echo x > Content/A.uasset", "cd Assets && sed -i 's/a/b/' P.prefab", "echo x | tee -a Assets/P.prefab",
+                        "F=Assets/P.prefab; echo x >> \"$F\"", "sed -i -e s/a/b/ Assets/*.prefab", "cat a 2>&1 >X.generated.h",
+                        "find . -name '*.prefab' -exec sed -i s/a/b/ {} +", "find . -name '*.prefab' | xargs sed -i s/a/b/",
+                        "powershell -Command \"Set-Content -Path Assets/P.prefab -Value x\"", "dd if=/dev/zero of=A.umap",
+                        "cat > big.cpp <<'EOF'\nint a;\nEOF", "cat <<EOF > big.cpp\n// ... existing code ...\nEOF"):
+            with self.subTest(command):
+                self.assertEqual(self.commit(command), "block", self.dk._errors)
+        for command in ("grep x Assets/P.prefab > out.txt", "cp Assets/P.prefab Assets/Q.prefab", "sed -n 1p Assets/P.prefab", "ls *.uasset 2>/dev/null",
+                        "cat Assets/P.prefab", "echo x > Assets/New.prefab", "cat >> big.cpp <<'EOF'\nint b;\nEOF", "sed 's/a/b/' Assets/P.prefab | head",
+                        "cat > new.cpp <<'EOF'\nint a;\nEOF", "git rm Content/A.uasset", "python x.py <<'EOF' > big.cpp\nprint(1)\nEOF"):
+            with self.subTest(command):
+                self.assertIsNone(self.commit(command), self.dk._errors)
+        self.ctx.cfg["edit_guard"] = "warn"
+        self.assertIsNone(self.commit("echo x > A.uasset"))
+        self.assertIn("A.uasset", self.after("echo x > A.uasset"))
+        self.ctx.cfg["edit_guard"] = "off"
+        self.assertIsNone(self.commit("echo x > A.uasset"))
+
     def test_a_big_commit_is_checked_within_the_time_of_the_hook(self):
         self.ctx.cfg["gate"] = "block"
         r = self.repo()
@@ -1104,6 +1178,209 @@ class TestDefectsOfTheFullReview(unittest.TestCase):
             t0 = time.time()
             mod._AUTO_ATTACHMENT_LINE.sub("", text)
             self.assertLess(time.time() - t0, 2, name)
+
+
+class TestBothLanguages(unittest.TestCase):
+    """The verdict form, the review form and their checks in Korean and English; what is kept in saved outputs."""
+
+    KO = {"verdict": {"met": "충족", "not met": "미충족", "unchecked": "미확인", "n/a": "해당 없음"}, "v": "판정", "e": "증거", "f": "사실", "old": "이전"}
+    HAN = re.compile("[가-힣]")
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.box = Path(self._td.name)
+        self._env = {k: os.environ.get(k) for k in ("DEVKIT_HOME", "DEVKIT_LANG", "BUG_VERDICT_DIR")}
+        os.environ["DEVKIT_HOME"], os.environ["BUG_VERDICT_DIR"] = str(self.box / "kit"), str(self.box / "verdicts")
+        sys.path.insert(0, str(PLUGINS / "dev-kit"))
+        import devkit.config as config
+        import devkit.en as en
+        import devkit.msg as msg
+        import devkit.refs as refs
+        import devkit.review as review
+        import devkit.trim as trim
+        import devkit.util as util
+        import devkit.verdict as verdict
+        self.config, self.en, self.msg, self.refs, self.review, self.trim, self.util, self.verdict = config, en, msg, refs, review, trim, util, verdict
+        self.repo = self.box / "repo"
+        (self.repo / "src").mkdir(parents=True)
+        for a in (("init", "-b", "main"), ("config", "user.email", "t@example.com"), ("config", "user.name", "T"), ("config", "core.autocrlf", "false")):
+            _git(self.repo, *a)
+        self.put("src/cart.py", "def total(prices):\n    return sum(prices)\n\n\ndef unused_helper():\n    return 1\n")
+        self.put("src/shop.py", "from cart import total\n\nprint(total([1, 2]))\n")
+        self.commit("start")
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self._td.cleanup()
+
+    def put(self, name, text):
+        (self.repo / name).write_text(text, encoding="utf-8", newline="\n")
+
+    def commit(self, title):
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-m", title)
+
+    def run_verdict(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = self.verdict.main(list(argv) + ["--repo", str(self.repo)])
+        return code, out.getvalue()
+
+    # ---------------------------------------------------------------- the texts
+    def test_every_korean_sentence_has_its_english(self):
+        spec = re.compile(r"%(?:%|[-\d]*[sd])")
+        for k, v in self.en.EN.items():
+            self.assertEqual(spec.findall(k), spec.findall(v), k)
+            self.assertIsNone(self.HAN.search(v), k)
+        for k, (ko, en) in self.msg.M.items():
+            self.assertIsNone(self.HAN.search(en), k)
+        found = 0
+        for f in (PLUGINS / "dev-kit" / "devkit").glob("*.py"):
+            for node in ast.walk(ast.parse(f.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "tr":
+                    first = node.args[0]
+                    for a in (first.body, first.orelse) if isinstance(first, ast.IfExp) else (first,):
+                        if isinstance(a, ast.Constant) and isinstance(a.value, str) and self.HAN.search(a.value):
+                            found += 1
+                            self.assertIn(a.value, self.en.EN, f.name)
+        self.assertGreater(found, 200)
+        for name, text in self.verdict.PROCEDURE_ITEMS:
+            self.assertIn(text, self.en.EN)
+
+    # ---------------------------------------------------------------- the verdict
+    def fill(self, lang, form, answers):
+        word = (lambda w: self.KO["verdict"][w]) if lang == "ko" else (lambda w: w)
+        v, e = ("판정", "증거") if lang == "ko" else ("Verdict", "Evidence")
+        out, item = [], None
+        for line in form.split("\n"):
+            m = re.match(r"### ([CP]\d+)\.", line)
+            if m:
+                item = m.group(1)
+                if item == "C1":
+                    line = "### C1. an empty cart totals 0"
+            if item and line.startswith("- %s:" % v):
+                line = "- %s: %s" % (v, word(answers[item][0]))
+            elif item and line.startswith("- %s:" % e):
+                line = "- %s: %s" % (e, answers[item][1] if lang == "en" else answers[item][1].replace("facts[", "사실[").replace("old:", "이전:"))
+            out.append(line)
+        return "\n".join(out)
+
+    def test_the_verdict_is_the_same_in_both_languages(self):
+        self.put("src/cart.py", "def total(prices):\n    return sum(prices) if prices else 0\n\n\ndef unused_helper():\n    return 1\n")
+        self.commit("T7 empty cart")
+        good = {"C1": ("met", "src/cart.py:2 >> return sum(prices) if prices else 0"), "P1": ("met", "facts[4]"), "P2": ("met", "facts[2]"),
+                "P3": ("n/a", "there are no tests here"), "P4": ("n/a", "none was asked for"), "P5": ("unchecked", ""),
+                "P6": ("not met", "old:src/cart.py:2 >> return sum(prices)"), "P7": ("met", "facts[3]")}
+        bad = dict(good, C1=("met", "src/cart.py:2 >> return max(prices)"), P1=("met", "facts[9]"), P3=("n/a", ""), P7=("not met", ""))
+        seen = {}
+        for lang in ("ko", "en"):
+            os.environ["DEVKIT_LANG"] = lang
+            shutil.rmtree(self.box / "verdicts", ignore_errors=True)
+            code, facts = self.run_verdict("facts", "HEAD")
+            self.assertEqual(code, 0, facts)
+            path = next((self.box / "verdicts").rglob("*.verdict.md"))
+            form = path.read_text(encoding="utf-8")
+            if lang == "en":
+                self.assertIsNone(self.HAN.search(facts + form), [x for x in (facts + form).split("\n") if self.HAN.search(x)][:3])
+            label = path.name[:-len(".verdict.md")]
+            code, text = self.run_verdict("check", label)
+            self.assertEqual(code, 1, "an empty form does not pass")
+            for name, answers in (("good", good), ("bad", bad)):
+                path.write_text(self.fill(lang, form, answers), encoding="utf-8")
+                for speak in ("ko", "en"):                       # the check reads a form of the other language too
+                    os.environ["DEVKIT_LANG"] = speak
+                    code, text = self.run_verdict("check", label)
+                    key = (name, speak)
+                    self.assertEqual(code, 0 if name == "good" else 1, text)
+                    if speak == "en" and lang == "en":
+                        self.assertIsNone(self.HAN.search(text), text)
+                    rows = [x.rsplit("|", 2)[0] for x in text.split("\n") if x.startswith("| ") and "---" not in x]
+                    marks = len([x for x in text.split("\n") if x.startswith("- ")])
+                    self.assertEqual(seen.setdefault(key, (rows, marks)), (rows, marks))
+                os.environ["DEVKIT_LANG"] = lang
+        self.assertGreaterEqual(seen[("bad", "en")][1], 4)
+
+    # ---------------------------------------------------------------- the review
+    REVIEW = {
+        "ko": ("## 0. 막힌 것\n없음\n\n## 1. 버그\n\n### B1. 빈 목록에서 틀린 값\n- 확신도: 확실\n- 입력: 빈 목록을 넣는다\n- 결과: 오류가 난다 → 0이어야 한다\n"
+               "- 증거: src/cart.py:2 >> return sum(prices)\n\n### B2. 의심\n- 확신도: 추측\n\n## 2. 위험\n\n### R1. {name}을 부르는 곳이 없다 [refs {name}]\n"
+               "- 증거: src/cart.py:{line} >> def {name}\n\n## 3. 정리 거리\n\n## 4. 확인 후 문제 아님\n\n## 5. 확인하지 못한 것\n없음\n\n## 6. 도구 기록\n"),
+        "en": ("## 0. Blocked\nnone\n\n## 1. Bugs\n\n### B1. wrong value for an empty list\n- Confidence: certain\n- Input: an empty list is passed\n"
+               "- Result: it raises an error → it should be 0\n- Evidence: src/cart.py:2 >> return sum(prices)\n\n### B2. a suspicion\n- Confidence: guess\n\n"
+               "## 2. Risks\n\n### R1. {name} is never called [refs {name}]\n- Evidence: src/cart.py:{line} >> def {name}\n\n## 3. Cleanup\n\n"
+               "## 4. Checked, not a problem\n\n## 5. Not confirmed\nnone\n\n## 6. Tool records\n")}
+
+    def check_review(self, lang, name="unused_helper", line=5, change=None):
+        os.environ["DEVKIT_LANG"] = lang
+        cfg = self.config.load(self.repo)
+        made = self.review.make(self.repo, cfg, None).read_text(encoding="utf-8")
+        if lang == "en":
+            self.assertIsNone(self.HAN.search(made), made)
+        text = made[:made.index("## 0.")] + self.REVIEW[lang].replace("{name}", name).replace("{line}", str(line))
+        p = self.box / "r.md"
+        p.write_text(change(text) if change else text, encoding="utf-8")
+        res = self.review.check(self.repo, cfg, p)
+        shown = self.review.render_check(res)
+        if lang == "en":
+            self.assertIsNone(self.HAN.search(shown), shown)
+        return res
+
+    def test_the_review_is_checked_the_same_in_both_languages(self):
+        cfg = self.config.load(self.repo)
+        for lang in ("ko", "en"):
+            self.assertEqual(len(self.check_review(lang)["problems"]), 1, "refs was not run yet")
+        self.refs.symbol_refs(self.repo, cfg, "unused_helper")
+        for lang, sure, field in (("ko", "확신도: 확실", "- 결과: "), ("en", "Confidence: certain", "- Result: ")):
+            res = self.check_review(lang)
+            self.assertEqual((res["problems"], res["warnings"], list(res["bugs"].values())), ([], [], [1, 0, 1]), lang)
+            self.assertEqual(len(self.check_review(lang, change=lambda x: x.replace(field, "- x: "))["problems"]), 1, lang)
+            self.assertEqual(len(self.check_review(lang, change=lambda x: x.replace(sure, sure[:5]))["problems"]), 1, lang)
+        os.environ["DEVKIT_LANG"] = "ko"
+        untouched = self.review.make(self.repo, cfg, None)
+        self.assertTrue(self.review.check(self.repo, cfg, untouched)["problems"])
+
+    def test_a_claim_the_tool_record_contradicts_is_named(self):
+        cfg = self.config.load(self.repo)
+        self.refs.symbol_refs(self.repo, cfg, "total")
+        for lang in ("ko", "en"):
+            res = self.check_review(lang, "total", 1)
+            self.assertEqual((res["problems"], len(res["warnings"])), ([], 1), lang)
+            self.assertIn("src/shop.py", res["warnings"][0])
+            known = self.check_review(lang, "total", 1, change=lambda x: x.replace("[refs total]", "[refs total] (shop.py)"))
+            self.assertEqual(known["warnings"], [], "the item names the place itself")
+        later = time.time() + 60
+        os.utime(self.repo / "src" / "shop.py", (later, later))
+        res = self.check_review("en", "total", 1)
+        self.assertEqual(len(res["problems"]), 1, "a record older than the code does not count")
+        self.assertIn("shop.py", res["problems"][0])
+
+    # ---------------------------------------------------------------- saved outputs
+    def test_saved_outputs_hold_no_keys_and_are_removed_in_time(self):
+        key = "ghp_" + "a1B2c3D4e5" * 4
+        old = self.box / "kit" / "other-project" / "outputs" / "20200101-000000-abcdef.log"
+        old.parent.mkdir(parents=True)
+        old.write_text("x", encoding="utf-8")
+        past = time.time() - 30 * 86400
+        os.utime(old, (past, past))
+        keep = old.with_name("note.txt")
+        keep.write_text("x", encoding="utf-8")
+        os.utime(keep, (past, past))
+        self.trim._swept = False
+        p = self.trim._save_full("line 1\ntoken = " + key + "\nline 3\n", self.repo)
+        text = p.read_text(encoding="utf-8")
+        self.assertNotIn(key, text)
+        self.assertIn(self.util.MASK, text)
+        self.assertTrue(text.startswith("line 1\n") and text.endswith("line 3\n"))
+        self.assertFalse(old.exists())
+        self.assertTrue(keep.exists(), "only saved outputs are removed")
+        script = self.box / "p.py"
+        script.write_text("print('api_key = \"" + key + "\"')\n", encoding="utf-8")
+        import devkit.verify as verify
+        cfg = dict(self.config.load(self.repo), test='"%s" "%s"' % (sys.executable, script))
+        with self.util.capture():
+            rec = verify.execute(self.repo, "test", cfg, [], timeout=60)
+        self.assertNotIn(key, Path(rec["log"]).read_text(encoding="utf-8", errors="replace"))
 
 
 if __name__ == "__main__":

@@ -21,8 +21,8 @@ from pathlib import Path
 from . import anchor, verify
 from .gitio import default_base, git, head, rev, run_git, state_dir
 from .lang import kind_of
-from .msg import t
-from .util import Fail, decode, kill_tree, read_json, say, shell_group, span, strip_dot, when
+from .msg import t, tr
+from .util import mask_file, Fail, decode, kill_tree, read_json, say, shell_group, span, strip_dot, when
 
 KEEP = 30
 
@@ -119,6 +119,7 @@ def check(repo: Path, cfg: dict, files: list, base_given: str | None = None, tim
         took = time.time() - started
     finally:
         _remove(repo, wt)
+    mask_file(log_path)
     try:
         text = decode(log_path.read_bytes())
     except OSError:
@@ -166,15 +167,15 @@ def facts_lines(repo: Path) -> list:
     if not recs:
         return []
     now = verify.work_state(repo)["hash"]
-    out = ["- dev-kit 수정 전 실패 확인 (기준 커밋에 새 테스트만 얹어 돌린 기록): %d개" % len(recs)]
+    out = [tr("- dev-kit 수정 전 실패 확인 (기준 커밋에 새 테스트만 얹어 돌린 기록): %d개") % len(recs)]
     for r in recs:
-        result = "시간 초과" if r["timed_out"] else ("실패: 새 테스트가 수정 전 코드에서 실패했다" if r["failed_before"]
-                                                 else "통과: 새 테스트가 수정 전 코드에서도 통과했다")
-        out.append("    기준 %s, 테스트 파일 %d개 (%s), %s, 종료 코드 %s: %s" % (r["base"][:10], len(r["files"]),
+        result = tr("시간 초과") if r["timed_out"] else (tr("실패: 새 테스트가 수정 전 코드에서 실패했다") if r["failed_before"]
+                                                 else tr("통과: 새 테스트가 수정 전 코드에서도 통과했다"))
+        out.append(tr("    기준 %s, 테스트 파일 %d개 (%s), %s, 종료 코드 %s: %s") % (r["base"][:10], len(r["files"]),
                                                                   ", ".join(r["files"][:4]), when(r["started"]),
                                                                   r["exit_code"], result))
-        out.append("      지금 상태와: %s" % ("같음" if (r.get("state") or {}).get("hash") == now else "다름"))
-        out.append("      기록: %s" % r["log"])
+        out.append(tr("      지금 상태와: %s") % (tr("같음") if (r.get("state") or {}).get("hash") == now else tr("다름")))
+        out.append(tr("      기록: %s") % r["log"])
     return out
 
 

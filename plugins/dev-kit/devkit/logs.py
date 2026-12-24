@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .lang import LOG_DIRS, LOG_EXT
 from .tasktext import id_regex
+from .msg import tr
 from .util import decode
 
 
@@ -36,7 +37,7 @@ def parse_test_log(text: str):
     for m in re.finditer(r"Test Completed\. Result=\{(\w+)\} Name=\{[^}]*\} Path=\{([^}]*)\}", text):
         results[m.group(2)] = "pass" if m.group(1) == "Success" else "skip" if m.group(1) == "Skipped" else "fail"
     if results:
-        return "Unreal 자동화 테스트", results, None
+        return tr("Unreal 자동화 테스트"), results, None
     if "<testcase" in text:
         for m in re.finditer(r"<testcase\b([^>]*?)(?:/>|>(.*?)</testcase>)", text, re.S):
             name = re.search(r'\bname="([^"]*)"', m.group(1))
@@ -167,7 +168,7 @@ def read_logs(files: list[Path], task_id: str | None, t0: int, t1: int, new_test
                 name = t["name"]
                 hit = next((s for n, s in results.items()
                             if n == name or n.endswith(("." + name, "::" + name, "/" + name, " " + name))), None)
-                entry["new_tests"][name] = {"pass": "성공", "fail": "실패", "skip": "건너뜀", None: "이 로그에 없음"}[hit]
+                entry["new_tests"][name] = {"pass": tr("성공"), "fail": tr("실패"), "skip": tr("건너뜀"), None: tr("이 로그에 없음")}[hit]
         elif summary:
             entry["passed"], entry["failed"], entry["new_tests"] = summary[0], summary[1], None
         out.append(entry)

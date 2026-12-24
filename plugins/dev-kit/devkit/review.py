@@ -10,7 +10,8 @@ The check re-reads every quoted line, and enforces what a reviewer most often sk
     and that tool was really run for that name (its record exists)
   - a bug the review itself lists under "not confirmed" (section 5) is not marked `확실`
   - the first section says what blocked the review (or `없음`), so broken tooling is reported, not worked around
-Korean only, like the verdict form: its words (확실, 가능성 있음, ...) are part of the format the checker reads.
+The form is made in the language in use (Korean or English); the check reads either: 확실 = certain, 가능성 있음 = possible,
+추측 = guess, 없음 = none, and the field names 확신도 / 입력 / 결과 / 증거 = Confidence / Input / Result / Evidence.
 """
 from __future__ import annotations
 
@@ -24,18 +25,24 @@ from pathlib import Path
 
 from . import config, folder, refs, repomap
 from .cite import CITE_RE, check_cite
+from .en import inside
 from .gitio import WORKTREE, current_branch, git, head, state_dir
-from .msg import t
+from .msg import lang, names as in_language, t, tr
 from .util import Fail, decode, native_path, say, short
 
 BEGIN, END = "<!-- dev-kit review facts begin", "<!-- dev-kit review facts end -->"
 CONFIDENCE = ("확실", "가능성 있음", "추측")
 SECTIONS = ("0. 막힌 것", "1. 버그", "2. 위험", "3. 정리 거리", "4. 확인 후 문제 아님", "5. 확인하지 못한 것", "6. 도구 기록")
+SECTIONS_EN = ("0. Blocked", "1. Bugs", "2. Risks", "3. Cleanup", "4. Checked, not a problem", "5. Not confirmed", "6. Tool records")
+FIELDS = {"확신도": "확신도|confidence", "입력": "입력|input", "결과": "결과|result"}
+UNTOUCHED = {"입력": ("어떤 상황", "in which situation"), "결과": ("지금 무엇이", "what happens now")}     # the skeleton's own text
 ITEM = re.compile(r"#{2,4}\s+([BRDN]\d+)\b[.:]?\s*(.*)")
 TOOL_TOKEN = re.compile(r"\[(refs|state)\s+([^\]\s]+)\]")
 NEGATIVE = re.compile(
     r"(?:호출|참조|사용|구독|읽|불리|쓰이|쓰는|부르는|등록|연결)[^.\n]{0,12}?(?:없|않|전무|0\s*건|0\s*곳|0건|0곳)|"
     r"(?:dead|unused|unreferenced|orphan)\b|never\s+(?:called|used|read|invoked|referenced)|no\s+(?:callers?|references?|users?)\b|"
+    r"(?:not|n't)\s+(?:ever\s+)?(?:called|used|read|invoked|referenced)\b|"
+    r"(?:nothing|nobody|no\s+one|no\s+code)\s+(?:ever\s+)?(?:calls|uses|reads|invokes|references)\b|"
     r"(?:한\s*번도|아무도|어디에도|어디서도)[^.\n]{0,16}?(?:않|없)", re.I)
 BUG_ID = re.compile(r"(?<![A-Za-z0-9])B(\d+)(?!\d)")          # not \b: "B11과" has no word boundary after the number
 PLACEHOLDER = re.compile(r"<[^<>\n]{2,60}>")
@@ -64,7 +71,7 @@ def facts(repo: Path, cfg: dict, target: str | None) -> dict:
          t("review.f.target", where, (head(repo) or "-")[:10], current_branch(repo) or "-"),
          folder.status_line(repo) if plain else
          t("review.f.tree", len(dirty) - untracked, untracked) if dirty else t("review.f.clean"),
-         t("review.f.files", sum(langs.values()), len(files), ", ".join("%s %d" % (k, n) for k, n in langs.most_common(6)))]
+         t("review.f.files", sum(langs.values()), len(files), ", ".join("%s %d" % (in_language(k), n) for k, n in langs.most_common(6)))]
     def _lines(f):
         info = data["files"].get(f) if isinstance(data.get("files"), dict) else None
         return int(info.get("lines") or 0) if isinstance(info, dict) else 0
@@ -79,7 +86,10 @@ def facts(repo: Path, cfg: dict, target: str | None) -> dict:
 def skeleton(f: dict) -> str:
     body = "\n".join(f["lines"])
     label = f["target"] or t("review.whole")
-    return """# 코드 검토: {label}
+    return (FORM_EN if lang() == "en" else FORM_KO).format(label=label, begin=BEGIN, sha=_digest(body), body=body, end=END)
+
+
+FORM_KO = """# 코드 검토: {label}
 
 {begin} sha1:{sha} -->
 {body}
@@ -115,7 +125,45 @@ def skeleton(f: dict) -> str:
 
 ## 6. 도구 기록
 (돌린 `refs`, `state` 명령과 그 결론 줄을 붙인다)
-""".format(label=label, begin=BEGIN, sha=_digest(body), body=body, end=END)
+"""
+
+FORM_EN = """# Code review: {label}
+
+{begin} sha1:{sha} -->
+{body}
+{end}
+
+Words: the confidence of a bug is one of `certain`, `possible`, `guess`. Evidence, one per line: `file:line >> text copied from that line`.
+A claim that something does not exist, is never called or is unused carries `[refs Name]` (or `[state Name]`). It passes only when that tool was really run.
+A bug is "some input gives a wrong result". No symptom yet: section 2. Works, but the structure should change: section 3.
+
+## 0. Blocked
+(git is broken, the project does not build, assets cannot be read, and so on. `none` if nothing)
+
+## 1. Bugs
+(`none` if there are none. Otherwise B1, B2, ... exactly in the form below)
+
+### B1. one-line summary
+- Confidence:
+- Input: in which situation, with which input
+- Result: what happens now → what should happen
+- Evidence:
+
+## 2. Risks (no symptom now)
+(R1, R2, ... at least one `- Evidence:` line each)
+
+## 3. Cleanup (works as it is)
+(D1, D2, ... at least one `- Evidence:` line each, and one line on what the change would gain)
+
+## 4. Checked, not a problem
+(N1, N2, ... suspected and found to be fine. What you looked at to decide so: `- Evidence:`)
+
+## 5. Not confirmed
+(also say what would confirm it. `none` if nothing)
+
+## 6. Tool records
+(paste the `refs` and `state` commands you ran with their conclusion lines)
+"""
 
 
 def make(repo: Path, cfg: dict, target: str | None) -> Path:
@@ -160,13 +208,43 @@ def _blocks(text: str) -> tuple:
 
 
 def _field(body: str, name: str) -> str:
-    m = re.search(r"-[ \t]*%s[ \t]*:[ \t]*(.*)" % name, body)
+    m = re.search(r"(?i)-[ \t]*(?:%s)[ \t]*:[ \t]*(.*)" % FIELDS[name], body)
     return (m.group(1) if m else "").strip(" `*")
+
+
+def _changed_since(repo: Path, rec: dict) -> str:
+    """A file the record is about that was saved after the tool ran -> its name, else ""."""
+    names = list(rec.get("def_files") or []) + [p.get("path", "") for k in ("code", "inside") for p in rec.get(k) or [] if isinstance(p, dict)]
+    names += [g.get("path", "") for g in rec.get("groups") or [] if isinstance(g, dict)] + list(rec.get("outside") or [])
+    for name in dict.fromkeys(n for n in names if n):
+        try:
+            if (repo / name).stat().st_mtime > float(rec.get("saved") or 0) + 1:
+                return name
+        except OSError:
+            return name                              # deleted or renamed since
+    return ""
+
+
+def _contrary(kind: str, rec: dict, text: str) -> str:
+    """Where the tool did find a use, when the item says there is none and mentions none of these places. -> "" when they agree."""
+    if kind == "state":
+        if not re.search(r"읽|참조|사용|쓰이|쓰는|unused|unreferenced|dead|read|used|references?", text, re.I):
+            return ""
+        places = [(g["path"], n) for g in rec.get("groups") or [] if g.get("reads") for n in (g.get("lines") or [])[:3]]
+    elif rec.get("mode") == "path":
+        places = [(p, r["line"]) for p, rows in (rec.get("outside") or {}).items() for r in rows if r.get("kind") != "fwd"]
+    else:
+        places = [(p["path"], p["line"]) for p in rec.get("code") or []]
+    places += [(a, 0) for a in ((rec.get("assets") or {}).get("hits") or {})]
+    if not places or any(path.rsplit("/", 1)[-1] in text for path, _ in places):
+        return ""                                    # the writer knows these places: a narrower claim, not a wrong one
+    return ", ".join("%s:%d" % x if x[1] else x[0] for x in places[:3]) + (" …" if len(places) > 3 else "")
 
 
 def check(repo: Path, cfg: dict, path: Path) -> dict:
     text = decode(path.read_bytes()).replace("\r\n", "\n")
     problems = []
+    warnings = []
     m = re.search(re.escape(BEGIN) + r" sha1:(\w+) -->\n(.*?)\n" + re.escape(END), text, re.S)
     if not m:
         problems.append(t("review.p.nofacts"))
@@ -177,7 +255,7 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
     sections, items = _blocks(rest)
     for want in SECTIONS:
         if not any(s.startswith(want.split(" ")[0]) for s in sections):
-            problems.append(t("review.p.section", want))
+            problems.append(t("review.p.section", SECTIONS_EN[SECTIONS.index(want)] if lang() == "en" else want))
     blocked = "\n".join(sections.get(next((s for s in sections if s.startswith("0.")), ""), [])).strip()
     blocked = re.sub(r"^\(.*?\)\s*$", "", blocked, flags=re.S | re.M).strip()
     if not blocked:
@@ -193,7 +271,7 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
     for key in sorted(items, key=lambda k: (k[0], int(k[1:]))):
         it = items[key]
         body = "\n".join(it["lines"])
-        if PLACEHOLDER.search(it["title"]) or "한 줄 요약" == it["title"].strip():
+        if PLACEHOLDER.search(it["title"]) or it["title"].strip() in ("한 줄 요약", "one-line summary"):
             problems.append(t("review.p.title", key))
         cites = []
         for c in CITE_RE.finditer(body):
@@ -205,7 +283,7 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
         good = sum(1 for ok, _ in cites if ok)
         problems += [t("review.p.cite", key, why) for ok, why in cites if not ok]
         if key[0] == "B":
-            conf = _field(body, "확신도")
+            conf = inside(_field(body, "확신도"))
             if conf not in CONFIDENCE:
                 problems.append(t("review.p.conf", key))
             else:
@@ -213,12 +291,12 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
                 if conf == "확실":
                     if key in unsure_ids:
                         problems.append(t("review.p.unsure", key))
-                    if len(_field(body, "입력")) < 4 or PLACEHOLDER.search(_field(body, "입력")) or "어떤 상황" in _field(body, "입력"):
+                    if len(_field(body, "입력")) < 4 or PLACEHOLDER.search(_field(body, "입력")) or any(x in _field(body, "입력") for x in UNTOUCHED["입력"]):
                         problems.append(t("review.p.input", key))
-                    if len(_field(body, "결과")) < 4 or PLACEHOLDER.search(_field(body, "결과")) or "지금 무엇이" in _field(body, "결과"):
+                    if len(_field(body, "결과")) < 4 or PLACEHOLDER.search(_field(body, "결과")) or any(x in _field(body, "결과") for x in UNTOUCHED["결과"]):
                         problems.append(t("review.p.result", key))
                 if conf in ("확실", "가능성 있음") and good == 0:
-                    problems.append(t("review.p.noevidence", key, conf))
+                    problems.append(t("review.p.noevidence", key, tr(conf)))
         elif good == 0:
             problems.append(t("review.p.noevidence.item", key))
         whole = it["title"] + "\n" + body
@@ -230,16 +308,24 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
                 rec = refs.record(repo, kind, re.split(r"::|\.|->", name)[-1]) or refs.record(repo, kind, name)
                 if rec is None:
                     problems.append(t("review.p.norecord", key, kind, name))
-        rows.append((key, _field(body, "확신도") if key[0] == "B" else "-", good, len(cites) - good))
+                    continue
+                late = _changed_since(repo, rec)
+                if late:
+                    problems.append(t("review.p.oldrecord", key, kind, name, late))
+                elif _contrary(kind, rec, whole):
+                    warnings.append(t("review.w.contrary", key, kind, name, _contrary(kind, rec, whole)))
+                elif kind == "refs" and rec.get("none") and ((rec.get("assets") or {}).get("skipped") or rec.get("missed")):
+                    warnings.append(t("review.w.partial", key, kind, name))
+        rows.append((key, tr(inside(_field(body, "확신도"))) if key[0] == "B" else "-", good, len(cites) - good))
     if not items:
         problems.append(t("review.p.noitems"))
-    return {"path": str(path), "rows": rows, "bugs": bugs, "problems": problems}
+    return {"path": str(path), "rows": rows, "bugs": bugs, "problems": problems, "warnings": warnings}
 
 
 def render_check(res: dict) -> str:
     L = [t("review.c.head", res["path"]), "", "| %s | %s | %s |" % (t("review.c.item"), t("review.c.conf"), t("report.c.cites")), "|---|---|---|"]
     for key, conf, good, bad in res["rows"]:
-        L.append("| %s | %s | %d%s |" % (key, conf or "(비어 있음)", good, (" (%s %d)" % (t("report.c.bad"), bad)) if bad else ""))
+        L.append("| %s | %s | %d%s |" % (key, conf or tr("(비어 있음)"), good, (" (%s %d)" % (t("report.c.bad"), bad)) if bad else ""))
     L.append("")
     L.append(t("review.c.bugs", *(res["bugs"][k] for k in CONFIDENCE)))
     if res["problems"]:
@@ -247,6 +333,9 @@ def render_check(res: dict) -> str:
         L += ["- " + p for p in res["problems"]]
     else:
         L.append(t("review.c.pass"))
+    if res.get("warnings"):
+        L.append(t("review.c.look", len(res["warnings"])))
+        L += ["- " + p for p in res["warnings"]]
     return "\n".join(L)
 
 

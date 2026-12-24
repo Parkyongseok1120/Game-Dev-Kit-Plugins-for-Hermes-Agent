@@ -64,6 +64,8 @@ $UninstallEngine = {
         $psi.RedirectStandardError  = $true
         $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
         $psi.StandardErrorEncoding  = [System.Text.Encoding]::UTF8
+        # another home than the default one: hermes has to act on that one too
+        if ($hermesHome.TrimEnd("\/") -ne (Join-Path $env:LOCALAPPDATA "hermes")) { $psi.EnvironmentVariables["HERMES_HOME"] = $hermesHome }
         $p = [System.Diagnostics.Process]::Start($psi)
         $so = $p.StandardOutput.ReadToEndAsync()
         $se = $p.StandardError.ReadToEndAsync()

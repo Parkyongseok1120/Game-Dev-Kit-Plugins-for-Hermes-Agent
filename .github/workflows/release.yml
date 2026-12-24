@@ -22,9 +22,10 @@ jobs:
         shell: pwsh
         run: |
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File build.ps1 -FromRepo
-          Get-FileHash HermesPluginsSetup.exe, HermesPluginsUninstall.exe -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" } |
-            Set-Content -Path SHA256SUMS.txt -Encoding ASCII
+          $sums = Get-FileHash HermesPluginsSetup.exe, HermesPluginsUninstall.exe -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)`n" }
+          # LF, no BOM: `sha256sum -c` on Linux and macOS takes a CR for a part of the file name
+          [System.IO.File]::WriteAllText("$PWD/SHA256SUMS.txt", ($sums -join ""), (New-Object System.Text.ASCIIEncoding))
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:

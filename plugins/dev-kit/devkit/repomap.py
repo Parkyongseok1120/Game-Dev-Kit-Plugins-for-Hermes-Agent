@@ -22,7 +22,7 @@ from pathlib import Path
 from . import config, deps, folder, gate, profiles
 from .gitio import git, head, run_git, state_dir
 from .lang import SKIP_DIRS, Lang, code_mask, definitions, kind_of
-from .msg import t
+from .msg import names, t
 from .util import Fail, decode, read_json, say, short, strip_dot
 
 VERSION = 3
@@ -582,7 +582,7 @@ def overview(data: dict, repo: Path, cfg: dict) -> str:
     if other:
         L.append(t("map.unres.other", ", ".join("%s %d" % (k, v["unresolved"]) for k, v in other.items())))
     L.append(t("map.next"))
-    return "\n".join(L[:120])
+    return names("\n".join(L[:120]))
 
 
 def _resolve_path(data: dict, path: str) -> tuple:
@@ -680,7 +680,7 @@ def focus(data: dict, repo: Path, target: str) -> str:
         L.append("    %s:%d %s %s" % (p, no, k, name))
     if len(defs) > 60:
         L.append("    " + t("map.more", len(defs) - 60))
-    return "\n".join(L)
+    return names("\n".join(L))
 
 
 def cycles_view(data: dict, repo: Path) -> str:
@@ -699,7 +699,7 @@ def cycles_view(data: dict, repo: Path) -> str:
         for a, b, n in data["module_edges"]:
             if a in members and b in members:
                 L.append("    %s → %s (%d)" % (a, b, n))
-    return "\n".join(L)
+    return names("\n".join(L))
 
 
 def modules_view(data: dict, repo: Path) -> str:
@@ -718,7 +718,7 @@ def modules_view(data: dict, repo: Path) -> str:
     L.append(t("map.modlinks", ""))
     for a, b, n in data["module_edges"]:
         L.append("    %s → %s (%d)" % (a, b, n))
-    return "\n".join(L)
+    return names("\n".join(L))
 
 
 def hotspots_view(data: dict, repo: Path) -> str:
@@ -742,7 +742,7 @@ def hotspots_view(data: dict, repo: Path) -> str:
     L.append(t("map.together", len(hist["together"])))
     for a, b, n, ca, cb in hist["together"][:200]:
         L.append("    %s + %s (%d번, 각각 %d·%d번 바뀜)" % (a, b, n, ca, cb))
-    return "\n".join(L)
+    return names("\n".join(L))
 
 
 def view(repo: Path, cfg: dict, what: str = "overview", path: str | None = None, rebuild: bool = False) -> str:

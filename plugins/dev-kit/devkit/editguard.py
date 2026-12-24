@@ -9,12 +9,13 @@ This module covers the two high-impact gaps Hermes does not check:
 """
 from __future__ import annotations
 
+import glob
 import os
 import re
 from pathlib import Path
 
 from .msg import t
-from .util import decode, native_path
+from .util import decode, native_path, short
 
 # Binary / generated game-engine files that text tools must never overwrite.
 GAME_BINARY_EXTS = frozenset({
@@ -38,6 +39,9 @@ _PLACEHOLDER_RE = re.compile(
 _BARE_ELLIPSIS_COMMENT = re.compile(r"(?m)^[ \t]*(?://|#|/\*)[ \t]*(?:\.\.\.|…)[ \t]*(?:\*/)?[ \t]*$")
 
 _V4A_HEADER_RE = re.compile(r"(?m)^\*\*\*[ \t]+(?:(?:Update|Add|Delete)[ \t]+File|Move[ \t]+(?:to|File)):[ \t]+(.+?)[ \t]*$")
+
+_ENDS = "|".join(sorted(e[1:] for e in GAME_BINARY_EXTS | GAME_ASSET_EXTS))
+_NAMED = re.compile(r"(?i)\.(?:%s|generated\.h)(?![\w.])" % _ENDS)
 
 MAX_READ_BYTES = 2 * 1024 * 1024  # 2 MiB
 SHRINK_MIN_OLD_LINES = 80
@@ -153,4 +157,79 @@ def check_edit(tool_name: str, args: dict | None, base_dir: str, cfg: dict | Non
         if hit is not None:
             return _decision(mode, hit[0], hit[1])
 
+    return None
+
+
+# ------------------------------------------------------------------ files that a terminal command writes
+def may_write(command: str) -> bool:
+    """The fast test for every terminal command: names a protected file, or writes a here-document to a file."""
+    return bool(_NAMED.search(command)) or ("<<" in command and ">" in command)
+
+
+def _name_of(word: str) -> str:
+    name = re.split(r"[\\/]", word)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _targets(seg: list[str]) -> list[str]:
+    """The files that a text tool in the terminal rewrites. Copying, moving and deleting are left alone: they do not turn
+    an asset into text."""
+    name, args = _name_of(seg[0]), seg[1:]
+    plain = [a for a in args if not a.startswith("-")]
+    if name == "tee":
+        return plain
+    if name == "dd":
+        return [a[3:] for a in args if a.startswith("of=")]
+    if name in ("sed", "gsed", "perl"):
+        flags = [a for a in args if a.startswith("-")]
+        if not any(f.startswith("--in-place") or re.match(r"-[a-zA-Z0-9]*i", f) and not f.startswith("--") for f in flags):
+            return []
+        script = any(f.startswith("--expression") or f.startswith("--file") or re.fullmatch(r"-[a-zA-Z0-9.]*[ef]", f) for f in flags)
+        return plain if script else plain[1:]
+    if name in ("set-content", "add-content", "clear-content", "out-file"):
+        for i, a in enumerate(args[:-1]):
+            if a.lower() in ("-path", "-literalpath", "-filepath"):
+                return [args[i + 1]]
+        return plain[:1]
+    if name in ("find", "xargs"):                          # the files are not named: judge by the pattern
+        for i, a in enumerate(args):
+            if _name_of(a) in ("sed", "gsed", "perl", "tee") and _targets([a, *args[i + 1:], "x", "x"]):
+                return ["*"]
+    return []
+
+
+def check_command(command: str, cwd: str, cfg: dict | None = None) -> dict | None:
+    """Inspect a terminal command before it runs: `> file`, tee, sed -i, Set-Content and the like."""
+    from . import gate
+    mode = _mode(cfg)
+    if mode == "off" or not may_write(command):
+        return None
+    steps = gate.Steps(command, cwd)
+    if not steps.ok:
+        return None
+    patterns = [w for _, _, seg in steps.rows for w in seg if "*" in w and _NAMED.search(w)]
+    before: list = []
+    for here, lost, seg in steps.rows:
+        seg = [gate._plain(w) for w in seg]
+        write = seg[0] == ">" and len(seg) == 3
+        for raw in ([seg[2]] if write else _targets(seg)):
+            if raw == "*":
+                if patterns:
+                    return _decision(mode, "game_asset", t("editguard.many", short(gate._plain(patterns[0]), 60)))
+                continue
+            path = native_path(raw)
+            if not os.path.isabs(path):
+                path = os.path.join(here, path)
+            many = sorted(glob.glob(path))[:50] if any(ch in raw for ch in "*?[") else []
+            for one in many or [path]:
+                hit = _check_game_asset_path(one)
+                if hit is not None:
+                    return _decision(mode, hit[0], hit[1])
+            if (write and seg[1] in (">", ">|") and not lost and steps.stdin is not None and command.count("<<") == 1
+                    and before and _name_of(before[0]) == "cat" and len(before) == 1):
+                hit = _check_write_truncation(path, steps.stdin)
+                if hit is not None:
+                    return _decision(mode, hit[0], hit[1])
+        if not write:
+            before = seg
     return None

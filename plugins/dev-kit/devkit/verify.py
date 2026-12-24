@@ -25,8 +25,8 @@ from . import config, gate, profiles
 from .gitio import WORKTREE, empty_tree, find_repo, git, head, parallel, run_git, state_dir, tracked
 from .lang import kind_of
 from .logs import build_result, parse_test_log
-from .msg import t
-from .util import Fail, decode, kill_tree, path_chunks, read_json, say, shell_group, short, span, when
+from .msg import t, tr
+from .util import mask_file, Fail, decode, kill_tree, path_chunks, read_json, say, shell_group, short, span, when
 
 KEEP = 100                     # records kept per repository
 CODE_KINDS = ("코드", "테스트", "빌드")
@@ -339,6 +339,7 @@ def execute(repo: Path, kind: str, cfg: dict, extra: list, timeout: float | None
             code = proc.wait()
             timed_out = True
     took = time.time() - started
+    mask_file(log_path)
     try:
         text = decode(log_path.read_bytes())
     except OSError:
@@ -433,30 +434,30 @@ def facts_lines(repo: Path, old: str | None, new: str) -> list:
         return []
     in_range = set(x for x in git(repo, "rev-list", ("%s..%s" % (old, new)) if old else new, check=False).split() if x)
     mine = [r for r in recs if r["state"].get("head") in in_range][-8:]
-    out = ["- dev-kit 검증 기록 (dev-kit verify가 남긴 것, 커밋과 작업 트리 상태로 맞춤): 전체 %d개, 이 범위의 커밋에서 돌린 것 %d개"
+    out = [tr("- dev-kit 검증 기록 (dev-kit verify가 남긴 것, 커밋과 작업 트리 상태로 맞춤): 전체 %d개, 이 범위의 커밋에서 돌린 것 %d개")
            % (len(recs), len(mine))]
     if not mine:
         last = recs[-1]
-        out.append("    가장 최근 기록은 범위 밖 커밋 %s에서 돌린 %s %s (%s)" % ((last["state"].get("head") or "")[:10], last["kind"],
-                                                             "통과" if last["ok"] else "실패", when(last["started"])))
+        out.append(tr("    가장 최근 기록은 범위 밖 커밋 %s에서 돌린 %s %s (%s)") % ((last["state"].get("head") or "")[:10], last["kind"],
+                                                             tr("통과" if last["ok"] else "실패"), when(last["started"])))
         return out
     now = work_state(repo)
     for r in mine:
         files = r["state"].get("files") or {}
         if r["state"].get("head") == new and not files:
-            whose = "판정 범위의 끝 커밋, 커밋하지 않은 변경 없음: 이 커밋의 결과"
+            whose = tr("판정 범위의 끝 커밋, 커밋하지 않은 변경 없음: 이 커밋의 결과")
         elif r["state"].get("head") == new:
-            whose = "판정 범위의 끝 커밋에 커밋하지 않은 파일 %d개가 더해진 상태: 이 커밋만의 결과가 아니다" % len(files)
+            whose = tr("판정 범위의 끝 커밋에 커밋하지 않은 파일 %d개가 더해진 상태: 이 커밋만의 결과가 아니다") % len(files)
         else:
-            whose = "범위 안 앞선 커밋 %s%s의 결과" % (r["state"]["head"][:10], (", 커밋하지 않은 파일 %d개 포함" % len(files)) if files else "")
-        out.append("    %s %s (%s, %s) 종료 코드 %s: %s" % (r["kind"], "통과" if r["ok"] else "실패", when(r["started"]),
+            whose = tr("범위 안 앞선 커밋 %s%s의 결과") % (r["state"]["head"][:10], (tr(", 커밋하지 않은 파일 %d개 포함") % len(files)) if files else "")
+        out.append(tr("    %s %s (%s, %s) 종료 코드 %s: %s") % (r["kind"], tr("통과" if r["ok"] else "실패"), when(r["started"]),
                                                    span(r["seconds"]), r["exit_code"], whose))
-        out.append("      지금 상태와: %s" % ("같음" if r["state"].get("hash") == now["hash"] else "다름"))
+        out.append(tr("      지금 상태와: %s") % (tr("같음") if r["state"].get("hash") == now["hash"] else tr("다름")))
         if r.get("passed") is not None or r.get("failed_count") is not None:
-            out.append("      [%s] 성공 %s / 실패 %s" % (r.get("format") or "?", r.get("passed") or 0, r.get("failed_count") or 0))
+            out.append(tr("      [%s] 성공 %s / 실패 %s") % (r.get("format") or "?", r.get("passed") or 0, r.get("failed_count") or 0))
         for name in (r.get("failed") or [])[:10]:
-            out.append("      실패: " + name)
-        out.append("      기록: %s" % r["log"])
+            out.append(tr("      실패: ") + name)
+        out.append(tr("      기록: %s") % r["log"])
     return out
 
 

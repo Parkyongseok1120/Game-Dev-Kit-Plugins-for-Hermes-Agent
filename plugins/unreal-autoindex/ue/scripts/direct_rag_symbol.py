@@ -14,6 +14,8 @@ from direct_rag_evidence import (
     factual_rows,
     fit_evidence_payload,
     format_evidence_rows,
+    shrink_symbol_metadata,
+    slim_target_resolution,
 )
 from direct_rag_freshness import cached_project_row_current, project_freshness
 from direct_rag_limits import detail_limits, next_detail, resolve_detail, response_char_limit
@@ -144,10 +146,7 @@ def symbol_lookup_capability(
     index = Path(str(index_resolution["index"]))
     expected_generation = str(index_resolution.get("indexGenerationId") or "").strip() or None
     if not index.is_file():
-        return failure(
-            "RAG_INDEX_MISSING",
-            f"RAG index does not exist: {index}",
-        )
+        return failure("RAG_INDEX_MISSING", f"RAG index does not exist: {index}")
     requested_top_k = _bounded_top_k(arguments.get("top_k", 8))
     if requested_top_k is None:
         return failure(
@@ -222,14 +221,14 @@ def symbol_lookup_capability(
         rows = kept
 
     project_root = _selected_project_root(selectors, selected_roots, workspace)
-    target_resolution = resolve_symbol_target(
+    target_resolution = slim_target_resolution(resolve_symbol_target(
         query,
         rows,
         access="read",
         project_root=project_root,
         expected_base_type=str(arguments.get("expectedBaseType") or ""),
         directory_domain=str(arguments.get("directoryDomain") or ""),
-    )
+    ))
     context, truncated = format_evidence_rows(
         rows,
         max_chars=int(limits["assembly_chars"]),
@@ -267,6 +266,9 @@ def symbol_lookup_capability(
                 "their source freshness could not be established."
             ),
         }
+    if shrink_symbol_metadata(payload, max_chars=limit):
+        payload["matchMetadataTruncated"] = True
+        payload["nextDetailLevel"] = next_detail(detail)
     if not evidence_metadata_fits(payload, max_chars=limit):
         return failure(
             "INVALID_TOOL_ARGUMENTS",

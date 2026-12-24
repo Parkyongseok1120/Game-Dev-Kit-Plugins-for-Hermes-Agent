@@ -16,3 +16,6 @@ plugins/unreal-autoindex/settings.json
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Written by the installer into the installed plugin
+plugins/dev-kit/installed_lang

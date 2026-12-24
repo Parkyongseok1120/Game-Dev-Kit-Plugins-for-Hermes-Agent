@@ -44,7 +44,7 @@ irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-
 $env:HERMES_PLUGINS_SELECT="calculator,fresh-facts,dev-kit"; irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/install.ps1 | iex
 ```
 
-**언어:** 한국어 Windows에서는 한국어, 그 밖에는 영어로 열립니다. 창 위쪽 버튼으로 바꾸거나 `-Lang ko|en`, 한 줄 설치에서는 `$env:HERMES_PLUGINS_LANG="en"`으로 지정합니다.
+**언어:** 한국어 Windows에서는 한국어, 그 밖에는 영어로 열립니다. 창 위쪽 버튼으로 바꾸거나 `-Lang ko|en`, 한 줄 설치에서는 `$env:HERMES_PLUGINS_LANG="en"`으로 지정합니다(`install.sh`는 `--lang ko|en`). 스킬 4개도 같은 언어로 설치되고, 검토·판정·계획 검사는 두 언어의 양식을 모두 읽습니다.
 
 **인트로:** 약 6초이고, 클릭하거나 아무 키나 누르면 건너뜁니다. `-NoIntro`를 붙이거나 Windows 애니메이션 효과를 꺼 두면 나오지 않습니다.
 
@@ -79,12 +79,12 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
 - `/dev task <ID>` / `/dev done` — 진행 중 과제 지정 및 종료
 - `/dev gate [대상]` — 현재 변경·커밋·브랜치·`A..B` 검사
 - `/dev config <키> <값>` — 저장소별 동작 설정
-  - `gate`: `off | warn | block` (기본 `warn`)
-  - `edit_guard`: `off | warn | approve | block` (기본 `block` — `write_file` 생략·잘림 덮어쓰기 및 `.uasset`/`.umap`/`.prefab`/`.meta`/`*.generated.h` 보호)
-  - `output_trim`: `on | off` (기본 `on`, `output_trim_chars: 8000`, `output_trim_lines: 120` — C++/UBT/MSVC/C# 컴파일 에러 요약 포함)
+  - `gate`: `off | warn | block` (기본 `warn` — git 별칭, 같은 명령 안의 변수, `cd`로 옮겨 간 다른 저장소의 커밋도 검사)
+  - `edit_guard`: `off | warn | approve | block` (기본 `block` — `write_file` 생략·잘림 덮어쓰기 및 `.uasset`/`.umap`/`.prefab`/`.meta`/`*.generated.h` 보호. 터미널에서 `>`, `tee`, `sed -i`, `Set-Content`로 이 파일에 쓰는 명령도 막습니다. `python -c`처럼 스크립트 안에서 쓰는 것은 알 수 없습니다)
+  - `output_trim`: `on | off` (기본 `on`, `output_trim_chars: 8000`, `output_trim_lines: 120` — C++/UBT/MSVC/C# 컴파일 에러 요약 포함. 전체 출력은 키와 비밀번호를 가린 채 `~/.dev-kit`에 저장하고 14일 뒤 지웁니다)
   - `quicklint`: `on | off` (기본 `on` — `.uproject`/`.uplugin`, C++/C#/GDScript 괄호·매크로, `.ps1` 검사)
   - `answer_check`: `on | off` (기본 `on` — 답에 적힌 `파일:줄`을 지금 파일과 대조해 맞지 않는 위치를 답 밑에 적고, code-review 검사를 건너뛴 답이면 그렇게 표시. 답 내용은 바꾸지 않음)
-  - `lang`: `auto | ko | en` (기본 `auto` — OS 로케일 자동 감지)
+  - `lang`: `auto | ko | en` (기본 `auto` — 설치할 때 고른 언어, 없으면 OS 언어)
 
 ### git이 없는 프로젝트
 

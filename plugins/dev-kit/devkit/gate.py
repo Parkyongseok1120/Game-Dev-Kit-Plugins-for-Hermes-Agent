@@ -15,13 +15,13 @@ import re
 import time
 
 from . import config, deps, profiles
-from .gitio import (INDEX, WORKTREE, Timeout, blob_sizes, blobs_read, current_branch, default_base, file_at, first_parent, git, head,
+from .gitio import (INDEX, WORKTREE, Timeout, blob_sizes, blobs_read, current_branch, default_base, file_at, find_repo, first_parent, git, git_aliases, head,
                     is_ancestor, kit_home, message_of, parallel, read_diff, rev, set_deadline, state_dir, tracked)
 from .lang import Lang, kind_of
 from .msg import t
 from .tasktext import find_task_text, id_regex, lead_id
 from .testdiff import analyze_tests, bare_name
-from .util import Fail, decode, native_path, norm, read_json, say, short, to_lines
+from .util import SECRET_RE, Fail, decode, native_path, norm, read_json, say, short, to_lines
 
 ITEMS = ("conflict", "secret", "test_weakened", "task_mismatch", "task_swapped", "branch_base", "test_count", "no_verify",
          "plan_files", "plan_steps", "debug_output", "new_todo", "commented_code", "large_binary", "unknown_import",
@@ -30,15 +30,6 @@ CLASS_ORDER = {"block": 0, "approve": 1, "warn": 2}
 
 # ------------------------------------------------------------------ patterns of added lines
 CONFLICT_RE = re.compile(r"^(?:<{7}|>{7})(?:\s|$)")
-SECRET_RE = re.compile(
-    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----"
-    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
-    r"|\bgh[pousr]_[A-Za-z0-9]{36,}\b|\bgithub_pat_[A-Za-z0-9_]{60,}\b"
-    r"|\bxox[abprs]-[A-Za-z0-9-]{10,}\b"
-    r"|\bsk-(?:proj-|ant-(?:api\d+-)?)?[A-Za-z0-9_-]{32,}"
-    r"|\bAIza[0-9A-Za-z_-]{35}\b"
-    r"|\b[rs]k_live_[0-9a-zA-Z]{24,}\b"
-    r"|\bglpat-[A-Za-z0-9_-]{20,}\b|\bnpm_[A-Za-z0-9]{36}\b")
 FAKE_SECRET = re.compile(r"(?i)example|dummy|fake|sample|placeholder|xxxx|0000|1234|abcd|redacted|your[_-]?")
 DEBUG_RE = re.compile(
     r"\bconsole\.(?:log|debug|trace|dir)\s*\(|\bdebugger\s*;|\bpdb\.set_trace\s*\(|\bbreakpoint\s*\(\s*\)|^\s*import\s+i?pdb\b"
@@ -62,10 +53,52 @@ def mentions_commit(command: str) -> bool:
     return "commit" in command and "git" in command and bool(re.search(r"\bgit\b[^\n]*?\bcommit\b|\bgit\b[\s\S]{0,200}\bcommit\b", command))
 
 
+GIT_KNOWN = frozenset("""add am annotate apply archive bisect blame branch bundle cat-file check-ignore checkout cherry cherry-pick
+clean clone commit config describe diff difftool fetch format-patch fsck gc grep help init lfs log ls-files ls-remote ls-tree
+merge merge-base mergetool mv notes prune pull push range-diff rebase reflog remote reset restore rev-list rev-parse revert rm
+shortlog show show-ref sparse-checkout stage stash status submodule switch symbolic-ref tag update-index version whatchanged
+worktree""".split())
+
+
+def may_alias(command: str) -> bool:
+    """`git ci -m x`: a git subcommand this file does not know, so it may be an alias of commit. Plain string checks."""
+    if "git" not in command:
+        return False
+    words = command.split()
+    for i, w in enumerate(words):
+        if not re.search(r"(?:^|[\\/\"'(`;&|])git(?:\.exe)?$", w):
+            continue
+        j = i + 1
+        while j < len(words) and words[j].startswith("-"):
+            j += 2 if words[j] in GIT_VALUE_OPTS else 1
+        if j < len(words) and re.fullmatch(r"[A-Za-z][\w-]*", words[j].rstrip("\"';)")) and words[j].rstrip("\"';)") not in GIT_KNOWN:
+            return True
+    return False
+
+
+# a `$` and a backquote that the shell leaves alone (in single quotes, or escaped)
+LIT, LIT_TICK = "\x01", "\x02"
+
+
+def _literal(text: str) -> str:
+    return text.replace("$", LIT).replace("`", LIT_TICK)
+
+
+def _plain(text: str) -> str:
+    return text.replace(LIT, "$").replace(LIT_TICK, "`")
+
+
+def _open(word: str) -> bool:
+    """Still holds something only the shell can fill in."""
+    return bool(re.search(r"\$\(|`|\$\{?[A-Za-z_]", word))
+
+
 def _split(text: str):
     """A shell command -> its simple commands as lists of words, with "(" and ")" kept as items of their own.
     Knows quotes, comments, new lines, continued lines and redirections (`2>&1`, `> file` are not words of the
-    command). ValueError when a quote is not closed."""
+    command; a file they write follows as [">", operator, file]). ValueError when a quote is not closed."""
+    files: list = []
+    op = ""
     segs: list = []
     words: list = []
     cur = None                                   # the word being read; None between words ("" is a word: -m "")
@@ -77,6 +110,8 @@ def _split(text: str):
         if cur is not None:
             if skip:
                 skip = False
+                if ">" in op and not (op.endswith("&") and re.fullmatch(r"\d+|-", cur)):
+                    files.append([">", op, cur])
             else:
                 words.append(cur)
         cur = None
@@ -87,7 +122,9 @@ def _split(text: str):
         skip = False
         if words:
             segs.append(words)
+        segs.extend(files)
         words = []
+        files.clear()
 
     while i < n:
         ch = text[i]
@@ -97,13 +134,13 @@ def _split(text: str):
                 continue
             if i + 1 >= n:
                 raise ValueError("no escaped character")
-            cur = (cur or "") + text[i + 1]
+            cur = (cur or "") + _literal(text[i + 1])
             i += 2
         elif ch == "'":
             end = text.find("'", i + 1)
             if end < 0:
                 raise ValueError("no closing quotation")
-            cur = (cur or "") + text[i + 1:end]
+            cur = (cur or "") + _literal(text[i + 1:end])
             i = end + 1
         elif ch == '"':
             i += 1
@@ -113,8 +150,8 @@ def _split(text: str):
                     raise ValueError("no closing quotation")
                 if text[i] == '"':
                     break
-                if text[i] == "\\" and i + 1 < n and text[i + 1] in '"\\\n':
-                    cur += "" if text[i + 1] == "\n" else text[i + 1]
+                if text[i] == "\\" and i + 1 < n and text[i + 1] in '"\\\n$`':
+                    cur += "" if text[i + 1] == "\n" else _literal(text[i + 1])
                     i += 2
                     continue
                 cur += text[i]
@@ -130,8 +167,10 @@ def _split(text: str):
             if cur is not None and not cur.isdigit():       # `2>`: the number belongs to the redirection
                 word()
             cur = None
+            at = i
             while i < n and text[i] in "<>&|":
                 i += 1
+            op = text[at:i]
             skip = True
         elif ch in ";&|\n":
             command()
@@ -151,7 +190,7 @@ def _tokens(command: str):
     texts: list = []
 
     def keep(m):
-        texts.append(m.group(3))
+        texts.append(_literal(m.group(3)) if m.group(1) else m.group(3))
         return "__DEVKIT_TEXT_%d__" % (len(texts) - 1)
     body = HEREDOC_SUB.sub(keep, command)
     stdin = None
@@ -208,19 +247,6 @@ def _inner_script(seg: list):
     return None
 
 
-def _expand(segs: list, depth: int = 0) -> list:
-    out = []
-    for seg in segs:
-        seg = _strip_lead(seg)
-        script = _inner_script(seg) if depth < 4 else None
-        inner = _tokens(script)[0] if script else None
-        if inner:
-            out += [["("]] + _expand(inner, depth + 1) + [[")"]]
-        elif seg:
-            out.append(seg)
-    return out
-
-
 def _git_call(seg: list[str]):
     """(git-level -C folders, subcommand, its arguments) when the segment runs git, else None."""
     seg = _strip_lead(seg)
@@ -248,72 +274,200 @@ def _under(folder: str, path: str) -> str:
     return path if os.path.isabs(path) else os.path.join(folder, path)
 
 
-def parse_command(command: str, cwd: str) -> dict | None:
-    """The `git commit` of a shell command -> {cwd, all, amend, message, message_known, paths, adds, dry_run}.
-    `adds` are the `git add` calls that run before it in the same command. Several commits in one command are looked at
-    as one, so nothing the later ones record is missed. None when there is no commit."""
-    if not mentions_commit(command):
+ASSIGN = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.S)
+SHOW_TOP = re.compile(r"\$\(\s*git\s+rev-parse\s+--show-toplevel\s*\)|`\s*git\s+rev-parse\s+--show-toplevel\s*`")
+SHOW_PWD = re.compile(r"\$\(\s*pwd\s*\)|`\s*pwd\s*`|\$\{PWD\}|\$PWD\b")
+
+
+class Steps:
+    """The simple commands of a shell command in the order they run, each with the folder it runs in: `cd`, `pushd`,
+    ( ... ), `bash -c "..."`, variables set in the same command and git aliases are followed.
+    rows: [(folder, lost, words)]; `lost` holds the `cd` target that only the shell knows, "" when the folder is sure."""
+
+    def __init__(self, command: str, cwd: str, aliases=None):
+        self.aliases, self.rows, self.env = aliases, [], {}
+        self.here, self.lost, self.last = native_path(cwd), "", (native_path(cwd), "")
+        self.before: list = []                   # folders to come back to: ( ... ) and pushd
+        segs, self.stdin, _ = _tokens(command)
+        self.ok = segs is not None
+        if self.ok:
+            self._run(segs, 0)
+
+    def _top(self) -> str:
+        try:
+            return str(find_repo(self.here))
+        except Fail:
+            return self.here
+
+    def _fill(self, word: str) -> str:
+        if "$" not in word and "`" not in word:
+            return word
+        if not self.lost:
+            word = SHOW_PWD.sub(lambda m: self.here, word)
+            if SHOW_TOP.search(word):
+                top = self._top()
+                word = SHOW_TOP.sub(lambda m: top, word)
+
+        def value(m):
+            name = m.group(1) or m.group(2)
+            v = self.env[name] if name in self.env else os.environ.get(name)
+            return m.group(0) if v is None else v
+        return re.sub(r"\$\{([A-Za-z_]\w*)\}|\$(?:env:)?([A-Za-z_]\w*)", value, word)
+
+    def _set(self, name: str, value: str) -> None:
+        value = self._fill(value)
+        self.env[name] = None if _open(value) or value.endswith("$") else value
+
+    def _go(self, word: str) -> None:
+        to = self._fill(word)
+        old = (self.here, self.lost)
+        if _open(to):
+            self.lost = _plain(to)
+        else:
+            to = native_path(_plain(to))
+            if os.path.isabs(to):
+                self.here, self.lost = to, ""
+            elif not self.lost:
+                self.here = os.path.join(self.here, to)
+        self.last = old
+
+    def _run(self, segs: list, depth: int) -> None:
+        for seg in segs:
+            if seg == ["("]:
+                self.before.append(("(", self.here, self.lost, dict(self.env)))
+                continue
+            if seg == [")"]:
+                while self.before:
+                    kind, here, lost, env = self.before.pop()
+                    if kind == "(":
+                        self.here, self.lost, self.env = here, lost, env
+                        break
+                continue
+            if seg[0] == ">" and len(seg) == 3:
+                self.rows.append((self.here, self.lost, [">", seg[1], self._fill(seg[2])]))
+                continue
+            power = re.fullmatch(r"\$([A-Za-z_]\w*)(?:=(.*))?", seg[0], re.S)       # PowerShell: $x = "..."
+            if power and (power.group(2) is not None and len(seg) == 1 or len(seg) == 3 and seg[1] == "="):
+                self._set(power.group(1), power.group(2) if len(seg) == 1 else seg[2])
+                continue
+            sets = [ASSIGN.fullmatch(w) for w in (seg[1:] if seg[0] in ("export", "declare", "local", "readonly", "typeset") else seg)]
+            if seg[0] in ("export", "declare", "local", "readonly", "typeset") or all(sets):
+                for m in filter(None, sets):
+                    self._set(m.group(1), m.group(2))
+                continue
+            seg = [self._fill(w) for w in _strip_lead(seg)]
+            if not seg:
+                continue
+            script = _inner_script(seg) if depth < 4 else None
+            inner = _tokens(_plain(script))[0] if script else None
+            if inner:
+                self._run([["("]] + inner + [[")"]], depth + 1)
+                continue
+            if seg[0] in ("cd", "pushd", "popd", "chdir"):
+                self._cd(seg)
+                continue
+            call = _git_call(seg) if self.aliases and depth < 4 else None
+            if call and call[1] not in GIT_KNOWN and not self.lost and self._alias(call, depth):
+                continue
+            self.rows.append((self.here, self.lost, seg))
+
+    def _cd(self, seg: list) -> None:
+        to = [w for w in seg[1:] if w not in ("--", "-P", "-L", "/d", "/D")]
+        if seg[0] == "popd":
+            if self.before and self.before[-1][0] == "pushd":
+                self.here, self.lost = self.before.pop()[1:3]
+        elif to and to[0] == "-":
+            (self.here, self.lost), self.last = self.last, (self.here, self.lost)
+        elif to or seg[0] != "pushd":
+            if seg[0] == "pushd":
+                self.before.append(("pushd", self.here, self.lost, self.env))
+            self._go(to[0] if to else "~")
+
+    def _alias(self, call, depth: int) -> bool:
+        dirs, sub, args = call
+        where = self.here
+        for d in dirs:
+            where = _under(where, _plain(d))
+        text = self.aliases(where).get(sub.lower())
+        if not text:
+            return False
+        shell = text.startswith("!")
+        try:
+            segs = _split(text[1:] if shell else text)
+        except ValueError:
+            return False
+        if not segs:
+            return False
+        last = next((i for i in range(len(segs) - 1, -1, -1) if segs[i][0] not in (">", "(", ")")), 0)
+        segs[last] = segs[last] + args                       # git puts the rest of the line behind the alias
+        if shell:                                            # a shell alias runs at the top of the repository
+            keep, self.here = self.here, where
+            self.here = self._top()
+            self._run([["("]] + segs + [[")"]], depth + 1)
+            self.here = keep
+        else:
+            head = ["git"] + [w for d in dirs for w in ("-C", d)]
+            self._run([head + segs[0]] + segs[1:], depth + 1)
+        return True
+
+
+def parse_command(command: str, cwd: str, aliases=None) -> dict | None:
+    """The `git commit` of a shell command -> {cwd, lost, all, amend, message, message_known, paths, adds, dry_run, others}.
+    `adds` are the `git add` calls that run before it in the same command. Several commits in one folder are looked at
+    as one, so nothing the later ones record is missed; commits in other folders come in `others`. `aliases(folder)` gives
+    the git aliases there. None when there is no commit."""
+    if not mentions_commit(command) and not (aliases and may_alias(command)):
         return None
-    cwd = native_path(cwd)
-    segs, stdin, _ = _tokens(command)
-    if segs is None:
-        return {"cwd": cwd, "all": False, "amend": False, "message": None, "message_known": False, "paths": [], "adds": [],
-                "dry_run": False, "unparsed": True}
-    here = cwd
-    before: list = []                                # folders to come back to: ( ... ) and pushd
+    steps = Steps(command, cwd, aliases)
+    if not steps.ok:
+        if not mentions_commit(command):
+            return None
+        return {"cwd": native_path(cwd), "lost": "", "all": False, "amend": False, "message": None, "message_known": False, "paths": [],
+                "adds": [], "dry_run": False, "unparsed": True, "others": []}
     adds: list = []
     found: list = []
-    for seg in _expand(segs):
-        if seg == ["("]:
-            before.append(("(", here))
-            continue
-        if seg == [")"]:
-            while before:
-                kind, folder = before.pop()
-                if kind == "(":
-                    here = folder
-                    break
-            continue
-        if seg[0] in ("cd", "pushd", "popd", "chdir"):
-            to = [w for w in seg[1:] if w not in ("--", "-P", "-L", "/d", "/D")]
-            if seg[0] == "popd":
-                if before and before[-1][0] == "pushd":
-                    here = before.pop()[1]
-            elif to and to[0] != "-":
-                if seg[0] == "pushd":
-                    before.append(("pushd", here))
-                here = _under(here, to[0])
-            continue
-        call = _git_call(seg)
+    for here, lost, seg in steps.rows:
+        call = _git_call(seg) if seg[0] != ">" else None
         if not call:
             continue
         dirs, sub, args = call
         where = here
         for d in dirs:
-            where = _under(where, d)
+            d = _plain(d) if not _open(d) else d
+            if _open(d):
+                lost = lost or d
+            else:
+                where = _under(where, d)
+                lost = "" if os.path.isabs(native_path(d)) else lost
         if sub in ("add", "stage"):
+            args = [_plain(a) for a in args]
             specs = [a for a in args if not a.startswith("-")]
             flags = [a for a in args if a.startswith("-")]
             every = any(f in ("-A", "--all") for f in flags) or (not specs and any(f in ("-u", "--update") for f in flags))
             adds.append({"cwd": where, "all": every, "update": any(f in ("-u", "--update") for f in flags),
                          "specs": specs, "dry": any(f in ("-n", "--dry-run") for f in flags)})
         elif sub == "commit":
-            info = _commit_args(args, where, stdin)
+            info = _commit_args(args, where, steps.stdin)
             info["adds"] = [a for a in adds if not a["dry"]]
+            info["lost"] = lost
             found.append(info)
     real = [x for x in found if not x["dry_run"]] or found[:1]
-    if not real:
-        return None
-    info = real[0]
-    for more in real[1:]:
-        if os.path.normcase(os.path.normpath(more["cwd"])) != os.path.normcase(os.path.normpath(info["cwd"])):
-            continue                                 # another folder: only the first repository is looked at
+    folders: dict = {}
+    for more in real:
+        key = (more["lost"], os.path.normcase(os.path.normpath(more["cwd"])))
+        info = folders.setdefault(key, more)
+        if info is more:
+            continue
         info["adds"] = more["adds"]
         info["all"] = info["all"] or more["all"]
         info["paths"] = info["paths"] + more["paths"] if info["paths"] and more["paths"] else []
         info["message_known"] = info["message_known"] and more["message_known"]
         info["message"] = "\n\n".join(m for m in (info["message"], more["message"]) if m) or None
-    return info
+    if not folders:
+        return None
+    first, *others = folders.values()
+    first["others"] = others
+    return first
 
 
 def _commit_args(args: list, where: str, stdin: str | None) -> dict:
@@ -375,11 +529,11 @@ def _commit_args(args: list, where: str, stdin: str | None) -> dict:
         info["message"] = "\n\n".join(msgs)
     elif file_arg:
         if file_arg == "-":
-            info["message"] = stdin
+            info["message"] = _literal(stdin) if stdin is not None else None
         else:
             try:
-                with open(_under(where, file_arg), "rb") as fh:
-                    info["message"] = decode(fh.read())
+                with open(_under(where, _plain(file_arg)), "rb") as fh:
+                    info["message"] = _literal(decode(fh.read()))
             except OSError:
                 info["message"] = None
     elif reuse:
@@ -389,9 +543,9 @@ def _commit_args(args: list, where: str, stdin: str | None) -> dict:
     elif info["amend"] and no_edit:
         info["reuse"] = "HEAD"
     msg = info["message"]
-    info["message_known"] = (msg is not None and not re.search(r"\$\(|`|\$\{?[A-Za-z_]", msg)) or bool(info.get("reuse") or info.get("fixup"))
-    if msg is not None and not info["message_known"]:
-        info["message"] = None
+    info["message_known"] = (msg is not None and not _open(msg)) or bool(info.get("reuse") or info.get("fixup"))
+    info["message"] = _plain(msg) if msg is not None and info["message_known"] else None
+    info["paths"] = [_plain(p) for p in info["paths"]]
     return info
 
 
@@ -435,11 +589,19 @@ def new_file_entry(repo, path: str) -> dict:
             "add_lines": {i: x for i, x in enumerate(lines, 1)}, "del_lines": {}, "kind": kind_of(path, binary), "rev": WORKTREE}
 
 
+def _inside(folder: str, repo) -> bool:
+    for real in (os.path.abspath, os.path.realpath):
+        a, b = (os.path.normcase(real(str(x))) for x in (folder, repo))
+        if a == b or a.startswith(b.rstrip("\\/") + os.sep):
+            return True
+    return False
+
+
 def commit_files(repo, info: dict) -> tuple[str | None, list[dict]]:
     """(the parent the commit will have, the files it changes, each with the revision its new content is read from)."""
     top = head(repo)
     old = (first_parent(repo, top) if info.get("amend") else top) if top else None
-    adds = info.get("adds", [])
+    adds = [a for a in info.get("adds", []) if _inside(a["cwd"], repo)]      # not what another repository stages
     every = info.get("all") or any(a["all"] and not a["specs"] for a in adds)
     specs = [_rel_spec(repo, a["cwd"], s) for a in adds for s in a["specs"]]
     paths = [_rel_spec(repo, info.get("cwd") or str(repo), p) for p in info.get("paths", [])]
@@ -990,7 +1152,7 @@ def run(args) -> int:
         result = evaluate(repo, cfg, target=args.target, task_override=args.task)
     else:
         if args.command:
-            info = parse_command(args.command, str(repo) if args.repo == "." else os.path.abspath(args.repo))
+            info = parse_command(args.command, str(repo) if args.repo == "." else os.path.abspath(args.repo), git_aliases)
             if info is None:
                 say(t("gate.nocommit"))
                 return 0
