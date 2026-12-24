@@ -15,6 +15,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# hermes must act on the same home as this script, not on the default one
+export HERMES_HOME="$HERMES_HOME_ARG"
 HERMES_BIN="$(command -v hermes || true)"
 if [[ -z "$HERMES_BIN" && -x "$HERMES_HOME_ARG/bin/hermes" ]]; then
   HERMES_BIN="$HERMES_HOME_ARG/bin/hermes"
@@ -29,9 +31,9 @@ mkdir -p "$BACKUP/plugins"
 for p in "${SELECTED[@]}"; do
   [[ -z "$p" ]] && continue
   if [[ "$p" == "unreal-autoindex" && -n "$HERMES_BIN" && -d "$HERMES_HOME_ARG/plugins/unreal-autoindex" ]]; then
-    "$HERMES_BIN" unreal remove || true
+    "$HERMES_BIN" unreal remove </dev/null || true
   fi
-  [[ -n "$HERMES_BIN" ]] && "$HERMES_BIN" plugins disable "$p" || true
+  [[ -n "$HERMES_BIN" ]] && "$HERMES_BIN" plugins disable "$p" </dev/null || true
   if [[ -d "$HERMES_HOME_ARG/plugins/$p" ]]; then
     cp -R "$HERMES_HOME_ARG/plugins/$p" "$BACKUP/plugins/$p"
     rm -rf "$HERMES_HOME_ARG/plugins/$p"
@@ -50,6 +52,6 @@ for p in "${SELECTED[@]}"; do
 done
 
 if [[ "$RESTART" == "yes" && -n "$HERMES_BIN" ]]; then
-  "$HERMES_BIN" gateway restart || true
+  "$HERMES_BIN" gateway restart </dev/null || true
 fi
 echo "Uninstall complete. Backup saved to $BACKUP"
