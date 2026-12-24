@@ -93,6 +93,10 @@ fi
 
 TS="$(date +%Y%m%d-%H%M%S)"
 BACKUP="$HERMES_HOME_ARG/backups/plugin-installer-$TS"
+N=2
+while [[ -e "$BACKUP" ]]; do      # two runs in one second: never write over the earlier backup
+  BACKUP="$HERMES_HOME_ARG/backups/plugin-installer-$TS-$N"; N=$((N + 1))
+done
 mkdir -p "$BACKUP/plugins" "$HERMES_HOME_ARG/plugins"
 cp "$CFG" "$BACKUP/"
 echo "Backup: $BACKUP"

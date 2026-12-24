@@ -25,6 +25,10 @@ fi
 IFS=', ' read -r -a SELECTED <<< "$PLUGINS_ARG"
 TS="$(date +%Y%m%d-%H%M%S)"
 BACKUP="$HERMES_HOME_ARG/backups/plugin-uninstaller-$TS"
+N=2
+while [[ -e "$BACKUP" ]]; do      # two runs in one second: never write over the earlier backup
+  BACKUP="$HERMES_HOME_ARG/backups/plugin-uninstaller-$TS-$N"; N=$((N + 1))
+done
 mkdir -p "$BACKUP/plugins"
 [[ -f "$HERMES_HOME_ARG/config.yaml" ]] && cp "$HERMES_HOME_ARG/config.yaml" "$BACKUP/"
 

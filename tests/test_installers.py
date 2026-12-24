@@ -111,6 +111,19 @@ class TestInstallers(unittest.TestCase):
         self.assertIn("plugins disable dev-kit", self.calls())
         self.check_removed()
 
+    def test_two_shell_installs_in_one_second_keep_both_backups(self):
+        bash = find_bash()
+        if not bash or "stub.py" not in self.run_ok([bash, "-c", 'cat "$(command -v hermes)"']):
+            self.skipTest("no bash with the stand-in hermes")
+        date = self.stub / "date"
+        date.write_bytes(b"#!/usr/bin/env bash\necho 20260101-000000\n")
+        date.chmod(0o755)
+        for _ in range(3):
+            self.run_ok([bash, "-c", 'export PATH="$(dirname "$(command -v hermes)"):$PATH"; exec bash "$0" "$@"', (ROOT / "install.sh").as_posix(),
+                         "--hermes-home", self.home.as_posix(), "--plugins", "calculator"])
+        self.assertEqual(sorted(p.name for p in (self.home / "backups").iterdir()),
+                         ["plugin-installer-20260101-000000" + x for x in ("", "-2", "-3")])
+
     @unittest.skipUnless(os.name == "nt", "Windows only")
     def test_powershell_scripts(self):
         ps = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
