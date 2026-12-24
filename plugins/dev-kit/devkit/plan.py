@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import fnmatch
 import os
 import re
 from pathlib import Path
 
-from . import anchor, config, gate
+from . import anchor, config, folder, gate
 from .cite import CITE_RE, check_cite
-from .gitio import find_repo, git, head, run_git, state_dir, tracked
+from .gitio import WORKTREE, find_repo, git, head, run_git, state_dir, tracked
 from .msg import lang, t
 from .util import Fail, decode, say, short
 
@@ -296,6 +297,10 @@ def _find_path(repo: Path, files: list, path: str) -> tuple:
 
 def _words_in_code(repo: Path, words: list) -> set:
     found = set()
+    if folder.is_plain(repo):
+        hits = folder.grep(repo, words, lambda f: any(fnmatch.fnmatch(f.rsplit("/", 1)[-1].lower(), g.lower()) for g in SOURCE_GLOBS))
+        text = "\n".join(s for rows in hits.values() for _, s in rows)
+        return {w for w in words if re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(w), text)}
     for i in range(0, len(words), 60):
         args = []
         for w in words[i:i + 60]:
@@ -346,7 +351,7 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
     steps = p["steps"]
     if not steps:
         problems.append(t("plan.p.nosteps"))
-    files = tracked(repo)
+    files = folder.files(repo) if folder.is_plain(repo) else tracked(repo)
     limit = int(cfg.get("plan_step_files_max") or 5)
     step_files, bad_files = [], []
     covered: dict = {c: [] for c in crit_ids}
@@ -404,7 +409,7 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
     row(t("plan.i.ident"), not absent, t("plan.d.ident", len(names), len(absent)))
 
     # quotes in section 2
-    top = head(repo)
+    top = WORKTREE if folder.is_plain(repo) else head(repo)
     cites = []
     for no, line in p["sections"].get(2, {}).get("rows", []):
         for m in CITE_RE.finditer(line):
@@ -599,7 +604,8 @@ def add_parser(sub) -> None:
 
 
 def run(args) -> int:
-    repo = find_repo(args.repo)
+    # registering a plan is for the commit gate, so that part still needs git
+    repo = find_repo(args.repo) if args.action in ("use", "done") else folder.find_root(args.repo)
     cfg = config.load(repo)
     what = " ".join(args.what).strip()
     if args.action == "new":

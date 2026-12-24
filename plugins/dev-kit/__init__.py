@@ -7,7 +7,8 @@ terminal command approval, and built-in linters for .py/.json/.yaml/.toml/.js/.t
     pre_tool_call              edit_guard (write_file truncation/placeholder & game-engine asset guard),
                                and commit gate on `git commit`
     transform_tool_result      game-dev quicklint (.uproject/.uplugin/C++/C#/GD/.ps1), edit_guard warn,
-                               commit gate findings & task completion
+                               commit gate findings & task completion; code-review opened / saved log read: a reminder
+    transform_llm_output       the final answer's file:line compared with the files, and a skipped review check named
     pre_verify                 a turn that edited files is about to end: the gate on current changes, once
     pre_llm_call               task anchor + one-shot /dev handoff note on new sessions
     on_session_start           marks a new conversation so its first turn hears about handoff/unfinished task
@@ -21,6 +22,7 @@ import importlib
 import json
 import logging
 import os
+import re
 import shlex
 import sys
 import threading
@@ -60,6 +62,8 @@ msg = _m("msg")
 status = _m("status")
 editguard = _m("editguard")
 trim = _m("trim")
+rootfinder = _m("folder")
+answercheck = _m("answercheck")
 quicklint = _m("quicklint")
 handoff = _m("handoff")
 uecrash = _m("uecrash")
@@ -73,6 +77,7 @@ _edit_paths = {}         # tool_call_id -> (repo, path, optional warn text): pos
 _fresh = set()           # conversations that just started
 _errors = []             # the kit's own recent errors: (time, hook, text)
 _cwd_of = {}             # session_id -> workspace seen during a turn: /dev commands get no cwd scope from Hermes
+_turns = {}              # turn_id (or session_id) -> what this turn did: {"review": bool, "checked": str, "folders": [...]}
 TERMINAL = "terminal"
 EDIT_TOOLS = frozenset({"write_file", "patch", "edit_file"})
 
@@ -141,7 +146,7 @@ def _command_folder(args, task_id):
     return base
 
 
-_SCHEMA_KEYS = ("gate", "edit_guard", "output_trim", "output_trim_chars", "output_trim_lines", "quicklint", "lang", "unreal_engine")
+_SCHEMA_KEYS = ("gate", "edit_guard", "output_trim", "output_trim_chars", "output_trim_lines", "quicklint", "answer_check", "lang", "unreal_engine")
 
 
 def _load_cfg(repo):
@@ -264,7 +269,157 @@ def _exit_code(result):
         return None
 
 
-def on_transform_tool_result(tool_name="", args=None, result=None, tool_call_id="", **kwargs):
+REVIEW_CHECK = re.compile(r"(?:review_facts\.py[\"']?\s+|\breview\s+)check\s+\S")
+REVIEW_SKILL = re.compile(r"(?:^|[:/])code-review$")
+INVOKED_REVIEW = re.compile(r"The user has invoked the [^\n]{0,40}code-review\b|^Skills loaded:[^\n]*\bcode-review\b", re.M)
+SHELL_CD = re.compile(r"(?:^|[;&|\n(]\s*)cd\s+(?:/d\s+)?(\"[^\"\n]+\"|'[^'\n]+'|[^\s;&|]+)|--repo[ =](\"[^\"\n]+\"|'[^'\n]+'|[^\s;&|]+)|-C\s+(\"[^\"\n]+\"|'[^'\n]+')")
+
+
+def _begin_turn(key, user_message, session_id=""):
+    if not key:
+        return
+    text = user_message if isinstance(user_message, str) else ""
+    with _lock:
+        before = next((x["folders"] for x in reversed(list(_turns.values())) if session_id and x["session"] == session_id), [])
+        _turns.pop(key, None)
+        _turns[key] = {"review": bool(INVOKED_REVIEW.search(text[:4000])), "checked": "", "folders": before[-20:],
+                       "session": session_id}
+        while len(_turns) > 200:
+            _turns.pop(next(iter(_turns)))
+
+
+def _native(path):
+    """/c/Users/x (Git Bash on Windows) -> C:/Users/x"""
+    path = os.path.expanduser(path.strip().strip("\"'"))
+    if os.name == "nt" and re.match(r"/[A-Za-z]/", path):
+        path = path[1].upper() + ":" + path[2:]
+    return path
+
+
+def _saved_log(path):
+    parts = path.replace("\\", "/").rsplit("/", 2)
+    home = str(gitio.kit_home()).replace("\\", "/").lower()
+    return len(parts) == 3 and parts[1] == "outputs" and path.replace("\\", "/").lower().startswith(home)
+
+
+def _follow_turn(tool_name, args, result, key):
+    """Remembers what the final answer's check needs to know. -> a note for the model under this result, or None."""
+    args = args if isinstance(args, dict) else {}
+    with _lock:
+        turn = _turns.get(key or "")
+    if turn is None:
+        return None
+    folders, note = [], None
+    if tool_name == "skill_view":
+        if REVIEW_SKILL.search(str(args.get("name") or "").strip()):
+            turn["review"] = True
+        if turn["review"] and not args.get("file_path"):
+            note = t("answer.skill")          # also under a skill opened after it: that is where "read-only" rules come from
+    elif tool_name == TERMINAL:
+        command = args.get("command") if isinstance(args.get("command"), str) else ""
+        folders = [next(g for g in m.groups() if g) for m in SHELL_CD.finditer(command[:4000])]
+        if isinstance(args.get("workdir"), str):
+            folders.append(args["workdir"])
+        if REVIEW_CHECK.search(command):
+            turn["checked"] = "passed" if _exit_code(result) == 0 else "failed"
+    else:
+        for key in ("path", "file_path", "repo"):
+            if isinstance(args.get(key), str) and args[key].strip():
+                folders.append(args[key])
+        if tool_name == "read_file" and folders and _saved_log(_native(folders[0])):
+            note, folders = t("answer.log"), []
+    with _lock:
+        for f in map(_native, folders):
+            if os.path.isabs(f) and f not in turn["folders"]:
+                turn["folders"] = (turn["folders"] + [f])[-60:]
+    return note
+
+
+def _tool_repo(given, task_id, session_id, plain=False):
+    """The repository a tool call is about -> (repo or None, the folder that was tried). A desktop chat often runs in
+    the home folder while its commands work somewhere else (`cd <project> && ...`), so without a `repo` argument the
+    repository this conversation used last stands in for a session folder that is in none.
+    plain: the tool also works on a project folder without git; an unnamed one must look like a project."""
+    def root(f, marked):
+        try:
+            return rootfinder.find_root(f, marked) if plain else gitio.find_repo(f)
+        except Exception:
+            return None
+    given = "" if given is None else str(given).strip()
+    folder = _native(given) if given else _session_folder(task_id, session_id)
+    repo = root(folder, not given)
+    if repo is not None or given:
+        return repo, folder
+    with _lock:
+        seen = next((list(x["folders"]) for x in reversed(list(_turns.values())) if session_id and x["session"] == session_id), [])
+    for f in list(reversed(seen))[:12]:
+        while f and not os.path.isdir(f) and os.path.dirname(f) != f:
+            f = os.path.dirname(f)
+        found = root(f, True) if f else None
+        if found is not None:
+            return found, f
+    return root(folder, False), folder
+
+
+def _why_norepo(folder):
+    """The real reason: no such folder, no .git, a broken one, another owner, or no git command."""
+    try:
+        gitio.find_repo(folder)
+    except _m("util").Fail as exc:
+        return str(exc)
+    return gitio.norepo_message(folder)
+
+
+def _norepo(folder):
+    return json.dumps({"ok": False, "error": "[dev-kit] " + _why_norepo(folder) + " " + t("tool.norepo")}, ensure_ascii=False)
+
+
+def on_transform_tool_result(tool_name="", args=None, result=None, tool_call_id="", session_id="", turn_id="", **kwargs):
+    note = None
+    try:
+        note = _follow_turn(tool_name, args, result, turn_id or session_id)
+    except Exception as exc:
+        _note_error("follow turn", exc)
+    out = _tool_notes(tool_name, result, tool_call_id)
+    if not note:
+        return out
+    text = out if isinstance(out, str) else result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+    return text + "\n\n" + note
+
+
+def on_transform_llm_output(response_text="", session_id="", turn_id="", **kwargs):
+    """Adds a short note under the final answer; the answer itself is never changed."""
+    try:
+        if not isinstance(response_text, str) or not response_text.strip():
+            return None
+        with _lock:
+            turn = dict(_turns.get(turn_id or session_id) or {})
+        review = bool(turn.get("review"))
+        if not review and len(answercheck.citations(response_text)) < answercheck.MIN_CITES:
+            return None                               # the common case: plain string checks only
+        base = _session_folder("", session_id)
+        cfg = _load_cfg(None)
+        if cfg.get("answer_check") in ("off", False):       # YAML reads a bare off as false
+            return None
+
+        def work():
+            folders = []
+            for f in [base] + list(reversed(turn.get("folders") or [])):
+                while f and not os.path.isdir(f) and os.path.dirname(f) != f:
+                    f = os.path.dirname(f)
+                if f and f not in folders:
+                    folders.append(f)
+            return answercheck.note(response_text, folders[:20], review, turn.get("checked") or "")
+        note, err = gate.run_budgeted(work, _budget(cfg))
+        if err:
+            _note_error("transform_llm_output", err)
+        return response_text.rstrip() + "\n\n---\n" + note if note else None
+    except Exception as exc:
+        _note_error("transform_llm_output", exc)
+        return None
+
+
+def _tool_notes(tool_name, result, tool_call_id):
     if not tool_call_id:
         return None
     if tool_name in EDIT_TOOLS:
@@ -315,6 +470,7 @@ def on_transform_tool_result(tool_name="", args=None, result=None, tool_call_id=
 
 
 def on_pre_verify(session_id="", attempt=0, changed_paths=None, **kwargs):
+    changed_paths = [p for p in changed_paths if isinstance(p, str)] if isinstance(changed_paths, (list, tuple, set)) else []
     if attempt:
         return None                                   # once per turn end
     try:
@@ -356,8 +512,9 @@ def _verify_changes(session_id, changed_paths):
     return {"action": "continue", "message": t("hook.verify.head") + "\n" + "\n\n".join(parts)}
 
 
-def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=False, **kwargs):
+def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=False, turn_id="", **kwargs):
     try:
+        _begin_turn(turn_id or session_id, user_message, session_id)
         first = bool(is_first_turn)
         with _lock:
             if session_id in _fresh:
@@ -421,7 +578,7 @@ DEV_STATUS = {
     "parameters": {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "A folder inside the repository. Omit for the session folder."},
+            "path": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
             "gate": {"type": "boolean", "description": "Include the gate preview of the current changes (default true)."},
         },
     },
@@ -431,9 +588,11 @@ DEV_STATUS = {
 def _dev_status(params=None, task_id="", session_id="", **kwargs):
     params = params if isinstance(params, dict) else {}
     try:
-        folder = params.get("path") or _session_folder(task_id, session_id)
+        repo, folder = _tool_repo(params.get("path"), task_id, session_id)
+        if repo is None:
+            return _norepo(folder)
         if _repo_of(folder) is None:
-            return json.dumps({"ok": False, "error": "[dev-kit] " + gitio.norepo_message(folder)}, ensure_ascii=False)
+            folder = str(repo)
         with_gate = params.get("gate") is not False
         data, err = gate.run_budgeted(lambda: status.collect(folder, with_gate=with_gate), 60.0)
         if data is None:
@@ -449,7 +608,8 @@ def _dev_status(params=None, task_id="", session_id="", **kwargs):
 REPO_MAP = {
     "name": "repo_map",
     "description": (
-        "The structure of the current git repository, extracted by scripts from the HEAD commit (an approximation "
+        "The structure of the current project, extracted by scripts from the HEAD commit, or from the files themselves "
+        "when the folder is not a git repository (an approximation "
         "from regular expressions, not a compiler): languages and sizes, build files and entry points, modules and "
         "the dependencies between them, dependency cycles, hub files, files that change often or together, top-level "
         "definitions, where the tests are, the build/test commands. view=overview (at most 120 lines) first; "
@@ -463,7 +623,7 @@ REPO_MAP = {
             "focus": {"type": "string", "description": "A file, module or folder of the repository: show that part only."},
             "view": {"type": "string", "enum": ["overview", "module", "cycles", "hotspots"],
                      "description": "Default overview (or the focus when focus is given)."},
-            "repo": {"type": "string", "description": "A folder inside the repository. Omit for the session folder."},
+            "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
         },
     },
 }
@@ -482,7 +642,7 @@ CODE_IMPACT = {
         "properties": {
             "target": {"type": "string", "description": "A symbol (Name, Class::Name, Type.Name) or a tracked file path."},
             "limit": {"type": "integer", "description": "Most place lines to list; past that, counts per file. Default 60."},
-            "repo": {"type": "string", "description": "A folder inside the repository. Omit for the session folder."},
+            "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
         },
         "required": ["target"],
     },
@@ -502,7 +662,7 @@ SYMBOL_REFS = {
             "target": {"type": "string", "description": "A symbol (Name, Class::Name) or a folder/file path inside the repository."},
             "assets": {"type": "boolean", "description": "Also search asset and data files (default true; slower on big Content folders)."},
             "limit": {"type": "integer", "description": "Most lines per group. Default 40."},
-            "repo": {"type": "string", "description": "A folder inside the repository. Omit for the session folder."},
+            "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
         },
         "required": ["target"],
     },
@@ -521,7 +681,7 @@ SHARED_STATE = {
         "properties": {
             "name": {"type": "string", "description": "The variable (Name or Class::Name)."},
             "where": {"type": "string", "description": "A file or folder to limit the search. Omit for the whole repository."},
-            "repo": {"type": "string", "description": "A folder inside the repository. Omit for the session folder."},
+            "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
         },
         "required": ["name"],
     },
@@ -564,10 +724,9 @@ def _ue_log_tail(params=None, task_id="", session_id="", **kwargs):
 def _run_tool(name, params, task_id, session_id, work):
     params = params if isinstance(params, dict) else {}
     try:
-        folder = params.get("repo") or _session_folder(task_id, session_id)
-        repo = _repo_of(folder)
+        repo, folder = _tool_repo(params.get("repo"), task_id, session_id, plain=True)
         if repo is None:
-            return json.dumps({"ok": False, "error": "[dev-kit] " + gitio.norepo_message(folder)}, ensure_ascii=False)
+            return _norepo(folder)
         text, err = gate.run_budgeted(lambda: work(repo, _m("config").load(repo), params), 90.0)
         if text is None:
             return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
@@ -579,10 +738,25 @@ def _run_tool(name, params, task_id, session_id, work):
         return json.dumps({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}, ensure_ascii=False)
 
 
+def _need(p, key, example):
+    """A required text argument; the model gets an example instead of a bare exception."""
+    value = p.get(key)
+    if value is None or not str(value).strip():
+        raise _m("util").Fail(t("arg.need", key, key, example))
+    return str(value).strip()
+
+
+def _limit(p, default):
+    try:
+        return max(1, min(500, int(float(p.get("limit") or default))))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _repo_map(params=None, task_id="", session_id="", **kwargs):
     def work(repo, cfg, p):
-        focus = p.get("focus") or p.get("path")
-        view = p.get("view") or ("focus" if focus else "overview")
+        focus = str(p.get("focus") or p.get("path") or "") or None
+        view = str(p.get("view") or "") or ("focus" if focus else "overview")
         if focus and view == "overview":
             view = "focus"
         return _m("repomap").view(repo, cfg, view, focus)
@@ -602,7 +776,7 @@ PLAN_CHECK = {
         "type": "object",
         "properties": {
             "plan": {"type": "string", "description": "The plan's label (as plan new printed it) or the path of its file."},
-            "repo": {"type": "string", "description": "A folder inside the repository. Omit for the session folder."},
+            "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
         },
         "required": ["plan"],
     },
@@ -612,10 +786,9 @@ PLAN_CHECK = {
 def _plan_check(params=None, task_id="", session_id="", **kwargs):
     params = params if isinstance(params, dict) else {}
     try:
-        folder = params.get("repo") or _session_folder(task_id, session_id)
-        repo = _repo_of(folder)
+        repo, folder = _tool_repo(params.get("repo"), task_id, session_id, plain=True)
         if repo is None:
-            return json.dumps({"ok": False, "error": "[dev-kit] " + gitio.norepo_message(folder)}, ensure_ascii=False)
+            return _norepo(folder)
         pl = _m("plan")
         cfg = _m("config").load(repo)
 
@@ -639,26 +812,21 @@ def _plan_check(params=None, task_id="", session_id="", **kwargs):
 def _code_impact(params=None, task_id="", session_id="", **kwargs):
     def work(repo, cfg, p):
         imp = _m("impact")
-        if not str(p.get("target") or "").strip():
-            raise _m("util").Fail("target")
-        return imp.render(imp.impact(repo, cfg, str(p["target"])), int(p.get("limit") or 60))
+        return imp.render(imp.impact(repo, cfg, _need(p, "target", "AMyWeapon::Fire")), _limit(p, 60))
     return _run_tool("code_impact", params, task_id, session_id, work)
 
 def _symbol_refs(params=None, task_id="", session_id="", **kwargs):
     def work(repo, cfg, p):
         r = _m("refs")
-        if not str(p.get("target") or "").strip():
-            raise _m("util").Fail("target")
-        return r.render_refs(r.refs(repo, cfg, str(p["target"]), assets=p.get("assets") is not False), int(p.get("limit") or 40))
+        assets = str(p.get("assets")).lower() not in ("false", "0", "no")
+        return r.render_refs(r.refs(repo, cfg, _need(p, "target", "AMyWeapon"), assets=assets), _limit(p, 40))
     return _run_tool("symbol_refs", params, task_id, session_id, work)
 
 
 def _shared_state(params=None, task_id="", session_id="", **kwargs):
     def work(repo, cfg, p):
         r = _m("refs")
-        if not str(p.get("name") or "").strip():
-            raise _m("util").Fail("name")
-        return r.render_state(r.shared_state(repo, cfg, str(p["name"]), p.get("where") or None))
+        return r.render_state(r.shared_state(repo, cfg, _need(p, "name", "CurrentHealth"), str(p.get("where") or "") or None))
     return _run_tool("shared_state", params, task_id, session_id, work)
 
 
@@ -696,7 +864,7 @@ def _dev_command(raw_args="", session_id="", **kwargs):
             argv = argv + ["--repo", folder]
         elif argv[0] not in NO_REPO_ARG and "--repo" not in argv:
             if _repo_of(folder) is None:
-                return "[dev-kit] " + gitio.norepo_message(folder)
+                return "[dev-kit] " + _why_norepo(folder)
             argv = argv + ["--repo", folder]
         box = {}
 
@@ -732,6 +900,7 @@ def register(ctx):
     _ctx = ctx
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
     ctx.register_hook("transform_tool_result", on_transform_tool_result)
+    ctx.register_hook("transform_llm_output", on_transform_llm_output)
     ctx.register_hook("pre_verify", on_pre_verify)
     ctx.register_hook("pre_llm_call", on_pre_llm_call)
     ctx.register_hook("on_session_start", on_session_start)

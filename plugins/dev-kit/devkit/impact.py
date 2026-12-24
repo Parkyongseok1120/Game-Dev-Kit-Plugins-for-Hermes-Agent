@@ -16,8 +16,8 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import config, profiles, repomap
-from .gitio import find_repo, run_git
+from . import config, folder, profiles, repomap
+from .gitio import run_git
 from .lang import Lang, code_mask, kind_of
 from .msg import t
 from .util import Fail, decode, say, short
@@ -43,6 +43,8 @@ DEF_WORDS = re.compile(r"\b(?:class|struct|enum|interface|trait|union|record|def
 
 def _grep(repo: Path, *words: str) -> dict:
     """{path: [(line number, text)]} of whole-word hits in the working tree (tracked and untracked, not ignored)."""
+    if folder.is_plain(repo):
+        return folder.grep(repo, words)
     args = []
     for w in words:
         args += ["-e", w]
@@ -279,7 +281,7 @@ def add_parser(sub) -> None:
 
 
 def run(args) -> int:
-    repo = find_repo(args.repo)
+    repo = folder.find_root(args.repo)
     cfg = config.load(repo)
     res = impact(repo, cfg, args.target)
     say(json.dumps(res, ensure_ascii=False, indent=1) if args.json else render(res, args.limit))

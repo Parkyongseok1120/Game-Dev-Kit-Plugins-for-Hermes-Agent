@@ -101,13 +101,24 @@ def file_at(repo, revision: str, path: str) -> list[str] | None:
 
 
 def find_repo(start: str) -> Path:
+    if os.path.isfile(start):
+        start = os.path.dirname(os.path.abspath(start))
+    elif not os.path.isdir(start):                        # a typo; never "the repository above it is broken"
+        exc = Fail("폴더가 없다: %s. 경로를 확인한다." % os.path.abspath(start))
+        exc.reason = "missing"
+        raise exc
     try:
         cp = subprocess.run(["git", "-C", start, "rev-parse", "--show-toplevel"], capture_output=True,
                             stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
     except FileNotFoundError:
-        raise Fail("git 명령을 찾지 못했다. git을 설치하고 PATH에 넣는다.")
+        exc = Fail("git 명령을 찾지 못했다. git을 설치하고 PATH에 넣는다.")
+        exc.reason = "noexe"
+        raise exc
     if cp.returncode != 0:
-        raise Fail(norepo_message(start))
+        owner = b"safe.directory" in cp.stderr            # healthy, but git refuses it: another account owns the folder
+        exc = Fail(owner_message(start) if owner else norepo_message(start))
+        exc.reason = "owner" if owner else "broken" if broken_git_dir(start) else "nogit"
+        raise exc
     return Path(cp.stdout.decode("utf-8", "replace").strip())
 
 
@@ -122,12 +133,18 @@ def broken_git_dir(start: str):
     return None
 
 
+def owner_message(start: str) -> str:
+    return ("git이 이 저장소를 열기를 거부했다: %s (폴더의 소유자가 지금 계정과 다르다). 저장소가 깨진 것이 아니므로 다시 clone하지 않는다. "
+            "사용자가 믿는 폴더인지 확인한 뒤 직접 git config --global --add safe.directory <저장소 경로>를 실행하면 풀린다. "
+            "이 설정을 대신 바꾸지 않는다." % os.path.abspath(start))
+
+
 def norepo_message(start: str) -> str:
     dot = broken_git_dir(start)
     if dot is not None:
         return ("git 저장소가 깨져 있다: %s (.git은 있지만 git이 읽지 못한다. HEAD나 objects가 없는 상태). 되돌릴 수단이 없으니 "
-                "이것을 먼저 사용자에게 알린다. 복구(원격에서 다시 clone하거나 .git을 되살리기) 전까지 dev-kit 도구는 모두 같은 이유로 "
-                "실패하므로 --repo를 바꿔 가며 다시 시도하지 않는다." % dot)
+                "이것을 먼저 사용자에게 알린다. 복구(원격에서 다시 clone하거나 .git을 되살리기) 전까지 커밋을 보는 기능(게이트, 판정, 검증, "
+                "dev_status)은 모두 같은 이유로 실패하므로 --repo를 바꿔 가며 다시 시도하지 않는다. 코드 검토 도구는 프로젝트 폴더를 지정하면 된다." % dot)
     return "git 저장소가 아니다: %s. 저장소 안에서 실행하거나 --repo로 알려 준다." % os.path.abspath(start)
 
 

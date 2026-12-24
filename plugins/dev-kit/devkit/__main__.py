@@ -87,6 +87,9 @@ def dispatch(argv) -> int:
     except Fail as exc:
         say(("오류: %s" if msg.lang() == "ko" else "error: %s") % exc)
         return 2
+    except OSError as exc:                         # a full disk, no permission, a state folder that is a file
+        say(("오류: %s: %s" if msg.lang() == "ko" else "error: %s: %s") % (type(exc).__name__, exc))
+        return 2
 
 
 def run_captured(argv) -> tuple:

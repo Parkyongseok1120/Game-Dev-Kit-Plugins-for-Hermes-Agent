@@ -83,7 +83,12 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
   - `edit_guard`: `off | warn | approve | block` (기본 `block` — `write_file` 생략·잘림 덮어쓰기 및 `.uasset`/`.umap`/`.prefab`/`.meta`/`*.generated.h` 보호)
   - `output_trim`: `on | off` (기본 `on`, `output_trim_chars: 8000`, `output_trim_lines: 120` — C++/UBT/MSVC/C# 컴파일 에러 요약 포함)
   - `quicklint`: `on | off` (기본 `on` — `.uproject`/`.uplugin`, C++/C#/GDScript 괄호·매크로, `.ps1` 검사)
+  - `answer_check`: `on | off` (기본 `on` — 답에 적힌 `파일:줄`을 지금 파일과 대조해 맞지 않는 위치를 답 밑에 적고, code-review 검사를 건너뛴 답이면 그렇게 표시. 답 내용은 바꾸지 않음)
   - `lang`: `auto | ko | en` (기본 `auto` — OS 로케일 자동 감지)
+
+### git이 없는 프로젝트
+
+코드 검토, 계획 작성·검사, `repo_map`·`code_impact`·`symbol_refs`·`shared_state`는 git 저장소가 아니거나 `.git`이 깨진 프로젝트에서도 폴더를 직접 읽어 동작합니다. 커밋 게이트, 커밋 판정, 변경 이력은 git이 있어야 합니다.
 
 ### 스킬 잠그기 (선택)
 

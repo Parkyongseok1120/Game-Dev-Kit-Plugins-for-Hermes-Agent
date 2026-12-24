@@ -19,8 +19,8 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import config, deps, gate, profiles
-from .gitio import find_repo, git, head, run_git, state_dir
+from . import config, deps, folder, gate, profiles
+from .gitio import git, head, run_git, state_dir
 from .lang import SKIP_DIRS, Lang, code_mask, definitions, kind_of
 from .msg import t
 from .util import Fail, decode, say, short
@@ -68,7 +68,9 @@ TEST_NAMES = (
 
 # ------------------------------------------------------------------ reading HEAD
 def _tree(repo: Path, rev: str) -> list:
-    """[(path, blob id, size)] of every file in the commit."""
+    """[(path, blob id, size)] of every file in the commit (without git: of the folder; the path stands for the id)."""
+    if rev.startswith(folder.PREFIX):
+        return [(f, f, size) for f, size, _ in folder.walk(repo)]
     out = []
     raw = run_git(repo, "ls-tree", "-r", "-l", "-z", rev).stdout.decode("utf-8", "replace")
     for row in raw.split("\0"):
@@ -79,9 +81,16 @@ def _tree(repo: Path, rev: str) -> list:
     return out
 
 
-def _blobs(repo: Path, ids: list) -> dict:
+def _blobs(repo: Path, ids: list, rev: str = "") -> dict:
     """{blob id: bytes} through one `git cat-file --batch`."""
     out = {}
+    if rev.startswith(folder.PREFIX):
+        for f in ids:
+            try:
+                out[f] = (repo / f).read_bytes()
+            except OSError:
+                pass
+        return out
     if not ids:
         return out
     data = run_git(repo, "cat-file", "--batch", data=("\n".join(ids) + "\n").encode("ascii")).stdout
@@ -208,6 +217,8 @@ _HISTORY: dict = {}
 def history(repo: Path, rev: str, limit: int = 500, max_files: int = 50) -> dict:
     """Change counts and pairs of files that change together, from the last `limit` commits before `rev`.
     Commits touching `max_files` files or more are left out (mass renames, formatting)."""
+    if rev.startswith(folder.PREFIX):
+        return {"rev": rev, "commits": 0, "skipped": 0, "limit": limit, "changes": {}, "together": []}
     key = (str(repo), rev, limit, max_files)
     if key in _HISTORY:
         return _HISTORY[key]
@@ -282,7 +293,7 @@ def build(repo: Path, cfg: dict, rev: str) -> dict:
     prof = profiles.active(cfg, paths)
     wanted = [(p, b, s) for p, b, s in tree if s <= MAX_BYTES and
               (language(p) or os.path.basename(p) in MANIFEST_NAMES or p.endswith((".csproj", ".asmdef", ".uplugin", ".uproject")))]
-    blobs = _blobs(repo, [b for _, b, _ in wanted])
+    blobs = _blobs(repo, [b for _, b, _ in wanted], rev)
     text: dict = {}
     files = {}
     by_path = {p: (b, s) for p, b, s in tree}
@@ -444,9 +455,9 @@ def build(repo: Path, cfg: dict, rev: str) -> dict:
 
 def load(repo: Path, cfg: dict | None = None, rebuild: bool = False, save: bool = True) -> dict:
     cfg = cfg if cfg is not None else config.load(repo)
-    rev = head(repo)
-    if not rev:
-        raise Fail(t("map.nocommit"))
+    rev = None if folder.is_plain(repo) else head(repo)
+    if not rev:                                     # no git here, or no commit yet: the files as they are
+        rev = folder.revision(repo)
     path = cache_path(repo, rev, cfg)
     if not rebuild and path.is_file():
         try:
@@ -477,7 +488,7 @@ def _n(x) -> str:
 
 
 def _header(data: dict, repo: Path) -> list:
-    L = [t("map.head", repo.name, data["rev"][:10], t("map.cached") if data.get("cached") else t("map.built", data["seconds"]))]
+    L = [t("map.head.files" if data["rev"].startswith(folder.PREFIX) else "map.head", repo.name, data["rev"][:14 if data["rev"].startswith(folder.PREFIX) else 10], t("map.cached") if data.get("cached") else t("map.built", data["seconds"]))]
     L.append(t("map.approx"))
     return L
 
@@ -791,7 +802,7 @@ def add_parser(sub) -> None:
 
 
 def run(args) -> int:
-    repo = find_repo(args.repo)
+    repo = folder.find_root(args.repo)
     cfg = config.load(repo)
     what, path = args.view, args.path
     if what.startswith("focus="):

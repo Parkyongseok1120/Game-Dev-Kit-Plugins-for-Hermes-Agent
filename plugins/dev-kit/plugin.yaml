@@ -12,6 +12,7 @@ description: >-
 provides_hooks:
   - pre_tool_call
   - transform_tool_result
+  - transform_llm_output
   - pre_verify
   - pre_llm_call
   - on_session_start
@@ -49,6 +50,10 @@ config_schema:
     type: string
     default: "on"
     description: "Fast post-edit check for .uproject/.uplugin, C++/C#/GD brackets, and .ps1: on or off."
+  answer_check:
+    type: string
+    default: "on"
+    description: "Compare file:line citations in the final answer with the files, and say when the review check was skipped: on or off."
   lang:
     type: string
     default: "auto"

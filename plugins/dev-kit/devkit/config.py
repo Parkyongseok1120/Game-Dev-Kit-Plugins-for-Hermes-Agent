@@ -37,6 +37,7 @@ DEFAULTS = {
     "output_trim_chars": 8000,    # character threshold before trimming terminal output
     "output_trim_lines": 120,     # line threshold before trimming terminal output
     "quicklint": "on",            # off | on: fast syntax check for game-dev files (.uproject/.uplugin/C++/C#/GD/.ps1)
+    "answer_check": "on",         # off | on: file:line in the final answer compared with the files; skipped review check named
 }
 TYPES = {k: type(v) for k, v in DEFAULTS.items() if v is not None}
 CHOICES = {
@@ -50,6 +51,7 @@ CHOICES = {
     "edit_guard": ("off", "warn", "approve", "block"),
     "output_trim": ("off", "on"),
     "quicklint": ("off", "on"),
+    "answer_check": ("off", "on"),
 }
 
 

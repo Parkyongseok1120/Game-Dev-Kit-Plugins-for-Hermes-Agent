@@ -25,6 +25,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -489,7 +490,7 @@ class TestReviewTools(unittest.TestCase):
                       "### B2. TryStart는 아무도 부르지 않는다\n- 확신도: 가능성 있음\n- 증거: Source/Timer.h:5 >> bool TryStart();\n\n"
                       "## 2. 위험 (지금은 증상 없음)\n\n### R1. Make는 호출되지 않는다 [refs Make]\n- 증거: Source/Timer.h:5 >> bool TryStart();\n\n"
                       "## 3. 정리 거리 (동작은 맞음)\n\n## 4. 확인 후 문제 아님\n\n## 5. 확인하지 못한 것\n\n## 6. 도구 기록\n")
-        bad_path = self.repo.parent / (path.stem + "-bad.md")
+        bad_path = Path(self._tmp_home.name) / (path.stem + "-bad.md")
         bad_path.write_text(bad, encoding="utf-8")
         res = self.review.check(self.repo, self.cfg, bad_path)
         joined = "\n".join(res["problems"])
@@ -501,7 +502,7 @@ class TestReviewTools(unittest.TestCase):
                        "- 증거: Source/Timer.cpp:4 >> Remaining -= Dt;\n  Source/Timer.cpp:9 >> Remaining = FMath::Max(0.f, Remaining - Dt);\n\n"
                        "## 2. 위험 (지금은 증상 없음)\n\n### R1. TryStart는 호출하는 곳이 없다\n- 증거: Source/Timer.h:5 >> bool TryStart();\n  [refs TryStart]\n\n"
                        "## 3. 정리 거리 (동작은 맞음)\n\n## 4. 확인 후 문제 아님\n\n## 5. 확인하지 못한 것\n없음\n\n## 6. 도구 기록\n")
-        good_path = self.repo.parent / (path.stem + "-good.md")
+        good_path = Path(self._tmp_home.name) / (path.stem + "-good.md")
         good_path.write_text(good, encoding="utf-8")
         res = self.review.check(self.repo, self.cfg, good_path)
         self.assertEqual(res["problems"], [], res["problems"])
@@ -536,6 +537,291 @@ class TestReviewTools(unittest.TestCase):
             self.assertIn("--repo", msg)
         with tempfile.TemporaryDirectory() as td:
             self.assertIn("git 저장소가 아니다", gitio.norepo_message(td))
+
+
+class TestAnswerCheck(unittest.TestCase):
+    """The final answer's file:line against the files, and code-review without its check (dev-kit answer_check)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp_home = tempfile.TemporaryDirectory()
+        cls._env = {k: os.environ.get(k) for k in ("DEVKIT_HOME", "DEVKIT_LANG")}
+        os.environ["DEVKIT_HOME"], os.environ["DEVKIT_LANG"] = cls._tmp_home.name, "ko"
+        cls.plugin = _load("devkit_plugin_answer", PLUGINS / "dev-kit" / "__init__.py")
+        cls._td = tempfile.TemporaryDirectory()
+        cls.repo = Path(cls._td.name).resolve() / "game"
+        (cls.repo / "Source").mkdir(parents=True)
+        body = ["// filler %d" % i for i in range(1, 121)]
+        body[9] = "AHero::AHero()"
+        body[41] = "    Mesh->Apply(Data->MeshLocationOffset);"
+        body[60] = "void AHero::CreateWidgets()"
+        body[59] = "    RewindHistory = Create<URewindHistory>();"
+        (cls.repo / "Source" / "Hero.cpp").write_text("\n".join(body) + "\n", encoding="utf-8")
+        (cls.repo / "Source" / "Weapon.cpp").write_text("int Fire;\n" * 94, encoding="utf-8")
+        _git(cls.repo, "init", "-b", "main")
+        _git(cls.repo, "add", ".")
+        _git(cls.repo, "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-m", "init")
+        cls.home = Path(cls._td.name).resolve() / "elsewhere"       # the session folder is not the repository
+        cls.home.mkdir()
+        cls.plugin._session_folder = lambda task_id="", session_id="": str(cls.home)
+
+    @classmethod
+    def tearDownClass(cls):
+        for k, v in cls._env.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        cls._td.cleanup()
+        cls._tmp_home.cleanup()
+
+    def _turn(self, answer, *tools, message="봐 줘", turn="t1"):
+        self.plugin.on_pre_llm_call(session_id="s", turn_id=turn, user_message=message)
+        self.notes = [self.plugin.on_transform_tool_result(tool_name=n, args=a, result=r, tool_call_id="c", session_id="s", turn_id=turn)
+                      for n, a, r in tools]
+        return self.plugin.on_transform_llm_output(response_text=answer, session_id="s", turn_id=turn)
+
+    def _seen(self):
+        return ("read_file", {"path": str(self.repo / "Source" / "Hero.cpp")}, "{}")
+
+    REVIEW = {"name": "code-review"}
+
+    def test_wrong_lines_are_named_and_right_ones_are_not(self):
+        out = self._turn("`Hero.cpp:89-91`이 `MeshLocationOffset`을 적용한다.\n4개를 만든다(`Weapon.cpp:181-184`).\n"
+                         "`MeshLocationOffset`은 `Source/Hero.cpp:42`에 있다. 생성은 `CreateWidgets`(`Hero.cpp:75, 110`).\n"
+                         "`Source/Gone.cpp:3`도 있다. 엔진의 `Actor.h:900`은 저장소 밖이다.", self._seen())
+        self.assertIn("4개를 만든다(`Weapon.cpp:181-184`)", out)               # the answer itself stays
+        note = out.split("\n---\n")[1]
+        self.assertIn("`Hero.cpp:89-91`", note)
+        self.assertIn("`MeshLocationOffset`: 42줄", note)
+        self.assertIn("`Weapon.cpp:181-184`: 이 파일은 94줄까지뿐이다", note)
+        self.assertIn("`Source/Gone.cpp:3`", note)
+        for fine in ("Hero.cpp:42", "Hero.cpp:75", "Actor.h", "review check"):
+            self.assertNotIn(fine, note)
+
+    def test_ordinary_answers_are_left_alone(self):
+        self.assertIsNone(self._turn("`Weapon.cpp:500`을 고쳤다.", self._seen()))                       # not a review
+        self.assertIsNone(self._turn("`Hero.cpp:42`, `Hero.cpp:60`, `Weapon.cpp:3`", self._seen()))     # all right
+        self.assertIsNone(self._turn("```\nWeapon.cpp:500: error\nWeapon.cpp:501: error\nWeapon.cpp:502: error\n```", self._seen()))
+        self.assertIsNone(self._turn("어디에 쓸 검토인가요?", ("skill_view", self.REVIEW, "{}")))         # a question back
+
+    def test_skipped_review_check_is_named(self):
+        fine = "`Hero.cpp:42`, `Hero.cpp:60`, `Weapon.cpp:3`"
+        view = ("skill_view", self.REVIEW, "{}")
+        other = ("skill_view", {"name": "ue5-structure-audit"}, "{}")
+        cmd = {"command": 'cd "%s" && python "x/review_facts.py" check a.review.md' % self.repo.as_posix()}
+        out = self._turn(fine, view, other, self._seen())
+        self.assertIn("돌리지 않은", out)
+        self.assertTrue(all("~/.dev-kit" in n for n in self.notes[:2]), self.notes)   # also under the skill opened after it
+        self.assertIsNone(self.notes[2])
+        self.assertIsNone(self._turn(fine, view, ("terminal", cmd, '{"output": "", "exit_code": 0}')))
+        self.assertIn("고칠 것이 남은", self._turn(fine, view, ("terminal", cmd, '{"output": "", "exit_code": 1}')))
+        self.assertIsNone(self._turn(fine, self._seen(), turn="t2"))                  # the next turn starts clean
+        self.assertIn("돌리지 않은", self._turn(fine, self._seen(), message='[IMPORTANT: The user has invoked the "code-review" skill, indicating'))
+
+    def test_saved_log_says_whose_line_numbers_they_are(self):
+        log = Path(os.environ["DEVKIT_HOME"]) / "global" / "outputs" / "a.log"
+        self._turn("x", ("read_file", {"path": str(log)}, "1|int Fire;"), self._seen())
+        self.assertIn("원본 소스의 줄 번호가 아니다", self.notes[0])
+        self.assertTrue(self.notes[0].startswith("1|int Fire;"))
+        self.assertIsNone(self.notes[1])
+
+    def test_tools_find_the_repository_the_conversation_works_in(self):
+        p = self.plugin
+        call = lambda params, session: json.loads(p._symbol_refs(params, session_id=session))
+        p.on_pre_llm_call(session_id="a", turn_id="a1", user_message="x")
+        res = call({"target": "CreateWidgets"}, "a")                      # nothing seen yet: says which argument to pass
+        self.assertFalse(res["ok"])
+        self.assertIn('"repo"', res["error"])
+        cmd = 'cd "%s" && ls' % self.repo.as_posix()
+        p.on_transform_tool_result(tool_name="terminal", args={"command": cmd}, result="{}", tool_call_id="c", session_id="a", turn_id="a1")
+        self.assertTrue(call({"target": "CreateWidgets"}, "a")["ok"])
+        p.on_pre_llm_call(session_id="a", turn_id="a2", user_message="y")  # still known in the next turn
+        self.assertTrue(call({"target": "CreateWidgets"}, "a")["ok"])
+        self.assertFalse(call({"target": "CreateWidgets"}, "b")["ok"])     # never taken from another conversation
+        self.assertFalse(call({"target": "CreateWidgets", "repo": str(self.home)}, "a")["ok"])   # a given folder is not replaced
+        self.assertTrue(json.loads(p._dev_status({"gate": False}, session_id="a"))["ok"])
+
+    def test_can_be_turned_off(self):
+        cfg = Path(os.environ["DEVKIT_HOME"]) / "config.json"
+        cfg.write_text('{"answer_check": "off"}', encoding="utf-8")
+        try:
+            self.assertIsNone(self._turn("`Weapon.cpp:181`, `Weapon.cpp:182`, `Weapon.cpp:183`", self._seen()))
+        finally:
+            cfg.unlink()
+
+
+class TestWithoutGit(unittest.TestCase):
+    """The tools that read code work on a project folder git does not know, and give what they give with git."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        base = Path(self._td.name).resolve()
+        self._env = {k: os.environ.get(k) for k in ("DEVKIT_HOME", "DEVKIT_LANG")}
+        os.environ["DEVKIT_HOME"], os.environ["DEVKIT_LANG"] = str(base / "home"), "ko"
+        self.plugin = _load("devkit_plugin_plain", PLUGINS / "dev-kit" / "__init__.py")
+        self.m = self.plugin._m
+        self.git, self.plain = base / "git" / "Game", base / "plain" / "Game"
+        for root in (self.git, self.plain):
+            (root / "Source").mkdir(parents=True)
+            (root / "Binaries").mkdir()
+            (root / "Content").mkdir()
+            (root / "Game.uproject").write_text("{}", encoding="utf-8")
+            (root / "Source" / "Timer.cpp").write_text(
+                "void UCTimer::Tick(float Dt)\n{\n    Remaining -= Dt; // Remaining\n}\nvoid UCTimer::Step(float Dt)\n{\n    Remaining -= Dt;\n}\n"
+                "void UCTimer::Unused() { RemainingTime = 0; }\n", encoding="utf-8")
+            (root / "Content" / "BP_Timer.uasset").write_bytes(b"\x00\x01CTimer\x00")
+        (self.plain / "Binaries" / "Old.cpp").write_text("int Remaining;\n", encoding="utf-8")
+        _git(self.git, "init", "-b", "main")
+        _git(self.git, "add", ".")
+        _git(self.git, "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-m", "init")
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self._td.cleanup()
+
+    def test_same_answers_as_with_git(self):
+        folder, refs, repomap, config = self.m("folder"), self.m("refs"), self.m("repomap"), self.m("config")
+        got = []
+        for root in (self.git, self.plain):
+            repo = folder.find_root(root / "Source")
+            self.assertEqual(Path(repo).resolve(), root)
+            cfg = config.load(repo)
+            state = refs.shared_state(repo, cfg, "Remaining")
+            used = refs.symbol_refs(repo, cfg, "UCTimer")
+            data = repomap.load(repo, cfg)
+            got.append(([(r["path"], r["line"], r["kinds"]) for r in state["rows"]], state["writers"], used["assets"]["hits"],
+                        data["defs"], [(p["path"], p["line"], p["role"]) for p in refs.impact.symbol_impact(repo, cfg, data, "Tick")["places"]]))
+        self.assertEqual(got[0], got[1])
+        self.assertEqual([r[1] for r in got[1][0]], [3, 7])               # not RemainingTime, not Binaries/
+        self.assertEqual(got[1][2], {"Content/BP_Timer.uasset": 1})
+        self.assertFalse((self.plain / ".dev-kit").exists())
+        self.assertFalse(folder.is_plain(self.git))
+
+    def test_a_saved_file_is_seen_at_once(self):
+        folder, repomap, config = self.m("folder"), self.m("repomap"), self.m("config")
+        repo = folder.find_root(self.plain)
+        one = repomap.load(repo, config.load(repo))
+        self.assertTrue(repomap.load(repo, config.load(repo))["cached"])
+        (self.plain / "Source" / "New.cpp").write_text("void Fresh() {}\n", encoding="utf-8")
+        folder._walks.clear()
+        two = repomap.load(repo, config.load(repo))
+        self.assertNotEqual(one["rev"], two["rev"])
+        self.assertIn("Source/New.cpp", two["files"])
+
+    def test_review_new_and_check(self):
+        folder, review, config = self.m("folder"), self.m("review"), self.m("config")
+        (self.plain / ".git").mkdir()                                      # broken: git cannot read it
+        repo = folder.find_root(self.plain)
+        path = review.make(repo, config.load(repo), None)
+        src = path.read_text(encoding="utf-8")
+        self.assertIn("깨져", src)
+        body = ("## 0. 막힌 것\n%s\n\n## 1. 버그\n\n### B1. 두 번 줄어든다\n- 확신도: 확실\n- 입력: 매 프레임 둘 다 호출\n- 결과: 두 배로 준다 → 한 번이어야 한다\n"
+                "- 증거: Timer.cpp:3 >> Remaining -= Dt;\n  Source/Timer.cpp:7 >> Remaining -= Dt;\n\n## 2. 위험\n\n## 3. 정리 거리\n\n"
+                "## 4. 확인 후 문제 아님\n\n## 5. 확인하지 못한 것\n없음\n\n## 6. 도구 기록\n")
+        head = src[:src.index("## 0. 막힌 것")]
+        path.write_text(head + body % "없음", encoding="utf-8")
+        problems = review.check(repo, config.load(repo), path)["problems"]
+        self.assertEqual(len(problems), 1, problems)                       # it must say that git is missing
+        self.assertIn("git", problems[0])
+        path.write_text(head + body % "git이 깨져 있다", encoding="utf-8")
+        self.assertEqual(review.check(repo, config.load(repo), path)["problems"], [])
+
+    def test_tools_and_answer_without_git(self):
+        p = self.plugin
+        home = Path(self._td.name).resolve() / "elsewhere"
+        home.mkdir()
+        p._session_folder = lambda task_id="", session_id="": str(home)
+        p.on_pre_llm_call(session_id="s", turn_id="t", user_message="x")
+        p.on_transform_tool_result(tool_name="read_file", args={"path": str(self.plain / "Source" / "Timer.cpp")}, result="{}",
+                                   tool_call_id="c", session_id="s", turn_id="t")
+        res = json.loads(p._shared_state({"name": "Remaining"}, session_id="s"))
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(Path(res["repo"]).resolve(), self.plain)
+        out = p.on_transform_llm_output(response_text="`Timer.cpp:3`, `Timer.cpp:7`, `Timer.cpp:80`", session_id="s", turn_id="t")
+        self.assertIn("`Timer.cpp:80`", out.split("\n---\n")[1])
+        self.assertFalse(json.loads(p._dev_status({}, session_id="s"))["ok"])     # commits: still needs git
+
+    def test_whole_home_is_never_a_project(self):
+        folder = self.m("folder")
+        for wide in (Path.home(), Path.home() / "Documents", Path(Path.home().anchor)):
+            self.assertIsNone(folder.project_root(wide), wide)
+
+    def test_plan_check_reads_the_folder(self):
+        folder, plan, config = self.m("folder"), self.m("plan"), self.m("config")
+        repo = folder.find_root(self.plain)
+        self.assertEqual(plan._words_in_code(repo, ["Remaining", "Nowhere"]), {"Remaining"})
+        path = plan.new(repo, config.load(repo), "timer fix")
+        self.assertTrue(plan.check(repo, config.load(repo), path)["problems"])    # an unfilled form is checked, not refused
+
+    # ---- things that go wrong
+    def test_two_reviews_in_one_second_are_two_files(self):
+        folder, review, config = self.m("folder"), self.m("review"), self.m("config")
+        repo = folder.find_root(self.plain)
+        paths = {review.make(repo, config.load(repo), None) for _ in range(4)}
+        self.assertEqual(len(paths), 4)
+
+    def _state(self, **a):
+        return json.loads(self.plugin._shared_state(dict({"name": "Remaining", "repo": str(self.plain)}, **a)))
+
+    def test_odd_arguments_get_an_answer_the_model_can_use(self):
+        for bad in ("", "  ", None):
+            err = self._state(name=bad)["error"]
+            self.assertIn('{"name":', err)
+        self.assertTrue(self._state(where=5)["ok"])
+        res = json.loads(self.plugin._code_impact({"target": "Remaining", "repo": str(self.plain), "limit": "abc"}))
+        self.assertTrue(res["ok"], res)
+
+    def test_a_missing_folder_is_not_a_broken_repository(self):
+        err = self._state(repo=str(self.git / "Sorce"))["error"]              # a typo inside a healthy repository
+        self.assertIn("폴더가 없다", err)
+        self.assertNotIn("깨져", err)
+        inside = self.m("folder").find_root(self.git / "Source" / "Timer.cpp")    # a file is as good as its folder
+        self.assertFalse(self.m("folder").is_plain(inside))
+
+    def test_a_repository_of_another_owner_is_not_called_broken(self):
+        folder = self.m("folder")
+        os.environ["GIT_TEST_ASSUME_DIFFERENT_OWNER"] = "1"
+        try:
+            with self.assertRaises(self.m("util").Fail) as got:
+                self.m("gitio").find_repo(str(self.git))
+            repo = folder.find_root(self.git)
+            line = folder.status_line(repo)
+        finally:
+            del os.environ["GIT_TEST_ASSUME_DIFFERENT_OWNER"]
+        self.assertIn("safe.directory", str(got.exception))
+        self.assertIn("깨진 것이 아니다", line)
+        self.assertFalse(folder.is_plain(folder.find_root(self.git)))          # readable again: git is used again
+
+    def test_links_are_not_followed_and_are_named(self):
+        folder, refs, config = self.m("folder"), self.m("refs"), self.m("config")
+        link = self.plain / "Source" / "Again"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(self.plain)], capture_output=True, check=True)
+        else:
+            os.symlink(str(self.plain), str(link))
+        repo = folder.find_root(self.plain)
+        self.assertEqual(folder.missed(repo), ["Source/Again"])
+        self.assertEqual(len(refs.shared_state(repo, config.load(repo), "Remaining")["rows"]), 2)
+        text = refs.render_refs(refs.symbol_refs(repo, config.load(repo), "NoSuchName"))
+        self.assertIn("단정하지 않는다", text)                                    # nothing found, but not everything seen
+        self.assertIn("Source/Again", text)
+
+    def test_results_survive_an_unwritable_state_folder(self):
+        blocked = Path(self._td.name) / "blocked"
+        blocked.write_text("", encoding="utf-8")
+        os.environ["DEVKIT_HOME"] = str(blocked)
+        res = self._state()
+        self.assertTrue(res["ok"], res)
+        self.assertIn("저장하지 못했다", res["text"])
+
+    def test_long_and_odd_answers_stay_fast(self):
+        check = self.m("answercheck")
+        t0 = time.time()
+        for text in ("`" + "aB_" * 40000 + "` `Timer.cpp:3`", "a/" * 60000 + "b.cpp:1", "x.cpp:" + "1," * 60000,
+                     "`Timer.cpp:3` " * 5000, "a->" * 30000 + "`Timer.cpp:3`"):
+            check.note(text, [str(self.plain)])
+        self.assertLess(time.time() - t0, 5)
+        found = check.citations("`Source/My Folder/Timer.cpp:3`")
+        self.assertEqual(found[0]["wide"], "Source/My Folder/Timer.cpp")
 
 
 if __name__ == "__main__":

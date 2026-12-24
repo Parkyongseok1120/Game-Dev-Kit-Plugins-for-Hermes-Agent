@@ -5,7 +5,8 @@ import os
 import re
 from pathlib import Path
 
-from .gitio import file_at, git
+from . import folder
+from .gitio import WORKTREE, file_at, git
 from .util import norm, read_file
 
 CITE_RE = re.compile(
@@ -23,7 +24,8 @@ def resolve_cite(repo: Path, revision: str | None, path: str, cache: dict):
         return read_file(Path(path)), path
     path = re.sub(r"^\./", "", path)
     if revision and revision not in cache:
-        cache[revision] = git(repo, "ls-tree", "-r", "--name-only", revision, check=False).split("\n")
+        cache[revision] = folder.files(repo) if revision == WORKTREE else \
+            git(repo, "ls-tree", "-r", "--name-only", revision, check=False).split("\n")
     tree = cache.get(revision, [])
     hits = ([t for t in tree if t == path] or [t for t in tree if t.endswith("/" + path)]
             or [t for t in tree if os.path.basename(t) == os.path.basename(path)])
@@ -33,7 +35,7 @@ def resolve_cite(repo: Path, revision: str | None, path: str, cache: dict):
         return None, "같은 이름의 파일이 여러 개다 (%s). 경로를 더 적는다" % ", ".join(hits[:3])
     if (repo / path).is_file():              # not tracked by git: a log or a document, for example
         return read_file(repo / path), path
-    return None, "그 커밋에 이 파일이 없다"
+    return None, "이 폴더에 이 파일이 없다" if revision == WORKTREE else "그 커밋에 이 파일이 없다"
 
 
 def check_cite(repo: Path, saved: dict, m, cache: dict) -> tuple[bool, str]:

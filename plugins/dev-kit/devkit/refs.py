@@ -20,8 +20,8 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from . import config, impact, profiles, repomap
-from .gitio import find_repo, run_git, state_dir
+from . import config, folder, impact, profiles, repomap
+from .gitio import run_git, state_dir
 from .lang import SKIP_DIRS, Lang, chain_at, code_mask, units_of
 from .msg import t
 from .util import Fail, say, short
@@ -44,17 +44,30 @@ MUTATORS = ("Empty", "Reset", "Add", "AddUnique", "Remove", "RemoveAt", "RemoveA
 
 def _files(repo: Path) -> list:
     """Tracked and untracked (not ignored) files of the working tree, with / separators."""
+    if folder.is_plain(repo):
+        return folder.files(repo)
     cp = run_git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
     return [x for x in cp.stdout.decode("utf-8", "replace").split("\0") if x]
 
 
-def _save(repo: Path, kind: str, key: str, data: dict) -> Path:
-    d = state_dir(repo) / "reviews" / "tools"
-    d.mkdir(parents=True, exist_ok=True)
+def _save(repo: Path, kind: str, key: str, data: dict) -> str:
+    """Keep the result for `review check`. -> "" or why it could not be kept; the result itself is still good."""
+    d = state_dir(repo, make=False) / "reviews" / "tools"
     path = d / ("%s-%s.json" % (kind, re.sub(r"[^\w.-]+", "_", key)[:60]))
     data = dict(data, saved=time.time())
-    path.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
-    return path
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
+    except OSError as exc:
+        return "%s: %s" % (type(exc).__name__, d)
+    return ""
+
+
+def _limits(res: dict) -> list:
+    """What the reader has to know before trusting "nothing was found"."""
+    lost = res.get("missed") or []
+    return ([t("folder.missed", len(lost), ", ".join(lost[:5]))] if lost else []) + (
+        [t("refs.unsaved", res["unsaved"])] if res.get("unsaved") else [])
 
 
 def record(repo: Path, kind: str, key: str) -> dict | None:
@@ -138,7 +151,8 @@ def symbol_refs(repo: Path, cfg: dict, symbol: str, assets: bool = True) -> dict
            "members": len(members), "tests": tests, "docs": res["docs"], "named": named, "assets": asset, "dropped": res["dropped"],
            "def_files": sorted(def_files), "rev": data["rev"]}
     out["none"] = not (code or tests or named or asset["hits"] or res["docs"])
-    _save(repo, "refs", word, dict({k: v for k, v in out.items() if k != "defs"}, defs=len(defs)))
+    out["missed"] = folder.missed(repo)
+    out["unsaved"] = _save(repo, "refs", word, dict({k: v for k, v in out.items() if k != "defs"}, defs=len(defs)))
     return out
 
 
@@ -185,7 +199,8 @@ def path_refs(repo: Path, cfg: dict, target: str) -> dict:
     out = {"mode": "path", "target": rel, "files": len(inside), "names": names, "stems": stems, "shared": shared, "outside": dict(outside),
            "dropped": dropped, "assets": asset, "rev": data["rev"]}
     out["none"] = not (outside or asset["hits"])
-    _save(repo, "refs", rel.rstrip("/").split("/")[-1], out)
+    out["missed"] = folder.missed(repo)
+    out["unsaved"] = _save(repo, "refs", rel.rstrip("/").split("/")[-1], out)
     _save(repo, "refs", rel, out)
     return out
 
@@ -254,7 +269,9 @@ def render_refs(res: dict, limit: int = 40) -> str:
     if a["skipped"]:
         L.append("  " + t("refs.assets.skipped", a["skipped"]))
     key = res["word"] if res["mode"] == "symbol" else res["target"].rstrip("/").split("/")[-1]
-    L.append(t("refs.none", key) if res["none"] else t("refs.some", key))
+    L += ["  " + x for x in _limits(res)]
+    partial = res["none"] and (a["skipped"] or res.get("missed"))
+    L.append(t("refs.none.partial" if partial else "refs.none" if res["none"] else "refs.some", key))
     return "\n".join(L)
 
 
@@ -341,7 +358,8 @@ def shared_state(repo: Path, cfg: dict, name: str, where: str | None = None) -> 
         notes.append(t("state.note.byref"))
     out = {"name": name, "word": word, "scope": scope, "rows": rows, "groups": sorted(groups.values(), key=lambda g: (g["path"], g["lines"][0])),
            "writers": len(writers), "readers": sum(1 for g in groups.values() if g["reads"] and not g["writes"]), "notes": notes}
-    _save(repo, "state", word, {k: v for k, v in out.items() if k != "rows"})
+    out["missed"] = folder.missed(repo)
+    out["unsaved"] = _save(repo, "state", word, {k: v for k, v in out.items() if k != "rows"})
     return out
 
 
@@ -349,7 +367,7 @@ def render_state(res: dict, limit: int = 60) -> str:
     L = [t("state.head", res["name"], len(res["groups"]), res["writers"], res["readers"], len({r["path"] for r in res["rows"]})),
          t("impact.approx")]
     if not res["rows"]:
-        L.append(t("state.none", res["word"]))
+        L += [t("state.none", res["word"])] + _limits(res)
         return "\n".join(L)
     L.append("")
     L.append("| %s | %s | %s | %s |" % (t("state.c.func"), t("state.c.reads"), t("state.c.writes"), t("state.c.lines")))
@@ -365,6 +383,7 @@ def render_state(res: dict, limit: int = 60) -> str:
         L.append(t("state.note", n))
     if not res["notes"]:
         L.append(t("state.quiet"))
+    L += _limits(res)
     return "\n".join(L)
 
 
@@ -382,7 +401,7 @@ def add_parser(sub) -> None:
 
 
 def run(args) -> int:
-    repo = find_repo(args.repo)
+    repo = folder.find_root(args.repo)
     cfg = config.load(repo)
     if args.cmd == "refs":
         say(render_refs(refs(repo, cfg, args.target, assets=not args.no_assets), args.limit))

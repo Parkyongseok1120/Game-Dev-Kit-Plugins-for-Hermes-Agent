@@ -1,13 +1,13 @@
 ---
 name: dev-plan
-description: Plan a code change before writing it, in a fixed form that a script checks against the repository (files, identifiers, quoted lines, criteria, options). Use for 계획, 설계, "어떻게 바꿀지 먼저", "plan this change", "design before coding", and before any task that touches more than one file. Works in any git repository, any language or engine.
+description: Plan a code change before writing it, in a fixed form that a script checks against the repository (files, identifiers, quoted lines, criteria, options). Use for 계획, 설계, "어떻게 바꿀지 먼저", "plan this change", "design before coding", and before any task that touches more than one file. Works in any project folder (git or not), any language or engine.
 ---
 
 # dev-plan: 고치기 전에 계획을 세우고 기계로 검사받는다
 
 호출: `/dev-plan <과제 ID 또는 할 일>`
 
-git 저장소이면 언어, 엔진, 프로젝트를 가리지 않는다. 필요한 것은 `git`과 Python 3.8 이상뿐이다.
+언어, 엔진, 프로젝트를 가리지 않고, git 저장소가 아니어도 된다. 필요한 것은 Python 3.8 이상뿐이다.
 
 ## 지킬 것
 
@@ -29,14 +29,15 @@ python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan new <과제 ID 또는 제�
 - `python`이 없으면 `python3`, Windows에서 둘 다 없으면 `py -3`으로 바꾼다.
 - `${HERMES_SKILL_DIR}`가 글자 그대로 보이면, 이 스킬을 불러올 때 받은 스킬 폴더 경로(이 파일이 있는 폴더)로 바꾼다.
 - 출력에 계획 파일 경로가 나온다. 과제 ID의 지시서를 찾으면 1절에 완료 기준 `C1, C2, ...`가 채워져 있다.
-- `오류:`로 시작하는 줄이 나오면 그 줄을 사용자에게 그대로 전하고 멈춘다. 단, "git 저장소가 아니다" 또는 "git 저장소가 깨져 있다" 오류는 아래 "git 저장소가 아닌 경우"의 수동 대체로 넘어간다. 깨진 경우(.git은 있는데 HEAD가 없음)는 되돌릴 수단이 없는 상태이므로 계획보다 먼저 사용자에게 알린다. 그 전에 `git rev-parse --is-inside-work-tree`와 `.git/HEAD` 존재 여부로 저장소 유효성을 먼저 확인한다 — `.git` 폴더가 있어도 HEAD가 없으면 모든 dev-kit 도구(`plan new`, `plan check`, `repo_map`, `code_impact`)가 같은 오류로 실패하므로, `--repo`를 바꿔가며 재시도하지 않는다.
+- `오류:`로 시작하는 줄이 나오면 그 줄을 사용자에게 그대로 전하고 멈춘다. "git 저장소가 아니다"가 나오면 지정한 폴더가 홈 폴더처럼 너무 넓은 것이니, 프로젝트 폴더의 절대 경로를 `--repo`로 준다.
 
 ## 2단계. 사실 모으기
 
-1. `repo_map` 도구를 인자 없이 부른다. 언어, 모듈, 허브, 테스트 위치, 빌드·테스트 명령을 본다.
+1. `repo_map` 도구를 인자 없이 부른다. 대화의 작업 폴더가 저장소가 아니면 이 스킬의 모든 도구에 `repo=<저장소 절대 경로>`를 넣는다. 언어, 모듈, 허브, 테스트 위치, 빌드·테스트 명령을 본다.
 2. 바꿀 곳이 보이면 `repo_map`을 `focus=<파일이나 모듈>`로 부른다. 그것이 쓰는 것, 그것을 쓰는 것, 같이 바뀌던 파일, 관련 테스트가 나온다.
 3. 바꿀 함수, 타입, 변수마다 `code_impact`를 `target=<이름>`으로 부른다. 정의, 사용처, 공개 표면(복제, RPC, 직렬화, 내보냄)이 `파일:줄`로 나온다.
-4. 계획에 쓸 줄은 파일을 직접 열어 확인한다.
+4. 계획에 쓸 줄은 파일을 직접 열어 확인한다. 대화가 요약·압축된 뒤에는 기억하는 이름, 값, 줄 번호를 쓰지 않고 다시 읽는다.
+5. 검토문이나 예전 계획에 적힌 주장을 바탕으로 할 때도 그 줄을 원본에서 다시 확인한다. 틀렸으면 계획에서 조용히 빼지 않고 사용자에게 말한다.
 
 ## 3단계. 틀 채우기
 
@@ -55,6 +56,10 @@ python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan new <과제 ID 또는 제�
 
 - 기준마다 그것을 충족하는 단계가 하나 이상 있어야 하고, 그 단계의 `확인:`에 명령이나 테스트를 적는다.
 - `확인:`의 명령은 백틱으로 감싼다.
+- 버그 수정과 구조 변경은 단계를 나눈다. 한 단계에 섞으면 무엇 때문에 동작이 바뀌었는지 알 수 없다.
+- 단계나 6절에 제한("값은 바꾸지 않는다", "버그만 고친다")을 적었으면, 다 쓴 뒤 모든 단계가 그 제한을 지키는지 다시 읽는다.
+- 일부러 그렇게 만든 동작일 수 있으면 8절에서 묻는다. 고치면 플레이 느낌이나 결과가 어떻게 달라지는지도 적는다.
+- 한 곳을 고치면 같은 내용을 적은 다른 곳(4절의 이유, 7절, 요약)도 함께 고친다.
 
 ## 4단계. 검사
 
@@ -68,19 +73,15 @@ python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan check <라벨>
 - `참고:`의 "언급되지 않은 관련 파일"은 오류가 아니다. 하나씩 보고, 바꿔야 하면 단계에 넣고, 아니면 6절에 적는다.
 - `검사 통과`가 나올 때까지 되풀이한다. 세 번 고쳐도 남으면 남은 것을 그대로 보고한다.
 
-## git 저장소가 아닌 경우 (수동 대체)
+## git 저장소가 아닌 경우
 
-`plan new`와 `plan check`가 모두 git 저장소를 요구하므로, 저장소가 아닌 폴더에서는 틀을 만들고 검사를 기계로 할 수 없다. 이 경우에만 아래를 따른다.
+`plan new`와 `plan check`는 git이 없거나 깨진 프로젝트에서도 폴더의 파일을 직접 읽어 그대로 검사한다. 다른 점은 세 가지다.
 
-1. 같은 8절 형식으로 계획 파일을 직접 쓴다. 절 제목·번호·`### S1.` 형식은 바꾸지 않는다. 위치는 프로젝트의 계획 폴더다: 이미 있으면(`Plan/`, `plans/` 등) 그 폴더, 없으면 `Plan/`을 만든다. 사용자가 이미 써 둔 계획 파일은 덮어쓰지 않고 새 파일로 만든다.
-2. 4단계 검사의 대체로 아래 스크립트를 돌린다. 2절의 `파일:줄 >> 내용` 인용을 실제 파일의 그 줄과 대조하고, 기준마다 충족하는 단계가 있는지, 단계 하나가 파일 5개 이하인지, 단계에 적은 파일이 실제로 있는지(`(새 파일)` 표시는 제외)를 한 번에 본다. 줄 번호는 눈으로 보면 한두 줄씩 어긋나므로 스크립트 결과를 따른다.
+1. 되돌릴 수단이 없다. 8절에 그 사실을 적고, 고치기 전에 백업이나 `git init`을 하자고 사용자에게 먼저 말한다. git이 깨진 경우(.git은 있는데 읽지 못함)는 계획보다 먼저 알린다.
+2. 변경 이력이 없어 "같이 바뀌던 파일"은 나오지 않는다. `code_impact`의 사용처로 대신 찾는다.
+3. 커밋이 없으므로 `plan use`(게이트 등록)는 되지 않는다. 승인받은 뒤에는 5절의 단계를 순서대로 직접 확인한다.
 
-   ```
-   python "${HERMES_SKILL_DIR}/scripts/verify_plan_quotes.py" <계획 파일> --root <프로젝트 폴더>
-   ```
-
-   마지막 줄이 `OK`로 시작하지 않으면 `MISMATCH` 등으로 나온 줄마다 **파일을 다시 읽고** 계획을 고친 뒤 다시 돌린다.
-3. 검사 통과를 주장하지 않는다. 이 스크립트는 `plan check`의 일부만 본다. 8절에 "git 저장소가 아니라 `plan check`를 돌리지 못했다"는 사실과 오류 문구를 그대로 적고, 저장소가 생기면 `plan check`를 다시 돌리라고 사용자에게 말한다.
+계획 파일을 프로젝트의 계획 폴더에 직접 쓴 경우에는 `plan check`에 그 파일 경로를 넘긴다. dev-kit을 쓸 수 없는 환경이면 `python "${HERMES_SKILL_DIR}/scripts/verify_plan_quotes.py" <계획 파일> --root <프로젝트 폴더>`로 인용한 줄만이라도 대조하고, 검사를 통과했다고 말하지 않는다.
 
 ## 5단계. 승인받기
 

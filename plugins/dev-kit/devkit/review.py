@@ -22,9 +22,9 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import config, refs, repomap
+from . import config, folder, refs, repomap
 from .cite import CITE_RE, check_cite
-from .gitio import current_branch, find_repo, git, head, state_dir
+from .gitio import WORKTREE, current_branch, git, head, state_dir
 from .msg import t
 from .util import Fail, decode, say, short
 
@@ -56,9 +56,13 @@ def facts(repo: Path, cfg: dict, target: str | None) -> dict:
     data = repomap.load(repo, cfg)
     files = [f for f in data["files"] if not rel or f == rel or f.startswith(rel + "/")]
     langs = Counter(repomap.language(f) for f in files if repomap.language(f))
-    dirty = [x for x in git(repo, "status", "--porcelain", "-uall").split("\n") if x.strip()]
+    plain = folder.is_plain(repo)
+    dirty = [] if plain else [x for x in git(repo, "status", "--porcelain", "-uall").split("\n") if x.strip()]
     untracked = sum(1 for x in dirty if x.startswith("??"))
-    L = [t("review.f.target", rel or "(" + t("review.whole") + ")", (head(repo) or "-")[:10], current_branch(repo) or "-"),
+    where = rel or "(" + t("review.whole") + ")"
+    L = [t("review.f.folder", where, repo) if plain else
+         t("review.f.target", where, (head(repo) or "-")[:10], current_branch(repo) or "-"),
+         folder.status_line(repo) if plain else
          t("review.f.tree", len(dirty) - untracked, untracked) if dirty else t("review.f.clean"),
          t("review.f.files", sum(langs.values()), len(files), ", ".join("%s %d" % (k, n) for k, n in langs.most_common(6)))]
     def _lines(f):
@@ -119,9 +123,15 @@ def make(repo: Path, cfg: dict, target: str | None) -> Path:
     d = reviews_dir(repo, make=True)
     d.mkdir(parents=True, exist_ok=True)
     label = re.sub(r"[^\w.-]+", "-", f["target"] or "repo").strip("-")[:40] or "repo"
-    path = d / ("%s-%s.review.md" % (label, time.strftime("%Y%m%d-%H%M%S")))
-    with open(str(path), "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(skeleton(f))
+    base, n = "%s-%s" % (label, time.strftime("%Y%m%d-%H%M%S")), 1
+    while True:
+        path = d / ("%s%s.review.md" % (base, "-%d" % n if n > 1 else ""))
+        try:                                       # "x": two chats may start a review of one project in the same second
+            with open(str(path), "x", encoding="utf-8", newline="\n") as fh:
+                fh.write(skeleton(f))
+            break
+        except FileExistsError:
+            n += 1
     path.with_suffix(".json").write_text(json.dumps({"target": f["target"], "rev": f["rev"]}), encoding="utf-8")
     return path
 
@@ -172,10 +182,12 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
     blocked = re.sub(r"^\(.*?\)\s*$", "", blocked, flags=re.S | re.M).strip()
     if not blocked:
         problems.append(t("review.p.blocked"))
+    elif folder.is_plain(repo) and "git" not in blocked.lower():
+        problems.append(t("review.p.nogit"))
     unsure = "\n".join(line for s, lines in sections.items() if s.startswith("5.") for line in lines)
     unsure_ids = {"B" + n for n in BUG_ID.findall(unsure)}
     cache: dict = {}
-    top = head(repo)
+    top = WORKTREE if folder.is_plain(repo) else head(repo)
     rows = []
     bugs = dict.fromkeys(CONFIDENCE, 0)
     for key in sorted(items, key=lambda k: (k[0], int(k[1:]))):
@@ -245,7 +257,7 @@ def add_parser(sub) -> None:
 
 
 def run(args) -> int:
-    repo = find_repo(args.repo)
+    repo = folder.find_root(args.repo)
     cfg = config.load(repo)
     words = list(args.what or [])
     if words[:1] == ["check"]:
