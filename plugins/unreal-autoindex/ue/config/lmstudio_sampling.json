@@ -1,0 +1,237 @@
+{
+  "description": "Static, user-selected LM Studio load and chat recommendations. This file does not select models, plan work, order tools, switch stages, or configure the context compactor.",
+  "activeProfile": "qwen3_8_27b",
+  "modelAliases": {
+    "meta/muse-glimmer": "muse_glimmer_30b",
+    "muse-glimmer-30b": "muse_glimmer_30b",
+    "muse-glimmer": "muse_glimmer_30b",
+    "qwen3.8-27b": "qwen3_8_27b",
+    "qwen3.8-27b-gguf": "qwen3_8_27b",
+    "qwen3.8-27b-q4_k_m": "qwen3_8_27b",
+    "qwen/qwen3.8-27b": "qwen3_8_27b",
+    "lmstudio-community/qwen3.8-27b-gguf": "qwen3_8_27b",
+    "qwen3.6-27b": "qwen3_6_27b",
+    "qwen3.6": "qwen3_6_27b",
+    "qwen3.6-27b-gguf": "qwen3_6_27b",
+    "qwen3.6-27b-q4_k_m": "qwen3_6_27b",
+    "qwen3.6-27b-q5_k_m": "qwen3_6_27b",
+    "qwen3.6-27b-mtp": "qwen3_6_27b",
+    "lmstudio-community/qwen3.6-27b-gguf": "qwen3_6_27b",
+    "unsloth/qwen3.6-27b-gguf": "qwen3_6_27b",
+    "qwen3.6-27b-heretic": "qwen3_6_27b",
+    "qwen3.6-27b-heretic-uncensored-finetune-neo-code-di-imatrix-max": "qwen3_6_27b",
+    "qwen3.5-9b": "qwen3_5_9b",
+    "qwen3-5-9b": "qwen3_5_9b",
+    "qwen-3.5-9b": "qwen3_5_9b",
+    "qwen3.5-9b-deepseek-v4-flash": "qwen3_5_9b_deepseek_v4_flash",
+    "qwen3.5-9b-deepseek-v4-flash-gguf": "qwen3_5_9b_deepseek_v4_flash",
+    "qwen3-5-9b-deepseek-v4-flash-gguf": "qwen3_5_9b_deepseek_v4_flash",
+    "qwen3-8b": "qwen3_8b",
+    "qwen3_8b": "qwen3_8b",
+    "gpt-oss-8b": "gpt_oss_small",
+    "gpt-oss-12b": "gpt_oss_small",
+    "gpt-oss-small": "gpt_oss_small",
+    "generic-large": "generic_large",
+    "gpt-oss-20b": "gpt_oss_20b",
+    "gpt-oss-20b-claude-opus-sonnet-reasoning-i1": "gpt_oss_20b_claude_opus_sonnet_reasoning_i1",
+    "gpt-oss-20b-claude-opus-sonnet-reasoning-i1-gguf": "gpt_oss_20b_claude_opus_sonnet_reasoning_i1",
+    "gpt-oss-120b": "gpt_oss_120b",
+    "qwen-coder-large": "qwen_coder_large"
+  },
+  "profiles": {
+    "muse_glimmer_30b": {
+      "contextLength": 65536,
+      "contextLengthAlternatives": [32768],
+      "quantDefault": "Q4_K_M",
+      "recommendedParallelRequests": 1,
+      "recommendedSystemPrompt": "prompts/lmstudio_direct_model_system.md",
+      "sampling": {
+        "temperature": 1.0,
+        "topP": 0.95,
+        "topK": 64,
+        "maxTokens": 8192
+      },
+      "writeSafety": {
+        "maxFilesPerEdit": 2,
+        "preferPatchOverFullFile": true
+      },
+      "notes": "Recommended first for Unreal workflows where stable multi-step tool use matters. The sampling values follow the LM Studio model catalog; 64K context and the output cap are project starting values."
+    },
+    "qwen3_8_27b": {
+      "contextLength": 65536,
+      "contextLengthAlternatives": [262144],
+      "quantDefault": "Q4_K_M",
+      "recommendedParallelRequests": 1,
+      "recommendedSystemPrompt": "prompts/lmstudio_direct_model_system.md",
+      "sampling": {
+        "temperature": 0.6,
+        "topP": 0.95,
+        "topK": 20,
+        "minP": 0,
+        "maxTokens": 8192
+      },
+      "writeSafety": {
+        "maxFilesPerEdit": 2,
+        "preferPatchOverFullFile": true
+      },
+      "notes": "Validated alternative to Muse Glimmer 30B. The v1.3.2 live E2E workflow completed long real-project RAG/read/report work without the prior context truncation. 64K is the practical baseline for the full Direct MCP tool schema; use the larger context only when hardware capacity has been verified."
+    },
+    "qwen3_6_27b": {
+      "contextLength": 32768,
+      "contextLengthAlternatives": [65536],
+      "quantDefault": "Q4_K_M",
+      "recommendedParallelRequests": 1,
+      "recommendedSystemPrompt": "prompts/lmstudio_direct_model_system.md",
+      "sampling": {
+        "temperature": 0.18,
+        "topP": 0.9,
+        "maxTokens": 8192
+      },
+      "writeSafety": {
+        "maxFilesPerEdit": 2,
+        "preferPatchOverFullFile": true
+      },
+      "notes": "Start at 32K for portability and raise to 64K only after checking RAM, VRAM, and prompt headroom."
+    },
+    "qwen3_8b": {
+      "contextLength": 24576,
+      "quantDefault": "Q4_K_M",
+      "recommendedParallelRequests": 1,
+      "recommendedSystemPrompt": "prompts/lmstudio_direct_model_system.md",
+      "sampling": {
+        "temperature": 0.15,
+        "topP": 0.85,
+        "maxTokens": 4096
+      },
+      "writeSafety": {
+        "maxFilesPerEdit": 2,
+        "preferPatchOverFullFile": true
+      }
+    },
+    "qwen3_5_9b": {
+      "contextLength": 24576,
+      "contextLengthAlternatives": [32768],
+      "quantDefault": "Q4_K_M",
+      "recommendedParallelRequests": 1,
+      "recommendedSystemPrompt": "prompts/lmstudio_direct_model_system.md",
+      "sampling": {
+        "temperature": 0.12,
+        "topP": 0.82,
+        "maxTokens": 4096
+      },
+      "writeSafety": {
+        "maxFilesPerEdit": 2,
+        "preferPatchOverFullFile": true
+      },
+      "notes": "The 32K alternative may require the model's supported RoPE scaling and additional memory."
+    },
+    "qwen3_5_9b_deepseek_v4_flash": {
+      "contextLength": 140032,
+      "contextLengthAlternatives": [65536, 262144],
+      "quantDefault": "Q4_K_M",
+      "recommendedParallelRequests": 1,
+      "recommendedSystemPrompt": "prompts/lmstudio_direct_model_system.md",
+      "sampling": {
+        "temperature": 0.1,
+        "topP": 0.78,
+        "maxTokens": 4096
+      },
+      "writeSafety": {
+        "maxFilesPerEdit": 2,
+        "preferPatchOverFullFile": true
+      },
+      "notes": "Use one parallel request for the long-context load; use 64K on machines with less memory."
+    },
+    "generic_large": {
+      "contextLength": 49152,
+      "quantDefault": "Q5_K_M",
+      "recommendedParallelRequests": 1,
+      "recommendedSystemPrompt": "prompts/lmstudio_direct_model_system.md",
+      "sampling": {
+        "temperature": 0.2,
+        "topP": 0.9,
+        "maxTokens": 8192
+      },
+      "writeSafety": {
+        "maxFilesPerEdit": 2,
+        "preferPatchOverFullFile": true
+      }
+    },
+    "gpt_oss_20b": {
+      "contextLength": 32768,
+      "quantDefault": "Q4_K_M",
+      "recommendedParallelRequests": 1,
+      "recommendedSystemPrompt": "prompts/lmstudio_direct_model_system.md",
+      "sampling": {
+        "temperature": 0.1,
+        "topP": 0.8,
+        "maxTokens": 4096
+      },
+      "writeSafety": {
+        "maxFilesPerEdit": 2,
+        "preferPatchOverFullFile": true
+      },
+      "notes": "Tool-call and structured-output stability varies by GGUF; validate the exact file and quantization before unattended use."
+    },
+    "gpt_oss_20b_claude_opus_sonnet_reasoning_i1": {
+      "contextLength": 32768,
+      "quantDefault": "Q4_K_M",
+      "recommendedParallelRequests": 1,
+      "recommendedSystemPrompt": "prompts/lmstudio_direct_model_system.md",
+      "sampling": {
+        "temperature": 0.1,
+        "topP": 0.8,
+        "maxTokens": 6144
+      },
+      "writeSafety": {
+        "maxFilesPerEdit": 2,
+        "preferPatchOverFullFile": true
+      }
+    },
+    "gpt_oss_small": {
+      "contextLength": 32768,
+      "quantDefault": "Q4_K_M",
+      "recommendedParallelRequests": 1,
+      "recommendedSystemPrompt": "prompts/lmstudio_direct_model_system.md",
+      "sampling": {
+        "temperature": 0.1,
+        "topP": 0.8,
+        "maxTokens": 3072
+      },
+      "writeSafety": {
+        "maxFilesPerEdit": 2,
+        "preferPatchOverFullFile": true
+      }
+    },
+    "gpt_oss_120b": {
+      "contextLength": 32768,
+      "quantDefault": "Q5_K_M",
+      "recommendedParallelRequests": 1,
+      "recommendedSystemPrompt": "prompts/lmstudio_direct_model_system.md",
+      "sampling": {
+        "temperature": 0.15,
+        "topP": 0.85,
+        "maxTokens": 8192
+      },
+      "writeSafety": {
+        "maxFilesPerEdit": 2,
+        "preferPatchOverFullFile": true
+      }
+    },
+    "qwen_coder_large": {
+      "contextLength": 32768,
+      "quantDefault": "Q4_K_M",
+      "recommendedParallelRequests": 1,
+      "recommendedSystemPrompt": "prompts/lmstudio_direct_model_system.md",
+      "sampling": {
+        "temperature": 0.15,
+        "topP": 0.85,
+        "maxTokens": 6144
+      },
+      "writeSafety": {
+        "maxFilesPerEdit": 2,
+        "preferPatchOverFullFile": true
+      }
+    }
+  }
+}

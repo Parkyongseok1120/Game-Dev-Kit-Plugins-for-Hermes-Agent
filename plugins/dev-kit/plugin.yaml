@@ -1,0 +1,56 @@
+name: dev-kit
+version: "0.3.0"
+requires_hermes: ">=1.0.0"
+description: >-
+  Non-overlapping mechanical checks and game-dev safety rails for local-LLM coding: commit gate,
+  write_file truncation/placeholder & game-engine asset guard, game-dev quicklint (.uproject/.uplugin,
+  C++/C#/GDScript brackets, .ps1), local-LLM terminal output trimming with C++/UBT/MSVC/C# compiler
+  error summaries and API-mismatch hints, Unreal crash/log extractor (ue_log_tail / /dev crash),
+  session handoff notes (/dev handoff), task anchoring, repo_map, code_impact, and plan_check.
+  State lives in ~/.dev-kit (DEVKIT_HOME), never in the repository.
+provides_hooks:
+  - pre_tool_call
+  - transform_tool_result
+  - pre_verify
+  - pre_llm_call
+  - on_session_start
+  - transform_terminal_output
+provides_tools:
+  - dev_status
+  - repo_map
+  - code_impact
+  - plan_check
+  - ue_log_tail
+config_schema:
+  gate:
+    type: string
+    default: "warn"
+    description: "Commit gate mode: off, warn, or block."
+  edit_guard:
+    type: string
+    default: "block"
+    description: "Guard against write_file truncation/placeholders and game-engine asset overwrites: off, warn, approve, or block."
+  output_trim:
+    type: string
+    default: "on"
+    description: "Compact long terminal logs and summarize C++/UBT/MSVC/C# compiler errors: on or off."
+  output_trim_chars:
+    type: integer
+    default: 8000
+    description: "Character threshold before trimming terminal output."
+  output_trim_lines:
+    type: integer
+    default: 120
+    description: "Line threshold before trimming terminal output."
+  quicklint:
+    type: string
+    default: "on"
+    description: "Fast post-edit check for .uproject/.uplugin, C++/C#/GD brackets, and .ps1: on or off."
+  lang:
+    type: string
+    default: "auto"
+    description: "Output language: auto (OS locale), ko, or en."
+  unreal_engine:
+    type: string
+    default: ""
+    description: "Optional override for Unreal Engine install directory (auto-detected from .uproject when empty)."

@@ -1,0 +1,146 @@
+"""Settings. Later layers win: built-in defaults, ~/.dev-kit/config.json (this PC), <repo>/.dev-kit.json (shared by a
+team when they commit it; the kit never writes it), <state folder>/config.json (this repository on this PC)."""
+from __future__ import annotations
+
+import json
+import locale
+import os
+from pathlib import Path
+
+from . import msg
+from .gitio import kit_home, state_dir
+
+DEFAULTS = {
+    "gate": "warn",               # off | warn | block. warn: every finding is only reported
+    "branch_check": "warn",       # warn | block: the branch does not start from the base branch
+    "verify_check": "warn",       # off | warn | block: no passing verification after the last change
+    "base": None,                 # the base branch; None: origin's default branch, main, master, ...
+    "build": None,                # build command, e.g. "cmake --build build"; None: detected
+    "test": None,                 # test command; None: detected
+    "wip_prefixes": ["[미완료]", "WIP", "wip:", "[WIP]"],
+    "plan_step_files_max": 5,
+    "profile": "auto",            # auto | none | unreal | unity | godot
+    "large_binary_kb": 1024,
+    "lang": "auto",               # auto | ko | en (auto detects OS locale)
+    "history_commits": 500,
+    "hook_budget_s": 5.0,
+    "judge_words": ["판정", "채점", "검수", "리뷰", "review", "grade", "verdict", "bug-verdict"],
+    "unreal_engine": None,        # this PC's engine folder (auto-detected from .uproject if unset)
+    "map_depth": 1,               # folders below a source root that make one module
+    "map_commits": 500,           # recent commits read for change counts and files that change together
+    "cochange_check": "warn",     # off | warn: a file that usually changes with a changed file is not in the commit
+    "prefail_check": "off",       # off | on: after a passing `verify test`, also run the new tests on the code before
+    "prefail_timeout": 1800,      #   the fix (a temporary worktree outside the repository; costly where builds are slow)
+    "unreal_tests": None,         # the automation test filter; None: the project name
+    "edit_guard": "block",        # off | warn | approve | block: write_file truncation/placeholder & game-asset guard
+    "output_trim": "on",          # off | on: trim long terminal outputs + compiler error summary + loop/API hints
+    "output_trim_chars": 8000,    # character threshold before trimming terminal output
+    "output_trim_lines": 120,     # line threshold before trimming terminal output
+    "quicklint": "on",            # off | on: fast syntax check for game-dev files (.uproject/.uplugin/C++/C#/GD/.ps1)
+}
+TYPES = {k: type(v) for k, v in DEFAULTS.items() if v is not None}
+CHOICES = {
+    "gate": ("off", "warn", "block"),
+    "branch_check": ("warn", "block"),
+    "verify_check": ("off", "warn", "block"),
+    "cochange_check": ("off", "warn"),
+    "prefail_check": ("off", "on"),
+    "profile": ("auto", "none", "unreal", "unity", "godot"),
+    "lang": ("auto", "ko", "en"),
+    "edit_guard": ("off", "warn", "approve", "block"),
+    "output_trim": ("off", "on"),
+    "quicklint": ("off", "on"),
+}
+
+
+def detect_os_lang() -> str:
+    """Return 'ko' if the OS/shell locale is Korean, otherwise 'en'."""
+    for env_key in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        val = (os.environ.get(env_key) or "").strip().lower()
+        if val:
+            if val.startswith("ko") or "korean" in val:
+                return "ko"
+            if val not in ("c", "posix", "c.utf-8", "c.utf8"):
+                return "en"
+    if os.name == "nt":
+        try:
+            import ctypes
+            lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            # Primary language ID 0x12 is LANG_KOREAN (0x0412 = ko-KR)
+            return "ko" if (lang_id & 0x3FF) == 0x12 else "en"
+        except Exception:
+            pass
+    try:
+        loc = (locale.getlocale()[0] or "").lower()
+        if loc.startswith("ko") or "korean" in loc:
+            return "ko"
+    except Exception:
+        pass
+    return "en"
+
+
+def resolve_lang(configured: str | None) -> str:
+    env = (os.environ.get("DEVKIT_LANG") or "").strip().lower()
+    if env in ("ko", "en"):
+        return env
+    if configured in ("ko", "en"):
+        return configured
+    return detect_os_lang()
+
+
+def _read(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load(repo=None) -> dict:
+    cfg = dict(DEFAULTS)
+    layers = [kit_home() / "config.json"]
+    if repo is not None:
+        layers += [Path(repo) / ".dev-kit.json", state_dir(repo, make=False) / "config.json"]
+    for path in layers:
+        for k, v in _read(path).items():
+            if k in DEFAULTS:
+                cfg[k] = v
+    resolved = resolve_lang(cfg.get("lang"))
+    cfg["lang"] = resolved
+    msg.set_lang(resolved)
+    return cfg
+
+
+def parse_value(key: str, text: str):
+    if key not in DEFAULTS:
+        raise ValueError(key)
+    kind = TYPES.get(key)
+    if text.lower() in ("null", "none", ""):
+        return None
+    if kind is bool:
+        return text.lower() in ("1", "true", "yes", "on", "예")
+    if kind is int:
+        return int(text)
+    if kind is float:
+        return float(text)
+    if kind is list:
+        return [x.strip() for x in text.split(",") if x.strip()]
+    if key in CHOICES and text not in CHOICES[key]:
+        raise ValueError("%s: %s" % (key, "|".join(CHOICES[key])))
+    return text
+
+
+def save(repo, key: str, value) -> Path:
+    """Writes one key into the repository's own settings in the state folder (never into the repository)."""
+    path = (state_dir(repo, make=True) if repo is not None else kit_home()) / "config.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = _read(path)
+    if value is None:
+        data.pop(key, None)
+    else:
+        data[key] = value
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+set_value = save

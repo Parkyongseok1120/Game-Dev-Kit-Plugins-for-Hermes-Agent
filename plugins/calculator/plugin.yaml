@@ -1,0 +1,9 @@
+name: calculator
+version: "1.0"
+requires_hermes: ">=1.0.0"
+description: >-
+  Scientific / engineering calculator tool (safe expression evaluator, no code execution):
+  trig in rad or deg, logs, roots, complex numbers, combinatorics, statistics, base
+  conversion, physical constants, engineering notation, multi-line variables.
+provides_tools:
+  - calculator

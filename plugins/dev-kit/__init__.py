@@ -1,0 +1,704 @@
+"""dev-kit for Hermes: hooks, dev tools (dev_status, repo_map, code_impact, plan_check, ue_log_tail),
+the /dev chat command and `hermes dev-kit`.
+
+Non-overlapping by design with Hermes core (which already provides /rollback checkpoints, dangerous
+terminal command approval, and built-in linters for .py/.json/.yaml/.toml/.js/.ts/.go/.rs):
+
+    pre_tool_call              edit_guard (write_file truncation/placeholder & game-engine asset guard),
+                               and commit gate on `git commit`
+    transform_tool_result      game-dev quicklint (.uproject/.uplugin/C++/C#/GD/.ps1), edit_guard warn,
+                               commit gate findings & task completion
+    pre_verify                 a turn that edited files is about to end: the gate on current changes, once
+    pre_llm_call               task anchor + one-shot /dev handoff note on new sessions
+    on_session_start           marks a new conversation so its first turn hears about handoff/unfinished task
+    transform_terminal_output  local-LLM 8K/120-line output trim, C++/UBT/MSVC/C# error summary,
+                               cross-edit recurring-error & API-mismatch hints
+
+Every hook keeps its own time budget and never fails the user's work.
+"""
+import argparse
+import importlib
+import json
+import logging
+import os
+import shlex
+import sys
+import threading
+import time
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+_HERE = Path(__file__).resolve().parent
+
+
+def _load_kit():
+    """The devkit package: bundled next to this file, else the source tree this plugin folder sits in."""
+    try:
+        return importlib.import_module(__name__ + ".devkit")
+    except ImportError:
+        pass
+    for up in _HERE.parents:
+        if (up / "devkit" / "__init__.py").is_file() and (up / "devkit" / "gate.py").is_file():
+            if str(up) not in sys.path:
+                sys.path.insert(0, str(up))
+            return importlib.import_module("devkit")
+    raise ImportError("dev-kit: the devkit package is missing; reinstall the plugin")
+
+
+_kit = _load_kit()
+
+
+def _m(name):
+    return importlib.import_module(_kit.__name__ + "." + name)
+
+
+gate = _m("gate")
+anchor = _m("anchor")
+config = _m("config")
+gitio = _m("gitio")
+msg = _m("msg")
+status = _m("status")
+editguard = _m("editguard")
+trim = _m("trim")
+quicklint = _m("quicklint")
+handoff = _m("handoff")
+uecrash = _m("uecrash")
+cli = _m("__main__")
+t = msg.t
+
+_ctx = None
+_lock = threading.Lock()
+_pending = {}            # tool_call_id -> (repo, gate result, decision): read back by transform_tool_result
+_edit_paths = {}         # tool_call_id -> (repo, path, optional warn text): post-edit quicklint/warn
+_fresh = set()           # conversations that just started
+_errors = []             # the kit's own recent errors: (time, hook, text)
+_cwd_of = {}             # session_id -> workspace seen during a turn: /dev commands get no cwd scope from Hermes
+TERMINAL = "terminal"
+EDIT_TOOLS = frozenset({"write_file", "patch", "edit_file"})
+
+
+def _note_error(where, exc):
+    text = "%s: %s" % (type(exc).__name__, exc) if isinstance(exc, BaseException) else str(exc)
+    logger.debug("[dev-kit] %s failed: %s", where, text)
+    with _lock:
+        _errors.append((time.strftime("%H:%M:%S"), where, text[:300]))
+        del _errors[:-10]
+
+
+def _budget(cfg, default=5.0):
+    try:
+        return max(0.5, float(cfg.get("hook_budget_s") or default))
+    except (TypeError, ValueError):
+        return default
+
+
+# ------------------------------------------------------------------ which folder the work happens in
+def _session_folder(task_id="", session_id=""):
+    """Session workspace folder via Hermes public plugin APIs only (no private core imports)."""
+    if _ctx is not None:
+        try:
+            here = _ctx.session_cwd()
+            if here and os.path.isdir(here):
+                return here
+        except Exception:
+            pass
+    try:
+        from agent.runtime_cwd import resolve_agent_cwd
+        resolved = str(resolve_agent_cwd())
+        if resolved and os.path.isdir(resolved):
+            return resolved
+    except Exception:
+        pass
+    return os.getcwd()
+
+
+def _remember_cwd(session_id, folder):
+    """Called from in-turn hooks, where ctx.session_cwd() is the session's own workspace."""
+    if session_id and folder and os.path.isdir(folder):
+        with _lock:
+            _cwd_of.pop(session_id, None)
+            _cwd_of[session_id] = folder
+            while len(_cwd_of) > 200:
+                _cwd_of.pop(next(iter(_cwd_of)))
+
+
+def _command_session_folder(session_id=""):
+    """A slash command runs outside the turn scope, so ctx.session_cwd() falls back to the profile's
+    terminal folder there. Prefer the workspace the same session reported during its last turn."""
+    with _lock:
+        known = _cwd_of.get(session_id or "")
+    if known and os.path.isdir(known):
+        return known
+    return _session_folder("", session_id)
+
+
+def _command_folder(args, task_id):
+    base = _session_folder(task_id)
+    workdir = args.get("workdir") if isinstance(args, dict) else None
+    if isinstance(workdir, str) and workdir.strip():
+        workdir = os.path.expanduser(workdir.strip())
+        return workdir if os.path.isabs(workdir) else os.path.join(base, workdir)
+    return base
+
+
+_SCHEMA_KEYS = ("gate", "edit_guard", "output_trim", "output_trim_chars", "output_trim_lines", "quicklint", "lang", "unreal_engine")
+
+
+def _load_cfg(repo):
+    """Load dev-kit config layered with Hermes Desktop plugin settings (ctx.get_config)."""
+    cfg = config.load(repo)
+    if _ctx is not None and hasattr(_ctx, "get_config"):
+        for k in _SCHEMA_KEYS:
+            try:
+                v = _ctx.get_config(k, None)
+                if v is not None and v != "":
+                    if k == "lang":
+                        resolved = config.resolve_lang(str(v))
+                        cfg["lang"] = resolved
+                        msg.set_lang(resolved)
+                    else:
+                        cfg[k] = v
+            except Exception:
+                continue
+    return cfg
+
+
+def _repo_of(folder):
+    try:
+        return gitio.find_repo(folder)
+    except Exception:
+        return None
+
+
+def _target_path(args, task_id, session_id):
+    if not isinstance(args, dict):
+        return None
+    raw = args.get("path") or args.get("file_path") or args.get("target_file")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    p = os.path.expanduser(raw.strip())
+    if not os.path.isabs(p):
+        p = os.path.join(_session_folder(task_id, session_id), p)
+    return p
+
+
+# ------------------------------------------------------------------ hooks
+def on_pre_tool_call(tool_name="", args=None, task_id="", session_id="", tool_call_id="", **kwargs):
+    if tool_name in EDIT_TOOLS:
+        try:
+            base_dir = _session_folder(task_id, session_id)
+            _remember_cwd(session_id, base_dir)
+            target = _target_path(args, task_id, session_id)
+            folder = os.path.dirname(target) if target else base_dir
+            repo = _repo_of(folder) if folder and os.path.isdir(folder) else _repo_of(base_dir)
+            cfg = _load_cfg(repo)
+            eg = editguard.check_edit(tool_name, args, base_dir, cfg)
+            ewarn = None
+            if eg is not None:
+                if eg["action"] == "block":
+                    return {"action": "block", "message": eg["message"]}
+                if eg["action"] == "approve":
+                    return {"action": "approve", "message": eg["message"], "rule_key": eg["rule_key"]}
+                if eg["action"] == "warn":
+                    ewarn = eg["message"]
+            if tool_call_id and (target or ewarn):
+                with _lock:
+                    _edit_paths[tool_call_id] = (repo, target, ewarn)
+                    while len(_edit_paths) > 100:
+                        _edit_paths.pop(next(iter(_edit_paths)))
+        except Exception as exc:
+            _note_error("pre_tool_call edit", exc)
+        return None
+
+    if tool_name != TERMINAL or not isinstance(args, dict):
+        return None
+    command = args.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    if not gate.mentions_commit(command):
+        return None                                   # the common case: plain string checks only
+    try:
+        return _gate_commit(command, args, task_id, tool_call_id)
+    except Exception as exc:                          # the kit's own failure never blocks the user's commit
+        _note_error("pre_tool_call", exc)
+        return None
+
+
+def _gate_commit(command, args, task_id, tool_call_id):
+    info = gate.parse_command(command, _command_folder(args, task_id))
+    if not info or info.get("dry_run"):
+        return None
+    repo = _repo_of(info["cwd"])
+    if repo is None:
+        return None
+    cfg = _load_cfg(repo)
+    if cfg.get("gate") == "off":
+        return None
+    result, err = gate.run_budgeted(lambda: gate.evaluate(repo, cfg, info=info, source="hook"), _budget(cfg))
+    if result is None:
+        _note_error("gate", err or "no result")
+        gate.log(repo, {"source": "hook", "mode": cfg.get("gate"), "findings": [], "title": "", "target": None},
+                 "skipped", {"error": err})
+        return None
+    decision = gate.decide(repo, result)
+    gate.log(repo, result, decision["action"], {"tool_call_id": tool_call_id or ""})
+    if decision["action"] == "block":
+        return {"action": "block", "message": t("gate.block.head") + "\n" + decision["message"]}
+    with _lock:
+        if tool_call_id:
+            _pending[tool_call_id] = (repo, result, decision)
+            while len(_pending) > 50:
+                _pending.pop(next(iter(_pending)))
+    if decision["action"] == "approve":
+        first = next((f for f in result["findings"] if f["cls"] == "approve"), None)
+        return {"action": "approve", "message": t("gate.approve.head") + "\n" + decision["message"],
+                "rule_key": "dev-kit:%s" % (first["key"] if first else "gate")}
+    return None
+
+
+def _exit_code(result):
+    try:
+        data = json.loads(result) if isinstance(result, str) else result
+        return int(data.get("exit_code")) if isinstance(data, dict) and data.get("exit_code") is not None else None
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def on_transform_tool_result(tool_name="", args=None, result=None, tool_call_id="", **kwargs):
+    if not tool_call_id:
+        return None
+    if tool_name in EDIT_TOOLS:
+        with _lock:
+            edit_item = _edit_paths.pop(tool_call_id, None)
+        if not edit_item:
+            return None
+        try:
+            repo, target, ewarn = edit_item
+            cfg = _load_cfg(repo)
+            notes = []
+            if ewarn:
+                notes.append(ewarn)
+            if target:
+                ql = quicklint.check_file(target, cfg)
+                if ql:
+                    notes.append(ql)
+            if not notes:
+                return None
+            text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+            return text + "\n\n" + "\n".join(notes)
+        except Exception as exc:
+            _note_error("quicklint", exc)
+            return None
+
+    if tool_name != TERMINAL:
+        return None
+    with _lock:
+        item = _pending.pop(tool_call_id, None)
+    if not item:
+        return None
+    try:
+        repo, res, decision = item
+        notes = []
+        if res["findings"]:
+            notes.append(decision["message"])
+        if _exit_code(result) == 0:
+            done = anchor.commit_passed(repo, res)
+            if done:
+                notes.append(t("hook.task_done", done["id"], done["id"]))
+        if not notes:
+            return None
+        text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+        return text + "\n\n" + "\n".join(notes)
+    except Exception as exc:
+        _note_error("transform_tool_result", exc)
+        return None
+
+
+def on_pre_verify(session_id="", attempt=0, changed_paths=None, **kwargs):
+    if attempt:
+        return None                                   # once per turn end
+    try:
+        return _verify_changes(session_id, changed_paths or [])
+    except Exception as exc:
+        _note_error("pre_verify", exc)
+        return None
+
+
+VERIFY_SKIP = ("branch_base", "test_count")           # about the task's commits, not this turn's edits
+
+
+def _verify_changes(session_id, changed_paths):
+    repos = []
+    for p in list(changed_paths)[:20]:
+        folder = p if os.path.isdir(p) else os.path.dirname(p) if os.path.isabs(p) else ""
+        repo = _repo_of(folder) if folder and os.path.isdir(folder) else None
+        if repo is not None and repo not in repos:
+            repos.append(repo)
+    if not repos:
+        repo = _repo_of(_session_folder("", session_id))
+        repos = [repo] if repo is not None else []
+    parts = []
+    for repo in repos[:3]:
+        cfg = config.load(repo)
+        if cfg.get("gate") == "off":
+            continue
+        result, err = gate.run_budgeted(lambda: gate.evaluate(repo, cfg, info=status.preview_info(repo), source="pre_verify"),
+                                        _budget(cfg))
+        if result is None:
+            _note_error("pre_verify gate", err or "no result")
+            continue
+        result["findings"] = [f for f in result["findings"] if f["item"] not in VERIFY_SKIP]
+        gate.log(repo, result, "nudge" if result["findings"] else None, {"pre_verify": True})
+        if result["findings"]:
+            parts.append(gate.render(dict(result, mode="warn"), short_form=True))
+    if not parts:
+        return None
+    return {"action": "continue", "message": t("hook.verify.head") + "\n" + "\n\n".join(parts)}
+
+
+def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=False, **kwargs):
+    try:
+        first = bool(is_first_turn)
+        with _lock:
+            if session_id in _fresh:
+                _fresh.discard(session_id)
+                first = True
+        folder = _session_folder(task_id, session_id)
+        _remember_cwd(session_id, folder)
+        repo = _repo_of(folder)
+        if repo is None:
+            return None
+        cfg = _load_cfg(repo)
+        box = {}
+
+        def work():
+            started = anchor.from_message(repo, user_message if isinstance(user_message, str) else "", cfg, session_id)
+            box["text"] = anchor.reminder(repo, cfg, session_id, first)
+            if started:
+                box["started"] = t("hook.started", started["id"], started["sheet"])
+            if first:
+                box["handoff"] = handoff.take_for_new_session(repo)
+        _, err = gate.run_budgeted(lambda: work(), min(_budget(cfg), 2.0))
+        if err:
+            _note_error("pre_llm_call", err)
+        text = "\n".join(x for x in (box.get("started"), box.get("handoff"), box.get("text")) if x)
+        return {"context": text} if text else None
+    except Exception as exc:
+        _note_error("pre_llm_call", exc)
+        return None
+
+
+def on_session_start(session_id="", **kwargs):
+    if session_id:
+        with _lock:
+            _fresh.add(session_id)
+            while len(_fresh) > 200:
+                _fresh.pop()
+    return None
+
+
+def on_transform_terminal_output(command="", output="", returncode=0, session_id="", task_id="", **kwargs):
+    try:
+        folder = _session_folder(task_id, session_id)
+        repo = _repo_of(folder) if folder and os.path.isdir(folder) else None
+        cfg = _load_cfg(repo)
+        return trim.process_output(command, output, returncode, repo=repo,
+                                   session_id=str(session_id or ""), cfg=cfg)
+    except Exception as exc:
+        _note_error("transform_terminal_output", exc)
+        return None
+
+
+# ------------------------------------------------------------------ the tools
+DEV_STATUS = {
+    "name": "dev_status",
+    "description": (
+        "Facts about the current development work, from scripts (not guesses): the task in progress and its "
+        "completion criteria, the last build/test run, the plan in use, and what the commit gate would report if all "
+        "current changes were committed now (weakened tests, conflict markers, secrets, files the task names but "
+        "the change does not touch, ...). Read-only. Call it before committing and before saying work is done."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "A folder inside the repository. Omit for the session folder."},
+            "gate": {"type": "boolean", "description": "Include the gate preview of the current changes (default true)."},
+        },
+    },
+}
+
+
+def _dev_status(params=None, task_id="", session_id="", **kwargs):
+    params = params if isinstance(params, dict) else {}
+    try:
+        folder = params.get("path") or _session_folder(task_id, session_id)
+        if _repo_of(folder) is None:
+            return json.dumps({"ok": False, "error": t("dev.norepo", folder)}, ensure_ascii=False)
+        with_gate = params.get("gate") is not False
+        data, err = gate.run_budgeted(lambda: status.collect(folder, with_gate=with_gate), 60.0)
+        if data is None:
+            return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
+        data["ok"] = True
+        data["text"] = status.render(data)
+        return json.dumps(data, ensure_ascii=False)
+    except Exception as exc:
+        _note_error("dev_status", exc)
+        return json.dumps({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}, ensure_ascii=False)
+
+
+REPO_MAP = {
+    "name": "repo_map",
+    "description": (
+        "The structure of the current git repository, extracted by scripts from the HEAD commit (an approximation "
+        "from regular expressions, not a compiler): languages and sizes, build files and entry points, modules and "
+        "the dependencies between them, dependency cycles, hub files, files that change often or together, top-level "
+        "definitions, where the tests are, the build/test commands. view=overview (at most 120 lines) first; "
+        "focus=<file|module|folder> for one part: what it uses, what uses it, what changes with it, "
+        "related tests. view=module lists every module and the links between them. view=cycles and view=hotspots "
+        "give the full lists. Read-only."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "focus": {"type": "string", "description": "A file, module or folder of the repository: show that part only."},
+            "view": {"type": "string", "enum": ["overview", "module", "cycles", "hotspots"],
+                     "description": "Default overview (or the focus when focus is given)."},
+            "repo": {"type": "string", "description": "A folder inside the repository. Omit for the session folder."},
+        },
+    },
+}
+CODE_IMPACT = {
+    "name": "code_impact",
+    "description": (
+        "Before changing a symbol (function, type, field, RPC ...) or a file: every place to look at, as file:line. "
+        "Definitions and declarations, uses in code and in tests apart (hits in comments and strings left out), the "
+        "files that include or import the defining files, files that changed together with them, marks that make it "
+        "visible to other code, the engine, the editor or the network (exported, public header, virtual, serialized, "
+        "Unreal UPROPERTY/UFUNCTION replication and RPC, Unity SerializeField, Godot @export), and related tests. "
+        "Read-only."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "target": {"type": "string", "description": "A symbol (Name, Class::Name, Type.Name) or a tracked file path."},
+            "limit": {"type": "integer", "description": "Most place lines to list; past that, counts per file. Default 60."},
+            "repo": {"type": "string", "description": "A folder inside the repository. Omit for the session folder."},
+        },
+        "required": ["target"],
+    },
+}
+UE_LOG_TAIL = {
+    "name": "ue_log_tail",
+    "description": (
+        "Read-only compact extractor for Unreal Engine Saved/Logs/*.log and Saved/Crashes/*/CrashContext.runtime-xml. "
+        "Reads only the tail of large logs (up to 512 KiB) and pulls Fatal error, Assertion failed, Ensure condition "
+        "failed, ErrorMessage, and key callstack frames in ~25 lines so multi-MB logs never blow up context."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Unreal project folder, Saved/ folder, or specific .log / CrashContext.runtime-xml file. Omit for the session folder."},
+            "lines": {"type": "integer", "description": "Max error lines to extract (default 25, max 60)."},
+        },
+    },
+}
+
+
+def _ue_log_tail(params=None, task_id="", session_id="", **kwargs):
+    params = params if isinstance(params, dict) else {}
+    try:
+        folder = params.get("path") or _session_folder(task_id, session_id)
+        max_lines = max(5, min(60, int(params.get("lines") or 25)))
+        config.load(_repo_of(folder) if os.path.isdir(folder) else None)
+        data, err = gate.run_budgeted(lambda: uecrash.summarize(folder, max_lines=max_lines), 10.0)
+        if data is None:
+            return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
+        data["text"] = uecrash.render(data)
+        return json.dumps(data, ensure_ascii=False)
+    except _m("util").Fail as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+    except Exception as exc:
+        _note_error("ue_log_tail", exc)
+        return json.dumps({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}, ensure_ascii=False)
+
+
+def _run_tool(name, params, task_id, session_id, work):
+    params = params if isinstance(params, dict) else {}
+    try:
+        folder = params.get("repo") or _session_folder(task_id, session_id)
+        repo = _repo_of(folder)
+        if repo is None:
+            return json.dumps({"ok": False, "error": t("dev.norepo", folder)}, ensure_ascii=False)
+        text, err = gate.run_budgeted(lambda: work(repo, _m("config").load(repo), params), 90.0)
+        if text is None:
+            return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
+        return json.dumps({"ok": True, "repo": str(repo), "text": text}, ensure_ascii=False)
+    except _m("util").Fail as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+    except Exception as exc:
+        _note_error(name, exc)
+        return json.dumps({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}, ensure_ascii=False)
+
+
+def _repo_map(params=None, task_id="", session_id="", **kwargs):
+    def work(repo, cfg, p):
+        focus = p.get("focus") or p.get("path")
+        view = p.get("view") or ("focus" if focus else "overview")
+        if focus and view == "overview":
+            view = "focus"
+        return _m("repomap").view(repo, cfg, view, focus)
+    return _run_tool("repo_map", params, task_id, session_id, work)
+
+
+PLAN_CHECK = {
+    "name": "plan_check",
+    "description": (
+        "Check a plan written in the dev-plan form against the repository: the eight sections, every step names "
+        "files, a change, a check and the criteria it meets; files exist or are marked (새 파일); identifiers in "
+        "backticks exist in the code or are marked (새로 만듦)/(외부); quotes `file:line >> text` in section 2 are on "
+        "those lines; every criterion is met by a step with a check; two options or more and a reason. Also lists "
+        "related files the plan never mentions. ok=false means the plan must be fixed and checked again. Read-only."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "plan": {"type": "string", "description": "The plan's label (as plan new printed it) or the path of its file."},
+            "repo": {"type": "string", "description": "A folder inside the repository. Omit for the session folder."},
+        },
+        "required": ["plan"],
+    },
+}
+
+
+def _plan_check(params=None, task_id="", session_id="", **kwargs):
+    params = params if isinstance(params, dict) else {}
+    try:
+        folder = params.get("repo") or _session_folder(task_id, session_id)
+        repo = _repo_of(folder)
+        if repo is None:
+            return json.dumps({"ok": False, "error": t("dev.norepo", folder)}, ensure_ascii=False)
+        pl = _m("plan")
+        cfg = _m("config").load(repo)
+
+        def work():
+            path = pl.locate(repo, str(params.get("plan") or "").strip() or "?")
+            label = path.name[:-len(".plan.md")] if path.name.endswith(".plan.md") else path.stem
+            return pl.check(repo, cfg, path), label
+        out, err = gate.run_budgeted(work, 90.0)
+        if out is None:
+            return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
+        res, label = out
+        return json.dumps({"ok": not res["problems"], "problems": res["problems"], "warnings": res["warnings"],
+                           "notes": res["notes"], "path": res["path"], "text": pl.render(res, label)}, ensure_ascii=False)
+    except _m("util").Fail as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+    except Exception as exc:
+        _note_error("plan_check", exc)
+        return json.dumps({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}, ensure_ascii=False)
+
+
+def _code_impact(params=None, task_id="", session_id="", **kwargs):
+    def work(repo, cfg, p):
+        imp = _m("impact")
+        if not str(p.get("target") or "").strip():
+            raise _m("util").Fail("target")
+        return imp.render(imp.impact(repo, cfg, str(p["target"])), int(p.get("limit") or 60))
+    return _run_tool("code_impact", params, task_id, session_id, work)
+
+
+# ------------------------------------------------------------------ /dev in the chat
+SHORT = {"done": ["task", "done"], "clear": ["task", "clear"]}
+NO_REPO_ARG = ("verdict", "crash")
+
+
+def _dev_argv(raw):
+    words = shlex.split((raw or "").replace("\\", "/")) if raw and raw.strip() else []
+    if not words:
+        return ["status"]
+    head = words[0].lower()
+    if head in SHORT:
+        return SHORT[head] + words[1:]
+    if head == "task" and len(words) >= 2 and words[1] not in ("start", "show", "done", "clear", "remind", "detect"):
+        return ["task", "start"] + words[1:]
+    if head == "task" and len(words) == 1:
+        return ["task", "show"]
+    if head == "plan" and len(words) == 1:
+        return ["plan", "show"]
+    if head == "plan" and words[1] not in ("new", "check", "use", "show", "list", "clear", "done"):
+        return ["plan", "use"] + words[1:]
+    return words
+
+
+def _dev_command(raw_args="", session_id="", **kwargs):
+    try:
+        if (raw_args or "").strip().lower() in ("help", "-h", "--help", "?"):
+            return t("dev.help")
+        argv = _dev_argv(raw_args)
+        folder = _command_session_folder(session_id)
+        if argv[0] == "crash" and "--repo" not in argv:
+            argv = argv + ["--repo", folder]
+        elif argv[0] not in NO_REPO_ARG and "--repo" not in argv:
+            if _repo_of(folder) is None:
+                return t("dev.norepo", folder)
+            argv = argv + ["--repo", folder]
+        box = {}
+
+        def work():
+            box["out"] = cli.run_captured(argv)
+        _, err = gate.run_budgeted(work, 120.0)
+        if err:
+            return "[dev-kit] %s" % err
+        code, text = box["out"]
+        if argv[0] == "status":
+            with _lock:
+                recent = list(_errors[-3:])
+            if recent:
+                text += "\n" + "\n".join("  ! %s %s: %s" % e for e in recent)
+        return text or ("exit %d" % code)
+    except Exception as exc:
+        _note_error("/dev", exc)
+        return "[dev-kit] %s: %s" % (type(exc).__name__, exc)
+
+
+# ------------------------------------------------------------------ hermes dev-kit ...
+def _cli_setup(parser):
+    parser.add_argument("words", nargs=argparse.REMAINDER, help="the same as python -m devkit ... (gate, task, status, config, ...)")
+    parser.set_defaults(func=_cli_run)
+
+
+def _cli_run(args):
+    return cli.main(list(getattr(args, "words", None) or ["status"]))
+
+
+def register(ctx):
+    global _ctx
+    _ctx = ctx
+    ctx.register_hook("pre_tool_call", on_pre_tool_call)
+    ctx.register_hook("transform_tool_result", on_transform_tool_result)
+    ctx.register_hook("pre_verify", on_pre_verify)
+    ctx.register_hook("pre_llm_call", on_pre_llm_call)
+    ctx.register_hook("on_session_start", on_session_start)
+    ctx.register_hook("transform_terminal_output", on_transform_terminal_output)
+    ctx.register_tool(name="dev_status", toolset="dev-kit", schema=DEV_STATUS, handler=_dev_status,
+                      description="Task, verification, plan and gate preview of the current repository (read-only).",
+                      emoji="🧰")
+    for tool_name, schema, fn, what, emoji in (
+            ("repo_map", REPO_MAP, _repo_map, "Structure of the repository: modules, dependencies, cycles, history (read-only).", "🗺️"),
+            ("code_impact", CODE_IMPACT, _code_impact, "Places to look at before changing a symbol or file (read-only).", "🎯"),
+            ("plan_check", PLAN_CHECK, _plan_check, "Check a plan in the dev-plan form against the repository (read-only).", "📋"),
+            ("ue_log_tail", UE_LOG_TAIL, _ue_log_tail, "Compact extractor for Unreal Saved/Logs and Saved/Crashes (read-only).", "🪵")):
+        try:
+            ctx.register_tool(name=tool_name, toolset="dev-kit", schema=schema, handler=fn, description=what, emoji=emoji)
+        except Exception as exc:
+            _note_error("register " + tool_name, exc)
+    try:
+        ctx.register_command("dev", _dev_command, description="dev-kit: task, gate, verification, handoff, crash (/dev help)",
+                             args_hint="[status|task <ID>|done|handoff|crash|gate|config|help]")
+    except Exception as exc:                           # older Hermes without chat commands: hooks and tool still work
+        _note_error("register /dev", exc)
+    try:
+        ctx.register_cli_command(name="dev-kit", help="dev-kit: gate, task, status, config, handoff, crash (python -m devkit ...)",
+                                 setup_fn=_cli_setup, handler_fn=_cli_run,
+                                 description="hermes dev-kit status | gate | task ... | handoff | crash | config ...")
+    except Exception as exc:
+        _note_error("register cli", exc)

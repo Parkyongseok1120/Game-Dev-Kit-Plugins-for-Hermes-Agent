@@ -1,0 +1,410 @@
+"""Portable automated test suite for Hermes Game Dev-Kit Plugins (v0.3.0).
+
+Runs on Windows, macOS, and Linux using Python's standard library unittest.
+Tests:
+  - dev-kit:
+      * editguard: write_file truncation & placeholder-omission guard, game-engine binary/asset
+                   & *.generated.h protection
+      * quicklint: .uproject/.uplugin JSON check, C++/C#/GDScript bracket & UPROPERTY macro check,
+                   and intentional non-overlap on .py/.json/.yaml (handled by Hermes core)
+      * trim: long terminal output trimming, C++/UBT/MSVC/C# compiler error summary & template-note
+              collapsing, cross-edit recurring-error loop hint, API-mismatch hint
+      * uecrash: CrashContext.runtime-xml & Saved/Logs/*.log compact extraction
+      * profiles/unreal: automatic UE install matching from .uproject EngineAssociation
+      * config: OS locale auto-detection (ko / en)
+      * handoff: save + one-shot new-session injection
+  - unreal-autoindex: prompt wrapper/attachment stripping, cron skip, 2-stage workspace detection
+  - fresh-facts: attachment stripping + arithmetic detection
+  - calculator: engineering/trig evaluation
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PLUGINS = ROOT / "plugins"
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _git(repo: Path, *args: str) -> str:
+    cp = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True, text=True, check=True,
+    )
+    return cp.stdout.strip()
+
+
+class TestDevKitFeatures(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp_home = tempfile.TemporaryDirectory()
+        os.environ["DEVKIT_HOME"] = cls._tmp_home.name
+        sys.path.insert(0, str(PLUGINS / "dev-kit"))
+        import devkit.config as config
+        import devkit.editguard as editguard
+        import devkit.handoff as handoff
+        import devkit.profiles.unreal as ue_profile
+        import devkit.quicklint as quicklint
+        import devkit.trim as trim
+        import devkit.uecrash as uecrash
+        cls.config = config
+        cls.editguard = editguard
+        cls.handoff = handoff
+        cls.ue_profile = ue_profile
+        cls.quicklint = quicklint
+        cls.trim = trim
+        cls.uecrash = uecrash
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp_home.cleanup()
+
+    def _make_repo(self) -> tuple[tempfile.TemporaryDirectory, Path]:
+        td = tempfile.TemporaryDirectory()
+        repo = Path(td.name)
+        _git(repo, "init", "-b", "main")
+        _git(repo, "config", "user.email", "test@example.com")
+        _git(repo, "config", "user.name", "Test")
+        (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "init")
+        return td, repo
+
+    def test_editguard_catches_truncation_placeholders_and_game_assets(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            big = base / "Character.cpp"
+            big.write_text("\n".join(f"int Line{i} = {i};" for i in range(120)) + "\n", encoding="utf-8")
+
+            cfg_approve = dict(self.config.DEFAULTS, edit_guard="approve")
+            cfg_block = dict(self.config.DEFAULTS, edit_guard="block")
+            cfg_off = dict(self.config.DEFAULTS, edit_guard="off")
+
+            # 1. Placeholder omission comment
+            ph_content = "void Tick() {\n    // ... existing code ...\n}\n"
+            hit = self.editguard.check_edit("write_file", {"path": str(big), "content": ph_content}, str(base), cfg_approve)
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit["action"], "approve")
+            self.assertEqual(hit["rule_key"], "dev-kit:edit:placeholder")
+
+            # 2. Severe shrinkage (>55% lost on 120-line file) without placeholder comment
+            tiny = "\n".join(f"int Line{i} = {i};" for i in range(20)) + "\n"
+            hit2 = self.editguard.check_edit("write_file", {"path": str(big), "content": tiny}, str(base), cfg_block)
+            self.assertIsNotNone(hit2)
+            self.assertEqual(hit2["action"], "block")
+            self.assertEqual(hit2["rule_key"], "dev-kit:edit:shrink")
+
+            # Normal small edit passes cleanly
+            normal = "\n".join(f"int Line{i} = {i};" for i in range(118)) + "\n"
+            self.assertIsNone(self.editguard.check_edit("write_file", {"path": str(big), "content": normal}, str(base), cfg_approve))
+            self.assertIsNone(self.editguard.check_edit("write_file", {"path": str(big), "content": ph_content}, str(base), cfg_off))
+
+            # 3. Game engine binary, generated header, and existing serialized asset
+            for bad_name in ("Hero.uasset", "Level01.umap", "MyActor.generated.h"):
+                g_hit = self.editguard.check_edit("write_file", {"path": str(base / bad_name), "content": "x"}, str(base), cfg_block)
+                self.assertIsNotNone(g_hit, f"Expected editguard hit for {bad_name}")
+                self.assertEqual(g_hit["action"], "block")
+
+            prefab = base / "Player.prefab"
+            prefab.write_text("%YAML 1.1\n", encoding="utf-8")
+            p_hit = self.editguard.check_edit("patch", {"path": str(prefab), "old_string": "1.1", "new_string": "1.2"}, str(base), cfg_approve)
+            self.assertIsNotNone(p_hit)
+            self.assertEqual(p_hit["rule_key"], "dev-kit:edit:game_asset")
+
+    def test_quicklint_game_files_only_and_skips_hermes_builtin_exts(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Non-overlap: Hermes already lints .py/.json/.yaml, so quicklint stays silent on them
+            py_bad = d / "broken.py"
+            py_bad.write_text("def bad(:\n    pass\n", encoding="utf-8")
+            self.assertIsNone(self.quicklint.check_file(py_bad, {"quicklint": "on"}))
+
+            # .uproject JSON check
+            up_ok = d / "Game.uproject"
+            up_ok.write_text('{"FileVersion": 3, "EngineAssociation": "5.8"}\n', encoding="utf-8")
+            self.assertIsNone(self.quicklint.check_file(up_ok, {"quicklint": "on"}))
+
+            up_bad = d / "Bad.uproject"
+            up_bad.write_text('{"FileVersion": 3,}\n', encoding="utf-8")
+            self.assertIsNotNone(self.quicklint.check_file(up_bad, {"quicklint": "on"}))
+
+            # C++ clean (with raw string + comments containing unbalanced brackets)
+            cpp_ok = d / "Good.h"
+            cpp_ok.write_text(
+                '// comment with { unbalanced (\n'
+                'UCLASS()\n'
+                'class AGood : public AActor {\n'
+                '    const char* s = R"raw(unbalanced {{{ )raw";\n'
+                '};\n',
+                encoding="utf-8",
+            )
+            self.assertIsNone(self.quicklint.check_file(cpp_ok, {"quicklint": "on"}))
+
+            # C++ unclosed UPROPERTY macro paren
+            cpp_bad = d / "Bad.h"
+            cpp_bad.write_text(
+                'UCLASS()\n'
+                'class ABad : public AActor {\n'
+                '    UPROPERTY(EditAnywhere, BlueprintReadWrite\n'
+                '    int32 Health;\n'
+                '};\n',
+                encoding="utf-8",
+            )
+            err = self.quicklint.check_file(cpp_bad, {"quicklint": "on"})
+            self.assertIsNotNone(err)
+            self.assertTrue("Bad.h" in err)
+
+            # GDScript bracket mismatch
+            gd_bad = d / "player.gd"
+            gd_bad.write_text("# comment )\nfunc move(x:\n    pass\n", encoding="utf-8")
+            self.assertIsNotNone(self.quicklint.check_file(gd_bad, {"quicklint": "on"}))
+
+    def test_trim_compiler_error_summary_loop_breaker_and_api_hint(self):
+        td, repo = self._make_repo()
+        try:
+            cfg = dict(self.config.DEFAULTS, output_trim="on", output_trim_lines=40, output_trim_chars=1500)
+            lines = [f"[{i}/120] Compile CombatComponent.cpp" for i in range(1, 35)]
+            lines.append(r"D:\Proj\Source\Combat.cpp(42): error C2039: 'GetDashCooldown': is not a member of 'UCombatComponent'")
+            lines += [f"note: see reference to function template instantiation 'void Foo<{i}>()' being compiled" for i in range(25)]
+            lines.append(r"D:\Proj\Source\Combat.cpp(58): error LNK2019: unresolved external symbol Foo")
+            lines += [f"tail line {i}" for i in range(40)]
+            big = "\x1b[31m" + "\n".join(lines) + "\x1b[0m"
+
+            out1 = self.trim.process_output("Build.bat", big, 1, repo=repo, session_id="loop-s", cfg=cfg)
+            self.assertIsNotNone(out1)
+            self.assertIn("error C2039", out1)
+            self.assertIn("error LNK2019", out1)
+            self.assertIn("API", out1)
+            self.assertTrue("컴파일 에러 요약" in out1 or "compiler error summary" in out1)
+            self.assertLess(len(out1), len(big))
+
+            # Repeat exact same failure -> loop breaker fires on 2nd consecutive hit.
+            out2 = self.trim.process_output("Build.bat", big, 1, repo=repo, session_id="loop-s", cfg=cfg)
+            self.assertTrue("루프" in out2 or "loop" in out2.lower())
+
+            # A passing run resets the streak.
+            self.trim.process_output("Build.bat", "Result: Succeeded", 0, repo=repo, session_id="loop-s", cfg=cfg)
+            out3 = self.trim.process_output("Build.bat", big, 1, repo=repo, session_id="loop-s", cfg=cfg)
+            self.assertFalse("루프" in out3 or "loop" in out3.lower())
+        finally:
+            td.cleanup()
+
+    def test_uecrash_extracts_crash_xml_and_saved_log_compactly(self):
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "MyGame"
+            (proj / "Saved" / "Crashes" / "UECC-Windows-0001").mkdir(parents=True)
+            (proj / "Saved" / "Logs").mkdir(parents=True)
+            (proj / "MyGame.uproject").write_text('{"EngineAssociation": "5.8"}', encoding="utf-8")
+
+            xml = (
+                "<FGenericCrashContext><RuntimeProperties>"
+                "<CrashType>Assert</CrashType>"
+                "<BuildVersion>++UE5+Release-5.8</BuildVersion>"
+                "<ErrorMessage>Assertion failed: HealthComp != nullptr [File:Combat.cpp] [Line:88]</ErrorMessage>"
+                "<CallStack>"
+                "UnrealEditor_Core!FDebug::CheckVerifyFailed()\n"
+                "UnrealEditor_MyGame!UCombatComponent::ApplyHit() [Combat.cpp:88]\n"
+                "UnrealEditor_Engine!AActor::Tick()\n"
+                "</CallStack>"
+                "</RuntimeProperties></FGenericCrashContext>"
+            )
+            (proj / "Saved" / "Crashes" / "UECC-Windows-0001" / "CrashContext.runtime-xml").write_text(xml, encoding="utf-8")
+            log_lines = ["LogInit: Display: Starting engine..."] * 200
+            log_lines.append("LogWindows: Error: Fatal error: Assertion failed: HealthComp != nullptr")
+            log_lines.append("LogWindows: Error: UnrealEditor_MyGame!UCombatComponent::ApplyHit()")
+            (proj / "Saved" / "Logs" / "MyGame.log").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+            data = self.uecrash.summarize(proj)
+            text = self.uecrash.render(data)
+            self.assertTrue(data["ok"])
+            self.assertIn("HealthComp != nullptr", text)
+            self.assertIn("UCombatComponent::ApplyHit", text)
+            self.assertLess(len(text.splitlines()), 40)
+
+    def test_unreal_profile_auto_detects_matching_engine_from_uproject(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            fake_hermes = d / "hermes"
+            (fake_hermes / "plugin-data" / "unreal-autoindex").mkdir(parents=True)
+            eng = d / "Engines" / "UE_5.99"
+            (eng / "Engine" / "Build" / "BatchFiles").mkdir(parents=True)
+            (eng / "Engine" / "Build" / "Build.version").write_text(
+                json.dumps({"MajorVersion": 5, "MinorVersion": 99, "PatchVersion": 0}), encoding="utf-8"
+            )
+            (fake_hermes / "plugin-data" / "unreal-autoindex" / "settings.json").write_text(
+                json.dumps({"engine_roots": [str(d / "Engines")]}), encoding="utf-8"
+            )
+            repo = d / "Proj"
+            repo.mkdir()
+            (repo / "Demo.uproject").write_text(json.dumps({"EngineAssociation": "5.99"}), encoding="utf-8")
+
+            prev = os.environ.get("HERMES_HOME")
+            os.environ["HERMES_HOME"] = str(fake_hermes)
+            try:
+                resolved = self.ue_profile.find_engine(repo, "Demo.uproject", {})
+                self.assertIsNotNone(resolved)
+                self.assertEqual(Path(resolved).resolve(), eng.resolve())
+                cmds = self.ue_profile.commands(["Demo.uproject"], {}, repo)
+                self.assertIn("build", cmds)
+                self.assertIn("DemoEditor", cmds["build"])
+            finally:
+                if prev is None:
+                    os.environ.pop("HERMES_HOME", None)
+                else:
+                    os.environ["HERMES_HOME"] = prev
+
+    def test_os_locale_auto_detection(self):
+        saved = {k: os.environ.get(k) for k in ("DEVKIT_LANG", "LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE")}
+        try:
+            for k in saved:
+                os.environ.pop(k, None)
+            os.environ["LANG"] = "en_US.UTF-8"
+            self.assertEqual(self.config.resolve_lang("auto"), "en")
+            os.environ["LANG"] = "ko_KR.UTF-8"
+            self.assertEqual(self.config.resolve_lang("auto"), "ko")
+            # Explicit setting overrides OS locale
+            self.assertEqual(self.config.resolve_lang("en"), "en")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_config_save_and_cli_settings_roundtrip(self):
+        td, repo = self._make_repo()
+        try:
+            p = self.config.save(repo, "edit_guard", "block")
+            self.assertTrue(p.is_file())
+            self.assertEqual(self.config.load(repo)["edit_guard"], "block")
+            self.config.save(repo, "edit_guard", None)
+            self.assertEqual(self.config.load(repo)["edit_guard"], "block")
+        finally:
+            td.cleanup()
+
+    def test_handoff_save_and_single_new_session_injection(self):
+        td, repo = self._make_repo()
+        try:
+            path, body = self.handoff.save_handoff(repo, "Check Dash cooldown next")
+            self.assertTrue(path.is_file())
+            self.assertIn("Check Dash cooldown next", body)
+
+            first_inject = self.handoff.take_for_new_session(repo)
+            self.assertIsNotNone(first_inject)
+            self.assertIn("Check Dash cooldown next", first_inject)
+            self.assertIsNone(self.handoff.take_for_new_session(repo))
+            self.assertIn("Check Dash cooldown next", self.handoff.show_handoff(repo))
+        finally:
+            td.cleanup()
+
+
+    def test_dev_command_uses_workspace_seen_in_turn_not_profile_cwd(self):
+        # Slash commands run outside the turn scope, where ctx.session_cwd() is the profile folder.
+        devkit_plugin = _load("devkit_plugin_ci_test", PLUGINS / "dev-kit" / "__init__.py")
+        td, repo = self._make_repo()
+        with td, tempfile.TemporaryDirectory() as profile_dir:
+            class FakeCtx:
+                def session_cwd(self):
+                    return profile_dir
+            old = devkit_plugin._ctx
+            devkit_plugin._ctx = FakeCtx()
+            try:
+                self.assertEqual(devkit_plugin._command_session_folder("s-unknown"), profile_dir)
+                devkit_plugin._remember_cwd("s-1", str(repo))
+                self.assertEqual(devkit_plugin._command_session_folder("s-1"), str(repo))
+                devkit_plugin._remember_cwd("s-1", str(Path(str(repo)) / "missing"))
+                self.assertEqual(devkit_plugin._command_session_folder("s-1"), str(repo))
+            finally:
+                devkit_plugin._ctx = old
+
+
+class TestUnrealAutoindexAndFreshFacts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.uai = _load("uai_ci_test", PLUGINS / "unreal-autoindex" / "__init__.py")
+        cls.ff = _load("ff_ci_test", PLUGINS / "fresh-facts" / "__init__.py")
+        cls.calc = _load("calc_ci_test", PLUGINS / "calculator" / "__init__.py")
+
+    def test_prompt_stripping_blocks_attached_doc_and_cron_false_triggers(self):
+        attached = (
+            "@file:C:\\Users\\demo\\AppData\\Local\\hermes\\attachments\\pasted_2026-12-21.txt\n\n"
+            "첨부한 글을 다듬어 줘.\n\n"
+            "--- Attached Context ---\n\n"
+            "언리얼 UE5 ACharacter UPROPERTY 123 + 456 = 579\n"
+        )
+        self.assertEqual(self.uai._user_prompt_only(attached), "첨부한 글을 다듬어 줘.")
+        self.assertEqual(self.uai.detect_projects(attached), ([], False))
+
+        ff_out = self.ff.on_pre_llm_call(user_message=attached)
+        self.assertNotIn("[calculator]", ff_out["context"])
+
+        cron_msg = '[Cronjob "Game Recruitment Report" output] 언리얼 클라이언트 신입 공고'
+        self.assertTrue(self.uai._is_automated_turn("desktop", cron_msg))
+        self.assertTrue(self.uai._is_automated_turn("cron", "UE5 ACharacter"))
+
+    def test_two_stage_workspace_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            ue_dir = Path(td) / "MyUnrealGame"
+            ue_dir.mkdir()
+            up = ue_dir / "MyUnrealGame.uproject"
+            up.write_text('{"EngineAssociation": "5.8"}', encoding="utf-8")
+
+            non_ue = Path(td) / "Portfolio"
+            non_ue.mkdir()
+
+            self.assertEqual(
+                self.uai.detect_projects("오늘 저녁 뭐 먹지?", workspace_dir=ue_dir, workspace_uproject=up),
+                ([], False),
+            )
+            self.assertEqual(
+                self.uai.detect_projects("MySQL 인덱스 구조 설명해줘", workspace_dir=ue_dir, workspace_uproject=up),
+                ([], False),
+            )
+            self.assertEqual(
+                self.uai.detect_projects("이 파이썬 코드 test 돌려봐", workspace_dir=ue_dir, workspace_uproject=up),
+                ([], False),
+            )
+            projs, sig = self.uai.detect_projects("이 프로젝트 구조 분석해줘", workspace_dir=ue_dir, workspace_uproject=up)
+            self.assertTrue(sig)
+            self.assertEqual(projs, [up])
+
+            # Inside non-UE workspace: never falls back to global activeProject
+            self.assertEqual(
+                self.uai.detect_projects("이 프로젝트 코드 구조 분석해줘", workspace_dir=non_ue, workspace_uproject=None),
+                ([], False),
+            )
+
+            # Generic project name like TEST must not hijack Unreal prompts mentioning bare 'test'
+            test_ue = Path(td) / "TEST"
+            test_ue.mkdir()
+            test_up = test_ue / "TEST.uproject"
+            test_up.write_text('{"EngineAssociation": "5.8"}', encoding="utf-8")
+            orig_cat = self.uai._catalog
+            self.uai._catalog = lambda: [test_up]
+            try:
+                self.assertEqual(self.uai._projects_by_name("Hero.uasset 파일에 'test' 써줘", has_ue_context=True), [])
+                self.assertEqual(self.uai._projects_by_name("TEST 프로젝트 분석해줘", has_ue_context=True), [test_up])
+            finally:
+                self.uai._catalog = orig_cat
+
+    def test_calculator_plugin_evaluates_expression(self):
+        res = self.calc._handle({"expression": "sin(30)", "angle": "deg"})
+        self.assertIn("0.5", res)
+
+
+if __name__ == "__main__":
+    unittest.main()

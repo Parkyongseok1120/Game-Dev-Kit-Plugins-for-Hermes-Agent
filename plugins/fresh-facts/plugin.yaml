@@ -1,0 +1,8 @@
+name: fresh-facts
+version: "1.0"
+requires_hermes: ">=1.0.0"
+description: >-
+  Adds a short per-turn reminder next to every user message: today's date, the model's
+  memory is outdated, and web search results override memory for anything current.
+provides_hooks:
+  - pre_llm_call

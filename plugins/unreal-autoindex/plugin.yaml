@@ -1,0 +1,32 @@
+name: unreal-autoindex
+version: "2.1"
+requires_hermes: ">=1.0.0"
+description: >-
+  Makes Unreal project questions work without manual setup. Carries the Unreal search server and
+  indexer (from UE5_Local_LLM_Agent, MIT) in ue/ and registers them with Hermes' own Python via
+  public config APIs. Detects every installed Unreal Engine and builds per-engine search indexes,
+  fixes unreal-rag calls, and uses 2-stage workspace-aware detection so casual chats in Unreal
+  folders never trigger indexing and non-Unreal folders never fall back to global projects.
+provides_hooks:
+  - pre_llm_call
+  - pre_tool_call
+  - transform_tool_result
+provides_tools:
+  - unreal_project_index
+config_schema:
+  admin_discord_ids:
+    type: list
+    default: []
+    description: "Discord user IDs allowed to trigger Unreal background indexing."
+  project_roots:
+    type: list
+    default: []
+    description: "Additional folders to scan for Unreal .uproject directories."
+  engine_roots:
+    type: list
+    default: []
+    description: "Additional Unreal Engine installation folders."
+  index_root:
+    type: string
+    default: ""
+    description: "Optional custom directory for generated Unreal search indexes."

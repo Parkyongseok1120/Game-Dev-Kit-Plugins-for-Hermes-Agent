@@ -1,0 +1,658 @@
+"""F. Plans in a fixed form, checked against the repository before any code changes.
+
+    python -m devkit plan new [<task ID or title>]   a plan form in the state folder (criteria from the task sheet)
+    python -m devkit plan check <label|file>          the checks below; exit 1 when something must be fixed
+    python -m devkit plan use <label|file>            check, then make it the plan in progress
+    python -m devkit plan show | list | clear
+    python -m devkit plan done <S1> ...               mark steps done by hand (a step is also done when all its
+                                                      files changed since the plan started)
+
+What `check` looks at: the eight sections; every step names files, a change, a check and the criteria it meets;
+the files exist or are marked (새 파일); identifiers in backticks exist in the code or are marked (새로 만듦) or
+(외부); quotes in section 2 are on the lines they cite; every criterion has a step with a check; two options or
+more and a reason for the choice; at most `plan_step_files_max` files a step (a warning); files the history and the
+includes tie to the plan's files but the plan never mentions (listed, not an error); an empty section 8 (a question).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+from pathlib import Path
+
+from . import anchor, config, gate
+from .cite import CITE_RE, check_cite
+from .gitio import find_repo, git, head, run_git, state_dir, tracked
+from .msg import lang, t
+from .util import Fail, decode, say, short
+
+SECTIONS = 8
+FIELD = re.compile(r"^\s*[-*]\s*(파일|files?|바꾸는\s*것|change|확인|check|충족하는\s*기준|meets|criteria)\s*:\s*(.*)$", re.I)
+FIELD_KEY = {"파일": "files", "file": "files", "files": "files", "바꾸는것": "change", "change": "change",
+             "확인": "check", "check": "check", "충족하는기준": "meets", "meets": "meets", "criteria": "meets"}
+STEP = re.compile(r"^###\s*(S\d+)\b[.:)]?\s*(.*)$", re.I)
+CRIT = re.compile(r"^\s*(?:[-*]\s*)?(C\d+)\s*[.:)]\s*(.+)$")
+OPTION = re.compile(r"^###\s*(?:방안|option)\s*(\S+?)[.:)]?\s*(.*)$", re.I)
+NEW_FILE = re.compile(r"\((?:새\s*파일|new\s*file)\)", re.I)
+NEW_NAME = re.compile(r"^\s*\((?:새로\s*만듦|새로\s*만든다|new)\)", re.I)
+OUTSIDE = re.compile(r"^\s*\((?:외부|engine|external|library)\)", re.I)
+IDENT = re.compile(r"^[A-Za-z_~][\w]*(?:(?:::|\.|->)[A-Za-z_~]\w*)*(?:\(\))?$")
+PLACEHOLDERS = ("<한두 문장>", "<완료 기준>", "<이름>", "<고른 방안과 이유>", "<제목>", "<경로, 새 파일이면 뒤에 (새 파일)>",
+                "<명령이나 테스트>", "<사실 한 줄과 근거>", "<one or two sentences>", "<criterion>", "<name>",
+                "<the option chosen and why>", "<title>", "<path; (new file) after a new one>", "<command or test>",
+                "<a fact and its source>")
+SOURCE_GLOBS = ("*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hh", "*.hpp", "*.hxx", "*.inl", "*.m", "*.mm", "*.cs", "*.py",
+                "*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.java", "*.kt", "*.kts", "*.scala", "*.go", "*.rs",
+                "*.gd", "*.swift", "*.rb", "*.php", "*.lua", "*.dart", "*.vue", "*.svelte", "*.usf", "*.ush", "*.hlsl",
+                "*.glsl", "*.shader", "*.ps1", "*.sh", "*.ini", "*.json", "*.yaml", "*.yml", "*.toml", "*.uproject",
+                "*.uplugin", "*.Build.cs", "*.tscn", "*.tres", "*.godot")
+
+
+def plans_dir(repo: Path, make: bool = False) -> Path:
+    return state_dir(repo, make=make) / "plans"
+
+
+# ------------------------------------------------------------------ the form
+def template(title: str, criteria: list) -> str:
+    ko = lang() != "en"
+    crit = "\n".join("- C%d. %s" % (i, c) for i, c in enumerate(criteria, 1)) or ("- C1. <완료 기준>" if ko else "- C1. <criterion>")
+    if ko:
+        return """# 계획: {title}
+
+## 1. 목표와 완료 기준
+목표: <한두 문장>
+{crit}
+
+## 2. 지금 구조
+repo_map, code_impact에서 가져온 사실. 한 줄에 하나, 근거는 `파일:줄 >> 그 줄의 내용`으로 적는다.
+- <사실 한 줄과 근거>
+
+## 3. 방안
+### 방안 A. <이름>
+- 바꾸는 것:
+- 장점:
+- 단점:
+- 위험:
+
+### 방안 B. <이름>
+- 바꾸는 것:
+- 장점:
+- 단점:
+- 위험:
+
+## 4. 선택과 이유
+<고른 방안과 이유>
+
+## 5. 단계
+### S1. <제목>
+- 파일: <경로, 새 파일이면 뒤에 (새 파일)>
+- 바꾸는 것:
+- 확인: <명령이나 테스트>
+- 충족하는 기준: C1
+
+## 6. 건드리지 않는 것
+-
+
+## 7. 깨질 수 있는 것과 확인 방법
+-
+
+## 8. 모르는 것, 물어볼 것
+-
+""".format(title=title, crit=crit)
+    return """# Plan: {title}
+
+## 1. Goal and completion criteria
+Goal: <one or two sentences>
+{crit}
+
+## 2. Current structure
+Facts from repo_map and code_impact, one a line, each with its source as `file:line >> that line`.
+- <a fact and its source>
+
+## 3. Options
+### Option A. <name>
+- Change:
+- Pros:
+- Cons:
+- Risks:
+
+### Option B. <name>
+- Change:
+- Pros:
+- Cons:
+- Risks:
+
+## 4. Choice and reason
+<the option chosen and why>
+
+## 5. Steps
+### S1. <title>
+- Files: <path; (new file) after a new one>
+- Change:
+- Check: <command or test>
+- Meets: C1
+
+## 6. Not touched
+-
+
+## 7. What could break and how to check
+-
+
+## 8. Unknowns, questions
+-
+""".format(title=title, crit=crit)
+
+
+def _criterion(c: dict) -> str:
+    text = c["text"].rstrip()
+    if c.get("details"):
+        text = text.rstrip(":") + ": " + "; ".join(d.strip() for d in c["details"])
+    return text
+
+
+def _label_for(text: str) -> str:
+    label = re.sub(r"[^\w.-]+", "-", text.strip())[:40].strip("-") or "plan"
+    return label
+
+
+def new(repo: Path, cfg: dict, what: str | None) -> Path:
+    task = anchor.load_task(repo)
+    title, criteria, label = what or "", [], None
+    if what:
+        from .tasktext import find_task_text
+        found = find_task_text(repo, what, None)
+        if found and anchor.is_task_heading(found, what):
+            title = "%s %s" % (what, found["title"] or "")
+            criteria = [_criterion(c) for c in found["criteria"]]
+            label = what
+    elif task and task.get("status") == "active":
+        from .tasktext import find_task_text
+        found = find_task_text(repo, task["id"], task.get("sheet_file"))
+        title = "%s %s" % (task["id"], task.get("title") or "")
+        criteria = [_criterion(c) for c in found["criteria"]] if found else list(task.get("criteria") or [])
+        label = task["id"]
+    if not title:
+        raise Fail(t("plan.need"))
+    d = plans_dir(repo, make=True)
+    d.mkdir(parents=True, exist_ok=True)
+    base = _label_for(label or title)
+    path = d / (base + ".plan.md")
+    n = 2
+    while path.exists():
+        path = d / ("%s-%d.plan.md" % (base, n))
+        n += 1
+    path.write_text(template(title.strip(), criteria), encoding="utf-8")
+    return path
+
+
+# ------------------------------------------------------------------ reading a plan
+def locate(repo: Path, given: str) -> Path:
+    p = Path(os.path.expanduser(given))
+    for cand in (p, Path.cwd() / p, repo / p, plans_dir(repo) / given, plans_dir(repo) / (given + ".plan.md")):
+        if cand.is_file():
+            return cand.resolve()
+    raise Fail(t("plan.nofile", given, plans_dir(repo)))
+
+
+def parse(text: str) -> dict:
+    lines = text.splitlines()
+    sections: dict = {}
+    order = []
+    cur = None
+    for no, line in enumerate(lines, 1):
+        m = re.match(r"^##\s*(\d+)\s*[.)]?\s*(.*)$", line)
+        if m and not line.startswith("###"):
+            cur = int(m.group(1))
+            order.append(cur)
+            sections[cur] = {"title": m.group(2).strip(), "line": no, "rows": []}
+            continue
+        if cur is not None:
+            sections[cur]["rows"].append((no, line))
+    title = next((re.sub(r"^#\s*(?:계획|plan)\s*:\s*", "", x, flags=re.I).strip() for x in lines if re.match(r"^#\s", x)), "")
+    criteria = []
+    for no, line in sections.get(1, {}).get("rows", []):
+        m = CRIT.match(line)
+        if m:
+            criteria.append({"id": m.group(1).upper(), "text": m.group(2).strip(), "line": no})
+    steps = []
+    field = None
+    for no, line in sections.get(5, {}).get("rows", []):
+        m = STEP.match(line)
+        if m:
+            steps.append({"id": m.group(1).upper(), "title": m.group(2).strip(), "line": no,
+                          "files": "", "change": "", "check": "", "meets": "", "file_lines": []})
+            field = None
+            continue
+        if not steps:
+            continue
+        f = FIELD.match(line)
+        if f:
+            field = FIELD_KEY.get(re.sub(r"\s+", "", f.group(1).lower()), None)
+            if field:
+                steps[-1][field] = f.group(2).strip()
+                if field == "files":
+                    steps[-1]["file_lines"].append(no)
+            continue
+        if field and re.match(r"^\s{2,}\S|^\s*[-*]\s", line) and line.strip():
+            steps[-1][field] = (steps[-1][field] + ", " + re.sub(r"^\s*[-*]\s*", "", line).strip()).strip(", ")
+            if field == "files":
+                steps[-1]["file_lines"].append(no)
+        elif line.strip() and not line.startswith("#"):
+            field = None
+    options = []
+    for no, line in sections.get(3, {}).get("rows", []):
+        m = OPTION.match(line)
+        if m:
+            options.append({"name": m.group(1), "title": m.group(2).strip(), "line": no, "body": []})
+        elif options and line.strip():
+            options[-1]["body"].append(line.strip())
+    return {"title": title, "sections": sections, "order": order, "criteria": criteria, "steps": steps, "options": options,
+            "lines": lines}
+
+
+def _body(section: dict | None) -> str:
+    if not section:
+        return ""
+    return "\n".join(line for _, line in section["rows"]).strip()
+
+
+def _filled(text: str) -> bool:
+    """Something written beyond dashes, field names and the form's placeholders."""
+    rest = text
+    for ph in PLACEHOLDERS:
+        rest = rest.replace(ph, "")
+    rest = re.sub(r"(?m)^\s*[-*]\s*[^:\n]{1,12}:\s*$", "", rest)
+    rest = re.sub(r"(?m)^\s*[-*]\s*$", "", rest)
+    return bool(re.search(r"\w", rest))
+
+
+def split_files(value: str) -> list:
+    """-> [(path, marked new)] from a `파일:` value: comma separated, backticks optional."""
+    out = []
+    for ph in PLACEHOLDERS:
+        value = (value or "").replace(ph, "")
+    for part in re.split(r",|;|\s{2,}", value or ""):
+        is_new = bool(NEW_FILE.search(part))
+        path = NEW_FILE.sub("", part).strip().strip("`'\" ").replace("\\", "/")
+        path = re.sub(r"\s*\(.*?\)\s*$", "", path).strip()
+        if path and path not in ("-", "—", "없음", "none") and not path.startswith("<"):
+            out.append((path, is_new))
+    return out
+
+
+def _find_path(repo: Path, files: list, path: str) -> tuple:
+    """-> (found path or None, why). Accepts a unique tail of a tracked path."""
+    path = path.lstrip("./")
+    if path in files or (repo / path).exists():
+        return path, ""
+    tails = [f for f in files if f.endswith("/" + path)]
+    if len(tails) == 1:
+        return tails[0], ""
+    if tails:
+        return None, t("plan.p.ambiguous", path, ", ".join(sorted(tails)[:3]))
+    return None, t("plan.p.nofile", path)
+
+
+def _words_in_code(repo: Path, words: list) -> set:
+    found = set()
+    for i in range(0, len(words), 60):
+        args = []
+        for w in words[i:i + 60]:
+            args += ["-e", w]
+        cp = run_git(repo, "grep", "-o", "-h", "-w", "-I", "-F", "--untracked", *args, "--", *SOURCE_GLOBS)
+        found |= set(cp.stdout.decode("utf-8", "replace").split())
+    return found
+
+
+# ------------------------------------------------------------------ checking
+def check(repo: Path, cfg: dict, path: Path) -> dict:
+    text = decode(path.read_bytes())
+    p = parse(text)
+    rows, problems, warnings, notes = [], [], [], []
+
+    def row(item, ok, detail):
+        rows.append((item, t("plan.ok") if ok else t("plan.bad"), detail))
+
+    # form
+    missing = [n for n in range(1, SECTIONS + 1) if n not in p["sections"]]
+    out_of_order = p["order"] != sorted(p["order"])
+    if missing or out_of_order:
+        problems.append(t("plan.p.sections", ", ".join("%d" % n for n in missing) or "-"))
+    row(t("plan.i.form"), not missing and not out_of_order, t("plan.d.form", len(p["sections"])))
+    left = [ph for ph in PLACEHOLDERS if ph in text]
+    if left:
+        problems.append(t("plan.p.placeholder", ", ".join(left[:4])))
+
+    # criteria
+    crit_ids = [c["id"] for c in p["criteria"]]
+    task = anchor.load_task(repo)
+    sheet_n = None
+    if task and task.get("status") == "active" and re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(task["id"]), p["title"]):
+        sheet_n = len(task.get("criteria") or [])
+    else:
+        m = re.match(r"(\S+)", p["title"])
+        if m:
+            from .tasktext import find_task_text
+            found = find_task_text(repo, m.group(1), None)
+            if found and anchor.is_task_heading(found, m.group(1)):
+                sheet_n = len(found["criteria"])
+    if not crit_ids:
+        problems.append(t("plan.p.nocrit"))
+    elif sheet_n and len(crit_ids) < sheet_n:
+        problems.append(t("plan.p.fewcrit", sheet_n, len(crit_ids)))
+
+    # steps
+    steps = p["steps"]
+    if not steps:
+        problems.append(t("plan.p.nosteps"))
+    files = tracked(repo)
+    limit = int(cfg.get("plan_step_files_max") or 5)
+    step_files, bad_files = [], []
+    covered: dict = {c: [] for c in crit_ids}
+    for s in steps:
+        for key in ("files", "change", "check", "meets"):
+            if not _filled(s[key]):
+                problems.append(t("plan.p.field", s["id"], s["line"], t("plan.f." + key)))
+        listed = split_files(s["files"])
+        if len(listed) > limit:
+            warnings.append(t("plan.w.many", s["id"], len(listed), limit))
+        for fp, is_new in listed:
+            found, why = _find_path(repo, files, fp)
+            if found and is_new:
+                warnings.append(t("plan.w.notnew", s["id"], found))
+            if found:
+                step_files.append((s["id"], found))
+            elif not is_new:
+                bad_files.append(t("plan.p.stepfile", s["id"], why))
+            else:
+                step_files.append((s["id"], fp))
+        for cid in re.findall(r"\bC\d+\b", s["meets"].upper()):
+            if cid in covered:
+                if _filled(s["check"]):
+                    covered[cid].append(s["id"])
+            else:
+                problems.append(t("plan.p.unknowncrit", s["id"], cid))
+    problems += bad_files
+    row(t("plan.i.files"), not bad_files, t("plan.d.files", len(step_files), len(bad_files)))
+    uncovered = [c for c, by in covered.items() if not by]
+    for c in uncovered:
+        problems.append(t("plan.p.uncovered", c))
+    row(t("plan.i.crit"), bool(crit_ids) and not uncovered, t("plan.d.crit", len(crit_ids), len(crit_ids) - len(uncovered)))
+
+    # identifiers in backticks
+    names, spots = [], {}
+    for n in (2, 3, 4, 5, 6, 7):
+        for no, line in p["sections"].get(n, {}).get("rows", []):
+            if FIELD.match(line) and FIELD.match(line).group(1).lower() in ("확인", "check"):
+                continue
+            for m in re.finditer(r"`([^`\n]+)`", line):
+                tok = m.group(1).strip()
+                after = line[m.end():]
+                if NEW_NAME.match(after) or OUTSIDE.match(after) or " " in tok or not IDENT.match(tok):
+                    continue
+                if "/" in tok or re.search(r"\.(?:h|hpp|cpp|cs|py|js|ts|go|rs|gd|java|kt|ini|json|md)$", tok, re.I):
+                    continue                              # a path: checked with the steps' files
+                for part in re.split(r"::|\.|->", tok.replace("()", "")):
+                    if len(part) >= 3 and part not in spots:
+                        names.append(part)
+                        spots[part] = no
+    present = _words_in_code(repo, names) if names else set()
+    absent = [w for w in names if w not in present]
+    for w in absent:
+        problems.append(t("plan.p.ident", w, spots[w]))
+    row(t("plan.i.ident"), not absent, t("plan.d.ident", len(names), len(absent)))
+
+    # quotes in section 2
+    top = head(repo)
+    cites = []
+    for no, line in p["sections"].get(2, {}).get("rows", []):
+        for m in CITE_RE.finditer(line):
+            ok, why = check_cite(repo, {"old": None, "new": top}, m, {})
+            if not ok:
+                ok2, _ = check_cite(repo, {"old": None, "new": None}, m, {})
+                ok = ok or ok2
+            cites.append((no, ok, why))
+    bad_cites = [c for c in cites if not c[1]]
+    for no, _, why in bad_cites:
+        problems.append(t("plan.p.cite", no, why))
+    if not cites:
+        problems.append(t("plan.p.nocite"))
+    row(t("plan.i.cite"), bool(cites) and not bad_cites, t("plan.d.cite", len(cites), len(bad_cites)))
+
+    # options and the choice
+    real = [o for o in p["options"] if _filled("\n".join(o["body"])) and "<" not in o["title"]]
+    if len(real) < 2:
+        problems.append(t("plan.p.options", len(real)))
+    if not _filled(_body(p["sections"].get(4))):
+        problems.append(t("plan.p.reason"))
+    row(t("plan.i.options"), len(real) >= 2 and _filled(_body(p["sections"].get(4))), t("plan.d.options", len(real)))
+
+    # files tied to the plan's files that the plan never mentions
+    try:
+        from . import repomap
+        data = repomap.load(repo, cfg)
+        mentioned = text.replace("\\", "/")
+        members = {f for _, f in step_files if f in data["files"]}
+        related = {}
+        for f in sorted(members):
+            for other, n, c in repomap.partners(data["history"], f):
+                related.setdefault(other, t("plan.n.together", f, n, c))
+            stem = os.path.splitext(f)[0]
+            for other in data["files"]:
+                if other != f and os.path.splitext(other)[0].split("/")[-1] == stem.split("/")[-1] \
+                        and os.path.splitext(other)[1].lower() in (".h", ".hpp", ".cpp", ".cc", ".c", ".inl"):
+                    related.setdefault(other, t("plan.n.twin", f))
+        for other, why in repomap.related_tests(data, members):
+            related.setdefault(other, t("plan.n.test", why))
+        for other, why in sorted(related.items()):
+            if other not in mentioned and os.path.basename(other) not in mentioned:
+                notes.append("%s (%s)" % (other, why))
+    except Exception as exc:                          # the map is help, never a reason the check fails
+        notes.append(t("plan.n.nomap", exc))
+    if not _filled(_body(p["sections"].get(8))):
+        notes.insert(0, t("plan.n.unknowns"))
+    return {"path": str(path), "title": p["title"], "rows": rows, "problems": problems, "warnings": warnings,
+            "notes": notes[:20], "steps": [{"id": s["id"], "title": s["title"],
+                                             "files": [f for sid, f in step_files if sid == s["id"]]} for s in steps],
+            "untouched": [fp for fp, _ in split_files(", ".join(re.sub(r"^\s*[-*]\s*", "", x) for _, x in
+                                                                p["sections"].get(6, {}).get("rows", []) if x.strip()))
+                          if "/" in fp or "." in fp],
+            "text": text}
+
+
+def render(res: dict, label: str) -> str:
+    L = [t("plan.c.head", label, res["path"]), "", "| %s | %s | %s |" % (t("plan.c.item"), t("plan.c.result"), t("plan.c.detail")),
+         "|---|---|---|"]
+    for r in res["rows"]:
+        L.append("| " + " | ".join(r) + " |")
+    L.append("")
+    if res["warnings"]:
+        L.append(t("plan.c.warn", len(res["warnings"])))
+        L += ["- " + w for w in res["warnings"]]
+    if res["notes"]:
+        L.append(t("plan.c.notes"))
+        L += ["- " + n for n in res["notes"]]
+    if res["problems"]:
+        L.append(t("plan.c.fix", len(res["problems"])))
+        L += ["- " + p for p in res["problems"]]
+    else:
+        L.append(t("plan.c.pass"))
+    return "\n".join(L)
+
+
+# ------------------------------------------------------------------ the plan in progress
+def _active_path(repo: Path) -> Path:
+    return plans_dir(repo) / "active.json"
+
+
+def active(repo: Path) -> dict | None:
+    try:
+        return json.loads(_active_path(repo).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def use(repo: Path, cfg: dict, path: Path, label: str) -> dict:
+    res = check(repo, cfg, path)
+    if res["problems"]:
+        return res
+    task = anchor.load_task(repo)
+    files = sorted({f for s in res["steps"] for f in s["files"]})
+    data = {"label": label, "path": str(path), "title": res["title"], "steps": res["steps"], "files": files,
+            "untouched": res["untouched"], "start_commit": head(repo), "started": dt.datetime.now().isoformat(timespec="seconds"),
+            "task": task["id"] if task and task.get("status") == "active" else None, "done": []}
+    d = plans_dir(repo, make=True)
+    d.mkdir(parents=True, exist_ok=True)
+    _active_path(repo).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    if task and task.get("status") == "active":
+        task["plan"] = label
+        anchor.save_task(repo, task)
+    res["registered"] = True
+    return res
+
+
+def changed_since(repo: Path, start: str | None, extra=()) -> set:
+    out = set(extra)
+    if start:
+        out |= {x for x in git(repo, "diff", "--name-only", "-z", "--no-renames", start, check=False).split("\0") if x}
+    out |= {x for x in git(repo, "ls-files", "--others", "--exclude-standard", "-z", check=False).split("\0") if x}
+    return out
+
+
+def progress(repo: Path, plan: dict, extra=()) -> list:
+    """[(step, done)] — done by hand, or when every file of the step changed since the plan started."""
+    changed = changed_since(repo, plan.get("start_commit"), extra)
+    out = []
+    for s in plan["steps"]:
+        done = s["id"] in plan.get("done", []) or (bool(s["files"]) and all(f in changed for f in s["files"]))
+        out.append((s, done))
+    return out
+
+
+def remind_line(repo: Path, task: dict | None) -> str | None:
+    plan = active(repo)
+    if not plan:
+        return None
+    steps = progress(repo, plan)
+    done = sum(1 for _, d in steps if d)
+    nxt = next((s for s, d in steps if not d), None)
+    return t("plan.remind", plan["label"], done, len(steps),
+             ("%s. %s" % (nxt["id"], short(nxt["title"], 40))) if nxt else t("plan.alldone"))
+
+
+def status_info(repo: Path, task: dict | None) -> dict | None:
+    plan = active(repo)
+    if not plan:
+        return None
+    steps = progress(repo, plan)
+    return {"line": remind_line(repo, task), "label": plan["label"], "path": plan["path"],
+            "steps": [{"id": s["id"], "title": s["title"], "done": d, "files": s["files"]} for s, d in steps]}
+
+
+def gate_check(repo, cfg, *, files=None, target=None, task=None, **_):
+    """Files outside the plan, files the plan says it leaves alone, steps not done (commits being made only)."""
+    if target or not files:
+        return []
+    plan = active(Path(repo))
+    if not plan:
+        return []
+    if plan.get("task") and task and task.get("id") and plan["task"] != task["id"]:
+        return []
+    out = []
+    try:
+        text = Path(plan["path"]).read_text(encoding="utf-8", errors="replace").replace("\\", "/")
+    except OSError:
+        text = ""
+    inside = set(plan["files"])
+    paths = [f["path"] for f in files if f["kind"] in ("코드", "테스트", "설정", "빌드", "스크립트")]
+    outside = [p for p in paths if p not in inside and p not in text and os.path.basename(p) not in text]
+    if outside:
+        out.append(gate._finding("plan_files", "warn", outside[0], 0, "", t("plan.g.outside", plan["label"], len(outside),
+                                                                            ", ".join(outside[:5])),
+                                 t("plan.g.outside.fix"), "outside"))
+    untouched = [f["path"] for f in files
+                 if any(f["path"] == u or f["path"].endswith("/" + u.lstrip("./")) for u in plan.get("untouched", []))]
+    if untouched:
+        out.append(gate._finding("plan_files", "warn", untouched[0], 0, "", t("plan.g.untouched", ", ".join(untouched[:5])),
+                                 t("plan.g.untouched.fix"), "untouched"))
+    steps = progress(Path(repo), plan, extra=[f["path"] for f in files])
+    left = [s["id"] for s, d in steps if not d]
+    if left:
+        out.append(gate._finding("plan_steps", "warn", "", 0, "", t("plan.g.steps", plan["label"], len(left), len(steps),
+                                                                   ", ".join(left[:8])),
+                                 t("plan.g.steps.fix"), "steps"))
+    return out
+
+
+gate_check.ITEM = "plan_files"
+gate.register_check(gate_check)
+
+
+# ------------------------------------------------------------------ command line
+def add_parser(sub) -> None:
+    p = sub.add_parser("plan", help="plans in a fixed form, checked against the repository (F)")
+    p.add_argument("action", choices=("new", "check", "use", "show", "list", "clear", "done"))
+    p.add_argument("what", nargs="*", help="new: a task ID or a title; check, use: a label or a file; done: step IDs")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--json", action="store_true")
+
+
+def run(args) -> int:
+    repo = find_repo(args.repo)
+    cfg = config.load(repo)
+    what = " ".join(args.what).strip()
+    if args.action == "new":
+        path = new(repo, cfg, what or None)
+        say(t("plan.made", path))
+        return 0
+    if args.action in ("check", "use"):
+        if not what:
+            plan = active(repo)
+            if not plan:
+                raise Fail(t("plan.need.file"))
+            what = plan["path"]
+        path = locate(repo, what)
+        label = path.name[:-len(".plan.md")] if path.name.endswith(".plan.md") else path.stem
+        res = use(repo, cfg, path, label) if args.action == "use" else check(repo, cfg, path)
+        if args.json:
+            say(json.dumps({k: v for k, v in res.items() if k != "text"}, ensure_ascii=False, indent=1))
+        else:
+            say(render(res, label))
+            if res.get("registered"):
+                say(t("plan.used", label))
+            elif args.action == "use":
+                say(t("plan.notused"))
+        return 1 if res["problems"] else 0
+    if args.action == "list":
+        d = plans_dir(repo)
+        names = sorted(d.glob("*.plan.md")) if d.is_dir() else []
+        cur = (active(repo) or {}).get("path")
+        for pth in names:
+            say("%s %s" % ("*" if str(pth) == cur else " ", pth))
+        if not names:
+            say(t("plan.none"))
+        return 0
+    if args.action == "clear":
+        try:
+            _active_path(repo).unlink()
+            say(t("plan.cleared"))
+        except OSError:
+            say(t("plan.noactive"))
+        return 0
+    plan = active(repo)
+    if not plan:
+        say(t("plan.noactive"))
+        return 0 if args.action == "show" else 1
+    if args.action == "done":
+        ids = [w.upper() for w in args.what]
+        known = {s["id"] for s in plan["steps"]}
+        bad = [i for i in ids if i not in known]
+        if bad:
+            raise Fail(t("plan.badstep", ", ".join(bad), ", ".join(sorted(known))))
+        plan["done"] = sorted(set(plan.get("done", [])) | set(ids))
+        _active_path(repo).write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
+    say(t("plan.show.head", plan["label"], plan["path"], (plan.get("start_commit") or "")[:10]))
+    for s, d in progress(repo, plan):
+        say("  [%s] %s. %s  (%s)" % ("x" if d else " ", s["id"], s["title"], ", ".join(s["files"]) or "-"))
+    return 0

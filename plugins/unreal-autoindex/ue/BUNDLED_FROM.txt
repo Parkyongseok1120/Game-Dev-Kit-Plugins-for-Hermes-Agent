@@ -1,0 +1,1 @@
+Copied from UE5_Local_LLM_Agent (MIT, see LICENSE) by bundle_ue.py: search server and index build code only. Indexes are built on each PC from its own Unreal Engine install (EPIC_NOTICE.md).

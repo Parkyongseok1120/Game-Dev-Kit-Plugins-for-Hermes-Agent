@@ -1,0 +1,18 @@
+# Build artifacts (published via GitHub Releases, not tracked in git)
+*.exe
+*.zip
+SHA256SUMS.txt
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.tmp
+.pytest_cache/
+
+# Machine-specific personal settings (keep ue/config/vscode_unreal/settings.json)
+plugins/unreal-autoindex/settings.json
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini

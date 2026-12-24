@@ -1,0 +1,54 @@
+{
+  "description": "Mode-specific retrieval layer priorities (weights are rerank bonuses)",
+  "layers": {
+    "exact_symbol": { "sources": ["unreal_symbol"], "bonus": 8.0 },
+    "fts_bm25": { "sources": ["*"], "bonus": 0.0 },
+    "module_graph": { "sources": ["module_graph"], "bonus": 6.0 },
+    "code_semantic": { "sources": ["unreal_source", "unreal_project_text"], "bonus": 3.0 },
+    "asset_metadata": { "sources": ["unreal_blueprint_metadata", "unreal_material_metadata", "unreal_animation_metadata", "unreal_skeletal_mesh_metadata", "unreal_anim_blueprint_metadata", "unreal_anim_montage_metadata", "unreal_sequencer_metadata"], "bonus": 5.0 },
+    "design_semantic": { "sources": ["project_guideline", "game_design_doc"], "bonus": 2.0 },
+    "build_log": { "sources": ["build_log"], "bonus": 7.0 },
+    "playbook": { "sources": ["project_guideline"], "bonus": 4.0 }
+  },
+  "profiles": {
+    "compile_fix": {
+      "layer_order": ["build_log", "code_semantic", "exact_symbol", "module_graph", "fts_bm25", "playbook"]
+    },
+    "api_lookup": {
+      "layer_order": ["exact_symbol", "module_graph", "fts_bm25", "code_semantic"]
+    },
+    "agent_edit": {
+      "layer_order": ["code_semantic", "asset_metadata", "exact_symbol", "module_graph", "playbook", "design_semantic"]
+    },
+    "codegen": {
+      "layer_order": ["exact_symbol", "module_graph", "code_semantic", "build_log", "playbook"]
+    },
+    "shader": {
+      "layer_order": ["playbook", "code_semantic", "exact_symbol", "module_graph", "build_log"]
+    },
+    "material_analysis": {
+      "layer_order": ["asset_metadata", "playbook", "code_semantic", "exact_symbol"]
+    },
+    "material_porting": {
+      "layer_order": ["playbook", "code_semantic", "asset_metadata", "exact_symbol", "module_graph"]
+    },
+    "blueprint_analysis": {
+      "layer_order": ["asset_metadata", "playbook", "code_semantic", "exact_symbol"]
+    },
+    "blueprint_verification": {
+      "layer_order": ["asset_metadata", "playbook", "build_log", "code_semantic", "exact_symbol"]
+    },
+    "review": {
+      "layer_order": ["code_semantic", "asset_metadata", "design_semantic", "exact_symbol", "module_graph", "build_log", "playbook"]
+    },
+    "module_fix": {
+      "layer_order": ["build_log", "module_graph", "code_semantic", "exact_symbol", "playbook"]
+    },
+    "reflection_fix": {
+      "layer_order": ["build_log", "code_semantic", "playbook", "exact_symbol", "module_graph"]
+    },
+    "planning": {
+      "layer_order": ["design_semantic", "asset_metadata", "code_semantic", "playbook"]
+    }
+  }
+}

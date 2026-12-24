@@ -1,0 +1,112 @@
+# Hermes Game Dev-Kit Plugins
+
+[English README](README.md)
+
+[Hermes Agent](https://github.com/NousResearch/hermes-agent)에서 일반 소프트웨어 및 게임(언리얼 포함) 개발 작업을 안정적으로 돌리기 위한 플러그인 4종·스킬 3종 번들입니다. 로컬 30B급 모델(`Muse-Glimmer-1.5-30B`, `Qwen` 등)로 코딩할 때 자주 생기는 생략 덮어쓰기·게임 에셋 손상·긴 빌드 로그 폭주를 스크립트로 보완합니다.
+
+Hermes 코어가 이미 제공하는 기능(파일 체크포인트 `/rollback`·`/undo`, 위험 터미널 명령 승인, `.py`/`.json`/`.yaml`/`.toml`/LSP 기본 린트)과는 겹치지 않게 설계했고, 언리얼을 쓰지 않는 경우 `calculator`, `fresh-facts`, `dev-kit`만 골라 설치할 수 있습니다.
+
+---
+
+## 포함된 플러그인
+
+| 플러그인 | 역할 | 지원 환경 |
+|---|---|---|
+| **`dev-kit`** (`0.3.0`) | 커밋 전 게이트, **`write_file` 생략·잘림 및 게임 에셋(`.uasset`/`.umap`/`.prefab`/`.meta`/`*.generated.h`) 보호 가드**, **게임 개발용 초경량 구문 검사(`quicklint`: `.uproject`/`.uplugin`, C++/C#/GDScript 괄호·`UPROPERTY` 매크로, `.ps1`)**, **긴 터미널 출력 8K 압축 + C++/UBT/MSVC/C# 컴파일 에러 요약 + API 환각·반복 에러 힌트**, **언리얼 크래시·로그 핵심 추출(`ue_log_tail` / `/dev crash`)**, **세션 인계 노트(`/dev handoff`)**, 언리얼 엔진 경로 자동 탐색, OS 로케일 자동 언어 선택, 과제 고정, `repo_map`, `code_impact`, `plan_check` + 스킬 3종(`bug-verdict`, `dev-plan`, `plan-preview`) | Windows, macOS, Linux |
+| **`calculator`** (`1.0`) | 오프라인 공학용 계산기 도구(삼각함수 도/라디안, 로그, 복소수, 통계, 공학 표기). 로컬 모델의 암산 실수 방지. | Windows, macOS, Linux |
+| **`fresh-facts`** (`1.0`) | 매 턴 오늘 날짜·웹 검색 우선·계산/수식 포맷 리마인더 주입. 첨부 문서 본문은 제외해 무관한 오발동을 막습니다. | Windows, macOS, Linux |
+| **`unreal-autoindex`** (`2.1`) | 언리얼 프로젝트 자동 감지·다중 엔진(예: UE 5.3 / UE 5.8)별 독립 인덱싱·`unreal-rag` 인자 보정. Hermes 프로젝트 폴더(`session_cwd`)를 2단계로 확인해 언리얼 폴더 안에서 잡담해도 인덱싱이 튀지 않고, 비-언리얼 폴더에서는 전역 프로젝트로 폴백하지 않습니다. | Windows(전체 모드) / 전 OS(lite 모드) |
+
+4개 플러그인 모두 `hermes plugins validate` 경고 0건을 충족하며, `dev-kit`과 `unreal-autoindex`는 `config_schema`를 선언해 Hermes Desktop 설정 화면에서 직접 옵션을 바꿀 수 있습니다.
+
+---
+
+## 빠른 설치
+
+### Windows — PowerShell 한 줄 설치 (권장, SmartScreen 경고 없음)
+```powershell
+irm https://raw.githubusercontent.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/main/install.ps1 | iex
+```
+실행하면 짧은 인트로(약 6초, 클릭하거나 아무 키나 누르면 건너뜀) 뒤에 설치 화면이 열립니다. 플러그인마다 새로 설치인지 업데이트인지 보여 주고, 설치 단계와 결과, 사용 예시까지 한 창에서 안내합니다. 인트로 없이 열려면 `-NoIntro`를 붙입니다. 화면 언어는 Windows 언어를 따르며(한국어가 아니면 영어) 창 위쪽 버튼이나 `-Lang ko`, `-Lang en`으로 바꿀 수 있습니다. 한 줄 설치에서는 먼저 `$env:HERMES_PLUGINS_LANG="en"`을 실행합니다. Windows에서 애니메이션 효과를 꺼 두었다면 인트로는 나오지 않습니다.
+
+언리얼을 제외하고 CLI로 바로 설치하려면:
+```powershell
+$env:HERMES_PLUGINS_SELECT="calculator,fresh-facts,dev-kit"; irm https://raw.githubusercontent.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/main/install.ps1 | iex
+```
+오프라인 실행 파일이 필요하면 [GitHub Releases](https://github.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/releases)에서 `HermesPluginsSetup.exe`를 내려받아 실행합니다.
+
+### macOS / Linux
+```bash
+curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/main/install.sh | bash
+```
+기본값으로 `calculator`, `fresh-facts`, `dev-kit`을 설치합니다. (`unreal-autoindex`까지 포함하려면 `--plugins all`)
+
+### 저장소 클론 후 로컬 설치
+```powershell
+# Windows (설치 화면, 인트로를 빼려면 -NoIntro)
+powershell -ExecutionPolicy Bypass -File install.ps1
+
+# Windows (무인 CLI 설치)
+powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-facts,dev-kit -Checkpoints yes -Restart yes -Quiet
+
+# macOS / Linux
+./install.sh --plugins calculator,fresh-facts,dev-kit
+```
+
+---
+
+## `dev-kit` 주요 명령어 & 설정
+
+- `/dev` — 진행 중 과제, 마지막 빌드·테스트 검증, 현재 변경분 게이트 미리보기
+- `/dev handoff [메모]` — 브랜치·diff 요약·최근 실패 에러·메모를 저장해 다음 새 대화 첫 턴에 자동 전달 (`show` / `clear`)
+- `/dev crash [경로]` — 언리얼 `Saved/Logs`·`Saved/Crashes`에서 치명 오류·Assert·핵심 콜스택만 20~30줄로 추출
+- `/dev task <ID>` / `/dev done` — 진행 중 과제 지정 및 종료
+- `/dev gate [대상]` — 현재 변경·커밋·브랜치·`A..B` 검사
+- `/dev config <키> <값>` — 저장소별 동작 설정
+  - `gate`: `off | warn | block` (기본 `warn`)
+  - `edit_guard`: `off | warn | approve | block` (기본 `block` — `write_file` 생략·잘림 덮어쓰기 및 `.uasset`/`.umap`/`.prefab`/`.meta`/`*.generated.h` 보호)
+  - `output_trim`: `on | off` (기본 `on`, `output_trim_chars: 8000`, `output_trim_lines: 120` — C++/UBT/MSVC/C# 컴파일 에러 요약 포함)
+  - `quicklint`: `on | off` (기본 `on` — `.uproject`/`.uplugin`, C++/C#/GDScript 괄호·매크로, `.ps1` 검사)
+  - `lang`: `auto | ko | en` (기본 `auto` — OS 로케일 자동 감지)
+
+파일 되돌리기는 Hermes 내장 `checkpoints.enabled: true`의 `/rollback`·`/undo`·`/diff session`을 사용합니다.
+
+---
+
+## 안전 및 보존 원칙
+
+- **저장소 무오염:** `dev-kit`의 로그·인계 노트는 모두 `~/.dev-kit`에만 저장되며, 작업 중인 Git 저장소 안에는 파일을 쓰지 않습니다.
+- **읽기 전용 언리얼 MCP:** `unreal-autoindex`는 `ALLOW_WRITE=0`, `ALLOW_COMMANDS=0`, `ALLOW_UNREAL_BUILD=0`을 유지하고 언리얼 에디터를 실행하지 않으며, 사용자가 직접 구성한 `unreal-rag` 설정은 건드리지 않습니다.
+- **자동 백업:** 설치·제거 시 `config.yaml`, `SOUL.md`, 덮어쓴 플러그인·스킬을 `<HERMES_HOME>/backups/`에 먼저 백업합니다.
+
+---
+
+## 제거
+
+```powershell
+# Windows
+irm https://raw.githubusercontent.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/main/uninstall.ps1 | iex
+```
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Hermes-Game-Dev-Kit-Plugins/main/uninstall.sh | bash
+```
+제거해도 `~/.dev-kit` 기록과 `~/.evidence-first/indexes` 인덱스 파일은 지우지 않습니다.
+
+---
+
+## 테스트 및 오프라인 EXE 빌드
+
+```bash
+python -m unittest discover -s tests -v
+hermes plugins validate plugins/dev-kit
+hermes plugins validate plugins/unreal-autoindex
+```
+```powershell
+# 저장소 안의 plugins/·skills/로 오프라인 SFX EXE 빌드
+powershell -ExecutionPolicy Bypass -File build.ps1 -FromRepo
+```
+
+## 라이선스
+
+MIT License — [LICENSE](LICENSE). `plugins/unreal-autoindex/ue/`의 언리얼 검색·인덱싱 코드는 `UE5_Local_LLM_Agent`(MIT, [ue/LICENSE](plugins/unreal-autoindex/ue/LICENSE))를 포함합니다.

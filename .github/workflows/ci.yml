@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile-check all plugin Python files
+        shell: python
+        run: |
+          import pathlib, py_compile
+          for p in pathlib.Path("plugins").rglob("*.py"):
+              if "ue" in p.parts:
+                  continue
+              py_compile.compile(str(p), doraise=True)
+          print("py_compile OK")
+      - name: Run plugin test suite
+        run: python -m unittest discover -s tests -v
