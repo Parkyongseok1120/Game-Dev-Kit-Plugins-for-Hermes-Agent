@@ -107,8 +107,28 @@ def find_repo(start: str) -> Path:
     except FileNotFoundError:
         raise Fail("git 명령을 찾지 못했다. git을 설치하고 PATH에 넣는다.")
     if cp.returncode != 0:
-        raise Fail("git 저장소가 아니다: %s. 저장소 안에서 실행하거나 --repo로 알려 준다." % os.path.abspath(start))
+        raise Fail(norepo_message(start))
     return Path(cp.stdout.decode("utf-8", "replace").strip())
+
+
+def broken_git_dir(start: str):
+    """The .git folder git refuses to read, when one exists at `start` or above it (a repository with no HEAD, a
+    half-copied clone); None when there is simply no .git."""
+    here = Path(os.path.abspath(start))
+    for folder in (here, *here.parents):
+        dot = folder / ".git"
+        if dot.exists():
+            return dot
+    return None
+
+
+def norepo_message(start: str) -> str:
+    dot = broken_git_dir(start)
+    if dot is not None:
+        return ("git 저장소가 깨져 있다: %s (.git은 있지만 git이 읽지 못한다. HEAD나 objects가 없는 상태). 되돌릴 수단이 없으니 "
+                "이것을 먼저 사용자에게 알린다. 복구(원격에서 다시 clone하거나 .git을 되살리기) 전까지 dev-kit 도구는 모두 같은 이유로 "
+                "실패하므로 --repo를 바꿔 가며 다시 시도하지 않는다." % dot)
+    return "git 저장소가 아니다: %s. 저장소 안에서 실행하거나 --repo로 알려 준다." % os.path.abspath(start)
 
 
 def default_base(repo, given: str | None) -> tuple[str | None, str]:

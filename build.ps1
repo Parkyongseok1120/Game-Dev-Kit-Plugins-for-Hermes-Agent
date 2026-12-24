@@ -11,6 +11,7 @@ $ErrorActionPreference = "Stop"
 $Plugins = @("calculator", "fresh-facts", "unreal-autoindex")
 $Skills = [ordered]@{
     "bug-verdict"  = @("SKILL.md", "scripts\verdict_facts.py")
+    "code-review"  = @("SKILL.md", "scripts\review_facts.py")
     "dev-plan"     = @("SKILL.md", "scripts\dev_kit.py", "scripts\verify_plan_quotes.py")
     "plan-preview" = @("SKILL.md")
 }

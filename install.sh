@@ -101,7 +101,7 @@ done
 
 for p in "${SELECTED[@]}"; do
   if [[ "$p" == "dev-kit" ]]; then
-    for skill in bug-verdict dev-plan plan-preview; do
+    for skill in bug-verdict code-review dev-plan plan-preview; do
       if [[ -d "$SRC_SKILLS/$skill" ]]; then
         mkdir -p "$HERMES_HOME_ARG/skills/$skill"
         cp -R "$SRC_SKILLS/$skill/." "$HERMES_HOME_ARG/skills/$skill/"
@@ -112,9 +112,16 @@ for p in "${SELECTED[@]}"; do
     SOUL="$HERMES_HOME_ARG/SOUL.md"
     ADD_FILE="$SRC_SKILLS/bug-verdict/SOUL-addition.md"
     if [[ -f "$SOUL" && -f "$ADD_FILE" ]]; then
-      if ! grep -q "JUDGE WORK BY EVIDENCE, NOT BY REPORTS." "$SOUL"; then
+      ADD_LINE="$(cat "$ADD_FILE")"
+      if grep -qF -- "$ADD_LINE" "$SOUL"; then
+        :
+      elif grep -q "JUDGE WORK BY EVIDENCE, NOT BY REPORTS." "$SOUL"; then
         cp "$SOUL" "$BACKUP/SOUL.md"
-        printf "\n\n%s\n" "$(cat "$ADD_FILE")" >> "$SOUL"
+        grep -vF "JUDGE WORK BY EVIDENCE, NOT BY REPORTS." "$SOUL" > "$SOUL.tmp" && printf "\n%s\n" "$ADD_LINE" >> "$SOUL.tmp" && mv "$SOUL.tmp" "$SOUL"
+        echo "Updated the SOUL.md verdict rule to the new wording"
+      else
+        cp "$SOUL" "$BACKUP/SOUL.md"
+        printf "\n\n%s\n" "$ADD_LINE" >> "$SOUL"
         echo "Updated SOUL.md with evidence-based verdict rule"
       fi
     fi

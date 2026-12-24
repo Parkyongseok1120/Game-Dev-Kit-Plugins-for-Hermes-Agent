@@ -27,7 +27,7 @@ $script:Lang = $Lang
 function Tx([string]$ko, [string]$en) { if ($script:Lang -eq "en") { $en } else { $ko } }
 function Pick($pair) { if ($script:Lang -eq "en") { $pair[1] } else { $pair[0] } }
 
-$DevKitSkills   = @("bug-verdict", "dev-plan", "plan-preview")
+$DevKitSkills   = @("bug-verdict", "code-review", "dev-plan", "plan-preview")
 $SoulMarker     = "JUDGE WORK BY EVIDENCE, NOT BY REPORTS."
 
 if (-not $HermesHome) {

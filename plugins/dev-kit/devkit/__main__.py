@@ -31,7 +31,8 @@ if not __package__:
 from . import config, msg
 from .util import Fail, capture, say
 
-COMMANDS = ("gate", "anchor", "status", "verify", "repomap", "impact", "plan", "report", "handoff", "uecrash", "settings")
+COMMANDS = ("gate", "anchor", "status", "verify", "repomap", "impact", "refs", "plan", "report", "review", "handoff", "uecrash",
+            "settings")
 
 
 class _Exit(Exception):

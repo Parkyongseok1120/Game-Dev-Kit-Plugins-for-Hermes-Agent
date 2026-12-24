@@ -1,4 +1,4 @@
-"""Portable automated test suite for Hermes Game Dev-Kit Plugins (v0.3.0).
+"""Portable automated test suite for Hermes Game Dev-Kit Plugins (v0.4.0).
 
 Runs on Windows, macOS, and Linux using Python's standard library unittest.
 Tests:
@@ -404,6 +404,116 @@ class TestUnrealAutoindexAndFreshFacts(unittest.TestCase):
     def test_calculator_plugin_evaluates_expression(self):
         res = self.calc._handle({"expression": "sin(30)", "angle": "deg"})
         self.assertIn("0.5", res)
+
+
+class TestReviewTools(unittest.TestCase):
+    """symbol_refs / shared_state / review check (dev-kit 0.4.0)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp_home = tempfile.TemporaryDirectory()
+        os.environ["DEVKIT_HOME"] = cls._tmp_home.name
+        sys.path.insert(0, str(PLUGINS / "dev-kit"))
+        import devkit.config as config
+        import devkit.refs as refs
+        import devkit.review as review
+        cls.config, cls.refs, cls.review = config, refs, review
+        cls._td = tempfile.TemporaryDirectory()
+        cls.repo = Path(cls._td.name)
+        repo = cls.repo
+        _git(repo, "init", "-b", "main")
+        _git(repo, "config", "user.email", "test@example.com")
+        _git(repo, "config", "user.name", "Test")
+        (repo / "Source").mkdir()
+        (repo / "Source" / "Timer.h").write_text(
+            "class UCTimer {\npublic:\n    void Tick(float Dt);\n    void TickState(float Dt);\n    bool TryStart();\n"
+            "    float Remaining = 0.f;\n};\nclass UCOrbWidget {};\n", encoding="utf-8")
+        (repo / "Source" / "Timer.cpp").write_text(
+            "#include \"Timer.h\"\nvoid UCTimer::Tick(float Dt)\n{\n    Remaining -= Dt;\n    TickState(Dt);\n}\n"
+            "void UCTimer::TickState(float Dt)\n{\n    Remaining = FMath::Max(0.f, Remaining - Dt);\n    if (Remaining <= 0.f) return;\n}\n"
+            "bool UCTimer::TryStart() { return true; }\n", encoding="utf-8")
+        (repo / "Source" / "Controller.cpp").write_text(
+            "#include \"Timer.h\"\n/*\nvoid Make()\n{\n    Widget = CreateWidget<UCOrbWidget>(this);\n}\n*/\n"
+            "void Other() { /* nothing */ }\n", encoding="utf-8")
+        (repo / "Content").mkdir()
+        (repo / "Content" / "WBP_Orb.uasset").write_bytes(b"\x00\x01junk/Script/Game.COrbWidget\x00more")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "init")
+        cls.cfg = config.load(repo)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td.cleanup()
+        cls._tmp_home.cleanup()
+
+    def test_refs_filters_comments_and_searches_assets(self):
+        res = self.refs.symbol_refs(self.repo, self.cfg, "UCOrbWidget")
+        self.assertEqual(res["code"], [], "the use inside the block comment is not a use")
+        self.assertEqual(res["dropped"], 1)
+        self.assertIn("Content/WBP_Orb.uasset", res["assets"]["hits"], "Unreal assets store the class name without its U prefix")
+        self.assertFalse(res["none"])
+        text = self.refs.render_refs(res)
+        self.assertIn("1", text)
+        none = self.refs.symbol_refs(self.repo, self.cfg, "TryStart")
+        self.assertTrue(none["none"])
+        self.assertIn("참조 없음", self.refs.render_refs(none))
+        self.assertIsNotNone(self.refs.record(self.repo, "refs", "TryStart"), "the run is recorded for review check")
+
+    def test_refs_path_mode_reports_outside_uses(self):
+        res = self.refs.path_refs(self.repo, self.cfg, "Source/Timer.h")
+        outside = {p for p in res["outside"]}
+        self.assertIn("Source/Timer.cpp", outside)
+        self.assertIn("Content/WBP_Orb.uasset", res["assets"]["hits"])
+
+    def test_shared_state_finds_two_decrementing_functions(self):
+        res = self.refs.shared_state(self.repo, self.cfg, "Remaining")
+        kinds = {(g["func"].split("(")[0].split("::")[-1], k) for g in res["groups"] for k, _ in g["writes"]}
+        self.assertIn(("Tick", "decrease"), kinds)
+        self.assertIn(("TickState", "decrease"), kinds, "x = Max(0, x - dt) is a decrease, not a plain assignment")
+        self.assertTrue(any("감소" in n for n in res["notes"]), res["notes"])
+        decl = [g for g in res["groups"] if g["path"].endswith("Timer.h")]
+        self.assertTrue(decl and not decl[0]["writes"], "the declaration with an initializer is not a write")
+
+    def test_review_check_enforces_evidence_and_tool_records(self):
+        path = self.review.make(self.repo, self.cfg, None)
+        src = path.read_text(encoding="utf-8")
+        head = src[:src.index("## 0. 막힌 것")]
+        bad = head + ("## 0. 막힌 것\n\n## 1. 버그\n\n### B1. 한 줄 요약\n- 확신도: 확실\n- 입력: \n- 결과: \n"
+                      "- 증거: Source/Timer.cpp:4 >> Remaining += Dt;\n\n"
+                      "### B2. TryStart는 아무도 부르지 않는다\n- 확신도: 가능성 있음\n- 증거: Source/Timer.h:5 >> bool TryStart();\n\n"
+                      "## 2. 위험 (지금은 증상 없음)\n\n### R1. Make는 호출되지 않는다 [refs Make]\n- 증거: Source/Timer.h:5 >> bool TryStart();\n\n"
+                      "## 3. 정리 거리 (동작은 맞음)\n\n## 4. 확인 후 문제 아님\n\n## 5. 확인하지 못한 것\n\n## 6. 도구 기록\n")
+        bad_path = self.repo.parent / (path.stem + "-bad.md")
+        bad_path.write_text(bad, encoding="utf-8")
+        res = self.review.check(self.repo, self.cfg, bad_path)
+        joined = "\n".join(res["problems"])
+        for want in ("0절", "B1: 제목", "B1: 증거", "입력", "결과", "B2:", "부정 주장", "R1: [refs Make]"):
+            self.assertIn(want, joined, joined)
+        self.refs.symbol_refs(self.repo, self.cfg, "TryStart")      # now the tool was run
+        good = head + ("## 0. 막힌 것\n없음\n\n## 1. 버그\n\n### B1. 타이머가 한 틱에 두 번 줄어든다\n- 확신도: 확실\n"
+                       "- 입력: Tick이 TickState를 부르는 매 프레임\n- 결과: 남은 시간이 두 배 빨리 준다 → Dt만큼만 줄어야 한다\n"
+                       "- 증거: Source/Timer.cpp:4 >> Remaining -= Dt;\n  Source/Timer.cpp:9 >> Remaining = FMath::Max(0.f, Remaining - Dt);\n\n"
+                       "## 2. 위험 (지금은 증상 없음)\n\n### R1. TryStart는 호출하는 곳이 없다\n- 증거: Source/Timer.h:5 >> bool TryStart();\n  [refs TryStart]\n\n"
+                       "## 3. 정리 거리 (동작은 맞음)\n\n## 4. 확인 후 문제 아님\n\n## 5. 확인하지 못한 것\n없음\n\n## 6. 도구 기록\n")
+        good_path = self.repo.parent / (path.stem + "-good.md")
+        good_path.write_text(good, encoding="utf-8")
+        res = self.review.check(self.repo, self.cfg, good_path)
+        self.assertEqual(res["problems"], [], res["problems"])
+        self.assertEqual(res["bugs"]["확실"], 1)
+        edited = good.replace("sha1:", "sha1:0")
+        good_path.write_text(edited, encoding="utf-8")
+        res = self.review.check(self.repo, self.cfg, good_path)
+        self.assertTrue(any("사실 부분" in p for p in res["problems"]))
+
+    def test_broken_git_message_names_the_dot_git(self):
+        import devkit.gitio as gitio
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / ".git").mkdir()
+            msg = gitio.norepo_message(td)
+            self.assertIn("깨져", msg)
+            self.assertIn("--repo", msg)
+        with tempfile.TemporaryDirectory() as td:
+            self.assertIn("git 저장소가 아니다", gitio.norepo_message(td))
 
 
 if __name__ == "__main__":

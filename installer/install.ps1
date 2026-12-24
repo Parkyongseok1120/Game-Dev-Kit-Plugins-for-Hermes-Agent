@@ -31,7 +31,7 @@ if (-not $Plugins.Count -and $env:HERMES_PLUGINS_SELECT) {
 
 $PluginMeta = [ordered]@{
     "dev-kit" = @{
-        Version = "v0.3.0"
+        Version = "v0.4.0"
         Accent  = "#8B5CFF"
         Title   = @("개발 도우미", "Dev helper")
         Desc    = @("코드가 잘린 채 덮어써지거나 게임 에셋이 깨지는 걸 막고, 긴 빌드 에러를 핵심만 추려 줘요.", "Blocks truncated code and broken game assets, and sums up build errors.")
@@ -70,6 +70,7 @@ function Pick($pair) { if ($script:Lang -eq "en") { $pair[1] } else { $pair[0] }
 
 $DevKitSkills = [ordered]@{
     "bug-verdict"  = @("SKILL.md", "scripts\verdict_facts.py")
+    "code-review"  = @("SKILL.md", "scripts\review_facts.py")
     "dev-plan"     = @("SKILL.md", "scripts\dev_kit.py", "scripts\verify_plan_quotes.py")
     "plan-preview" = @("SKILL.md")
 }
@@ -301,13 +302,19 @@ $InstallEngine = {
                 $soulAddFile = Join-Path $srcSkillsRoot "bug-verdict\SOUL-addition.md"
                 if ((Test-Path $soul) -and (Test-Path $soulAddFile)) {
                     $text = [System.IO.File]::ReadAllText($soul, $utf8)
-                    if ($text.Contains($soulMarker)) {
+                    $add = [System.IO.File]::ReadAllText($soulAddFile, $utf8).Trim()
+                    if (-not $add.StartsWith($soulMarker)) { throw (Tx "SOUL.md 규칙 파일이 손상됐습니다." "The SOUL.md rule file is damaged.") }
+                    if ($text.Contains($add)) {
                         Emit-Log (Tx "SOUL    판정 규칙 이미 존재 (유지)" "SOUL    Review rule already present (kept)")
+                    } elseif ($text.Contains($soulMarker)) {
+                        Copy-Item $soul (Join-Path $backup "SOUL.md")
+                        $pattern = [regex]::Escape($soulMarker) + "[^\r\n]*"
+                        $new = (New-Object regex $pattern).Replace($text, $add.Replace('$', '$$$$'), 1)
+                        [System.IO.File]::WriteAllText($soul, $new, $utf8)
+                        Emit-Log (Tx "SOUL    판정 규칙을 새 내용으로 갱신" "SOUL    Review rule updated to the new wording")
                     } else {
                         Copy-Item $soul (Join-Path $backup "SOUL.md")
                         $nl = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
-                        $add = [System.IO.File]::ReadAllText($soulAddFile, $utf8).Trim()
-                        if (-not $add.StartsWith($soulMarker)) { throw (Tx "SOUL.md 규칙 파일이 손상됐습니다." "The SOUL.md rule file is damaged.") }
                         $new = $text.TrimEnd() + $nl + $nl + $add
                         if ($text.EndsWith("`n")) { $new = $new + $nl }
                         [System.IO.File]::WriteAllText($soul, $new, $utf8)

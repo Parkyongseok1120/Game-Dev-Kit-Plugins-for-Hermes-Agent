@@ -29,7 +29,7 @@ python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan new <과제 ID 또는 제�
 - `python`이 없으면 `python3`, Windows에서 둘 다 없으면 `py -3`으로 바꾼다.
 - `${HERMES_SKILL_DIR}`가 글자 그대로 보이면, 이 스킬을 불러올 때 받은 스킬 폴더 경로(이 파일이 있는 폴더)로 바꾼다.
 - 출력에 계획 파일 경로가 나온다. 과제 ID의 지시서를 찾으면 1절에 완료 기준 `C1, C2, ...`가 채워져 있다.
-- `오류:`로 시작하는 줄이 나오면 그 줄을 사용자에게 그대로 전하고 멈춘다. 단, "git 저장소가 아니다" 오류는 아래 "git 저장소가 아닌 경우"의 수동 대체로 넘어간다. 그 전에 `git rev-parse --is-inside-work-tree`와 `.git/HEAD` 존재 여부로 저장소 유효성을 먼저 확인한다 — `.git` 폴더가 있어도 HEAD가 없으면 모든 dev-kit 도구(`plan new`, `plan check`, `repo_map`, `code_impact`)가 같은 오류로 실패하므로, `--repo`를 바꿔가며 재시도하지 않는다.
+- `오류:`로 시작하는 줄이 나오면 그 줄을 사용자에게 그대로 전하고 멈춘다. 단, "git 저장소가 아니다" 또는 "git 저장소가 깨져 있다" 오류는 아래 "git 저장소가 아닌 경우"의 수동 대체로 넘어간다. 깨진 경우(.git은 있는데 HEAD가 없음)는 되돌릴 수단이 없는 상태이므로 계획보다 먼저 사용자에게 알린다. 그 전에 `git rev-parse --is-inside-work-tree`와 `.git/HEAD` 존재 여부로 저장소 유효성을 먼저 확인한다 — `.git` 폴더가 있어도 HEAD가 없으면 모든 dev-kit 도구(`plan new`, `plan check`, `repo_map`, `code_impact`)가 같은 오류로 실패하므로, `--repo`를 바꿔가며 재시도하지 않는다.
 
 ## 2단계. 사실 모으기
 

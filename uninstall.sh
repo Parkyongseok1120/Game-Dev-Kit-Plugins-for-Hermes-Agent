@@ -40,7 +40,7 @@ for p in "${SELECTED[@]}"; do
     echo "Removed plugin: $p"
   fi
   if [[ "$p" == "dev-kit" ]]; then
-    for skill in bug-verdict dev-plan plan-preview; do
+    for skill in bug-verdict code-review dev-plan plan-preview; do
       if [[ -d "$HERMES_HOME_ARG/skills/$skill" ]]; then
         mkdir -p "$BACKUP/skills"
         cp -R "$HERMES_HOME_ARG/skills/$skill" "$BACKUP/skills/$skill"

@@ -433,7 +433,7 @@ def _dev_status(params=None, task_id="", session_id="", **kwargs):
     try:
         folder = params.get("path") or _session_folder(task_id, session_id)
         if _repo_of(folder) is None:
-            return json.dumps({"ok": False, "error": t("dev.norepo", folder)}, ensure_ascii=False)
+            return json.dumps({"ok": False, "error": "[dev-kit] " + gitio.norepo_message(folder)}, ensure_ascii=False)
         with_gate = params.get("gate") is not False
         data, err = gate.run_budgeted(lambda: status.collect(folder, with_gate=with_gate), 60.0)
         if data is None:
@@ -487,6 +487,45 @@ CODE_IMPACT = {
         "required": ["target"],
     },
 }
+SYMBOL_REFS = {
+    "name": "symbol_refs",
+    "description": (
+        "Every place a name is referred to, so that 'unused', 'never called' and 'nothing references it' are checked, "
+        "not guessed: definitions, uses in code and in tests (comments and strings left out), files with the name in "
+        "their file name, and a byte search of engine assets and data files (.uasset/.umap, Unity .prefab/.asset, Godot "
+        ".tscn/.tres, json/ini/yaml). Give a folder or file instead to see what outside it uses the definitions inside "
+        "(before deleting a Legacy folder). Ends with a one-line conclusion. The result is recorded for review check. Read-only."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "target": {"type": "string", "description": "A symbol (Name, Class::Name) or a folder/file path inside the repository."},
+            "assets": {"type": "boolean", "description": "Also search asset and data files (default true; slower on big Content folders)."},
+            "limit": {"type": "integer", "description": "Most lines per group. Default 40."},
+            "repo": {"type": "string", "description": "A folder inside the repository. Omit for the session folder."},
+        },
+        "required": ["target"],
+    },
+}
+SHARED_STATE = {
+    "name": "shared_state",
+    "description": (
+        "Who reads and who writes one variable, function by function: a table of file/function, reads, writes by kind "
+        "(assign, increase, decrease, mutating call, by reference) with line numbers, and a note when two or more "
+        "functions do the same kind of write (a timer decremented in two places, a counter two systems both reset). "
+        "Call it for every member or global that more than one system touches before judging state-machine or timing "
+        "code. The result is recorded for review check. Read-only."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "The variable (Name or Class::Name)."},
+            "where": {"type": "string", "description": "A file or folder to limit the search. Omit for the whole repository."},
+            "repo": {"type": "string", "description": "A folder inside the repository. Omit for the session folder."},
+        },
+        "required": ["name"],
+    },
+}
 UE_LOG_TAIL = {
     "name": "ue_log_tail",
     "description": (
@@ -528,7 +567,7 @@ def _run_tool(name, params, task_id, session_id, work):
         folder = params.get("repo") or _session_folder(task_id, session_id)
         repo = _repo_of(folder)
         if repo is None:
-            return json.dumps({"ok": False, "error": t("dev.norepo", folder)}, ensure_ascii=False)
+            return json.dumps({"ok": False, "error": "[dev-kit] " + gitio.norepo_message(folder)}, ensure_ascii=False)
         text, err = gate.run_budgeted(lambda: work(repo, _m("config").load(repo), params), 90.0)
         if text is None:
             return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
@@ -576,7 +615,7 @@ def _plan_check(params=None, task_id="", session_id="", **kwargs):
         folder = params.get("repo") or _session_folder(task_id, session_id)
         repo = _repo_of(folder)
         if repo is None:
-            return json.dumps({"ok": False, "error": t("dev.norepo", folder)}, ensure_ascii=False)
+            return json.dumps({"ok": False, "error": "[dev-kit] " + gitio.norepo_message(folder)}, ensure_ascii=False)
         pl = _m("plan")
         cfg = _m("config").load(repo)
 
@@ -604,6 +643,24 @@ def _code_impact(params=None, task_id="", session_id="", **kwargs):
             raise _m("util").Fail("target")
         return imp.render(imp.impact(repo, cfg, str(p["target"])), int(p.get("limit") or 60))
     return _run_tool("code_impact", params, task_id, session_id, work)
+
+def _symbol_refs(params=None, task_id="", session_id="", **kwargs):
+    def work(repo, cfg, p):
+        r = _m("refs")
+        if not str(p.get("target") or "").strip():
+            raise _m("util").Fail("target")
+        return r.render_refs(r.refs(repo, cfg, str(p["target"]), assets=p.get("assets") is not False), int(p.get("limit") or 40))
+    return _run_tool("symbol_refs", params, task_id, session_id, work)
+
+
+def _shared_state(params=None, task_id="", session_id="", **kwargs):
+    def work(repo, cfg, p):
+        r = _m("refs")
+        if not str(p.get("name") or "").strip():
+            raise _m("util").Fail("name")
+        return r.render_state(r.shared_state(repo, cfg, str(p["name"]), p.get("where") or None))
+    return _run_tool("shared_state", params, task_id, session_id, work)
+
 
 
 # ------------------------------------------------------------------ /dev in the chat
@@ -639,7 +696,7 @@ def _dev_command(raw_args="", session_id="", **kwargs):
             argv = argv + ["--repo", folder]
         elif argv[0] not in NO_REPO_ARG and "--repo" not in argv:
             if _repo_of(folder) is None:
-                return t("dev.norepo", folder)
+                return "[dev-kit] " + gitio.norepo_message(folder)
             argv = argv + ["--repo", folder]
         box = {}
 
@@ -685,6 +742,8 @@ def register(ctx):
     for tool_name, schema, fn, what, emoji in (
             ("repo_map", REPO_MAP, _repo_map, "Structure of the repository: modules, dependencies, cycles, history (read-only).", "🗺️"),
             ("code_impact", CODE_IMPACT, _code_impact, "Places to look at before changing a symbol or file (read-only).", "🎯"),
+            ("symbol_refs", SYMBOL_REFS, _symbol_refs, "Every reference to a name, in code, tests, file names and assets; or what uses a folder (read-only).", "🔎"),
+            ("shared_state", SHARED_STATE, _shared_state, "Who reads and who writes one variable, function by function (read-only).", "🧭"),
             ("plan_check", PLAN_CHECK, _plan_check, "Check a plan in the dev-plan form against the repository (read-only).", "📋"),
             ("ue_log_tail", UE_LOG_TAIL, _ue_log_tail, "Compact extractor for Unreal Saved/Logs and Saved/Crashes (read-only).", "🪵")):
         try:
@@ -693,7 +752,7 @@ def register(ctx):
             _note_error("register " + tool_name, exc)
     try:
         ctx.register_command("dev", _dev_command, description="dev-kit: task, gate, verification, handoff, crash (/dev help)",
-                             args_hint="[status|task <ID>|done|handoff|crash|gate|config|help]")
+                             args_hint="[status|task <ID>|done|handoff|crash|refs|state|review|gate|config|help]")
     except Exception as exc:                           # older Hermes without chat commands: hooks and tool still work
         _note_error("register /dev", exc)
     try:
