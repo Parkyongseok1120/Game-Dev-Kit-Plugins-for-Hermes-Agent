@@ -6,7 +6,7 @@
 
 Hermes 코어가 이미 제공하는 기능(파일 체크포인트 `/rollback`·`/undo`, 위험 터미널 명령 승인, `.py`/`.json`/`.yaml`/`.toml`/LSP 기본 린트)과는 겹치지 않게 설계했고, 언리얼을 쓰지 않는 경우 `calculator`, `fresh-facts`, `dev-kit`만 골라 설치할 수 있습니다.
 
-**Windows 내려받기:** [설치 프로그램](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases/latest/download/HermesPluginsSetup.exe) · [제거 프로그램](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases/latest/download/HermesPluginsUninstall.exe) · [모든 버전](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases)
+**Windows 내려받기:** [설치 프로그램](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/releases/latest/download/HermesPluginsSetup.exe) · [제거 프로그램](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/releases/latest/download/HermesPluginsUninstall.exe) · [모든 버전](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/releases)
 
 ![설치 프로그램: 인트로, 플러그인 선택, 완료 화면](docs/images/installer-ko.png)
 
@@ -30,18 +30,18 @@ Hermes 코어가 이미 제공하는 기능(파일 체크포인트 `/rollback`·
 먼저 Hermes Agent를 설치하고 한 번 실행해 두세요.
 
 ### Windows — 설치 프로그램
-1. [HermesPluginsSetup.exe](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases/latest/download/HermesPluginsSetup.exe)를 내려받아 실행합니다. 필요한 파일이 모두 들어 있어 오프라인에서도 설치됩니다.
+1. [HermesPluginsSetup.exe](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/releases/latest/download/HermesPluginsSetup.exe)를 내려받아 실행합니다. 필요한 파일이 모두 들어 있어 오프라인에서도 설치됩니다.
 2. 설치할 플러그인을 고르고 **설치하기**를 누릅니다. 새로 설치인지 업데이트인지 플러그인마다 표시됩니다.
 
 코드 서명을 하지 않아 Windows SmartScreen 경고가 뜰 수 있습니다. **추가 정보 → 실행**을 누르거나 아래 한 줄 설치를 쓰세요. 파일이 원본인지는 릴리즈의 `SHA256SUMS.txt`와 비교해 확인할 수 있습니다.
 
 ### Windows — PowerShell 한 줄 설치
 ```powershell
-irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/install.ps1 | iex
 ```
 같은 설치 화면이 열리고, 최신 파일을 GitHub에서 받습니다. 화면 없이 원하는 플러그인만 설치하려면:
 ```powershell
-$env:HERMES_PLUGINS_SELECT="calculator,fresh-facts,dev-kit"; irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.ps1 | iex
+$env:HERMES_PLUGINS_SELECT="calculator,fresh-facts,dev-kit"; irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/install.ps1 | iex
 ```
 
 **언어:** 한국어 Windows에서는 한국어, 그 밖에는 영어로 열립니다. 창 위쪽 버튼으로 바꾸거나 `-Lang ko|en`, 한 줄 설치에서는 `$env:HERMES_PLUGINS_LANG="en"`으로 지정합니다.
@@ -50,11 +50,11 @@ $env:HERMES_PLUGINS_SELECT="calculator,fresh-facts,dev-kit"; irm https://raw.git
 
 ### macOS / Linux
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/install.sh | bash
 ```
 `calculator`, `fresh-facts`, `dev-kit`을 설치합니다. `unreal-autoindex`까지 넣으려면:
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.sh | bash -s -- --plugins all
+curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/install.sh | bash -s -- --plugins all
 ```
 
 ### 저장소 클론 후 로컬 설치
@@ -99,13 +99,13 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
 
 ## 제거
 
-Windows에서는 [HermesPluginsUninstall.exe](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases/latest/download/HermesPluginsUninstall.exe)를 실행하거나 한 줄 명령을 씁니다.
+Windows에서는 [HermesPluginsUninstall.exe](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/releases/latest/download/HermesPluginsUninstall.exe)를 실행하거나 한 줄 명령을 씁니다.
 ```powershell
-irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/uninstall.ps1 | iex
+irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/uninstall.ps1 | iex
 ```
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/uninstall.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/uninstall.sh | bash
 ```
 제거해도 `~/.dev-kit` 기록과 `~/.evidence-first/indexes` 인덱스 파일은 지우지 않습니다.
 

@@ -1,6 +1,6 @@
 ﻿# Hermes Game Dev-Kit Plugins Uninstaller (Windows)
 # Supports:
-#   1) One-liner: irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/uninstall.ps1 | iex
+#   1) One-liner: irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/uninstall.ps1 | iex
 #   2) Local: powershell -ExecutionPolicy Bypass -File uninstall.ps1 [-Plugins calculator,dev-kit] [-Restart yes|no] [-Quiet]
 param(
     [string]$HermesHome = "",

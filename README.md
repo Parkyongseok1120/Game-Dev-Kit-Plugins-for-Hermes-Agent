@@ -6,7 +6,7 @@ A practical plugin bundle for [Hermes Agent](https://github.com/NousResearch/her
 
 Every feature is intentionally **non-overlapping with Hermes core**: file rollback (`/rollback`·`/undo` via `checkpoints.enabled: true`), dangerous terminal command approval, and standard `.py`/`.json`/`.yaml`/`.toml`/`.js`/`.ts`/`.go`/`.rs` linting stay on Hermes's native engine while this bundle adds the missing game-dev and local-model guardrails.
 
-**Download for Windows:** [Installer](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases/latest/download/HermesPluginsSetup.exe) · [Uninstaller](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases/latest/download/HermesPluginsUninstall.exe) · [All releases](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases)
+**Download for Windows:** [Installer](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/releases/latest/download/HermesPluginsSetup.exe) · [Uninstaller](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/releases/latest/download/HermesPluginsUninstall.exe) · [All releases](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/releases)
 
 ![Installer: intro, plugin selection and finished screens](docs/images/installer-en.png)
 
@@ -28,18 +28,18 @@ Every feature is intentionally **non-overlapping with Hermes core**: file rollba
 Install Hermes Agent and run it once first.
 
 ### Windows: installer
-1. Download and run [HermesPluginsSetup.exe](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases/latest/download/HermesPluginsSetup.exe). Everything is included, so it works offline.
+1. Download and run [HermesPluginsSetup.exe](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/releases/latest/download/HermesPluginsSetup.exe). Everything is included, so it works offline.
 2. Pick the plugins you want and press **Install**. Each plugin shows whether it is new or an update.
 
 The installer is not code-signed, so Windows SmartScreen may warn you. Choose **More info → Run anyway**, or use the one-liner below. To check that the file is the original, compare it with `SHA256SUMS.txt` in the release.
 
 ### Windows: PowerShell one-liner
 ```powershell
-irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/install.ps1 | iex
 ```
 This opens the same installer and downloads the latest files from GitHub. To install chosen plugins without a window:
 ```powershell
-$env:HERMES_PLUGINS_SELECT="calculator,fresh-facts,dev-kit"; irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.ps1 | iex
+$env:HERMES_PLUGINS_SELECT="calculator,fresh-facts,dev-kit"; irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/install.ps1 | iex
 ```
 
 **Language:** Korean on Korean Windows, English everywhere else. Switch with the button in the title bar, `-Lang ko|en`, or `$env:HERMES_PLUGINS_LANG="en"` for the one-liner.
@@ -48,11 +48,11 @@ $env:HERMES_PLUGINS_SELECT="calculator,fresh-facts,dev-kit"; irm https://raw.git
 
 ### macOS / Linux
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/install.sh | bash
 ```
 Installs `calculator`, `fresh-facts` and `dev-kit`. To include `unreal-autoindex` (lite mode):
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.sh | bash -s -- --plugins all
+curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/install.sh | bash -s -- --plugins all
 ```
 
 ### From a local `git clone`
@@ -101,13 +101,13 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
 
 ## Uninstall
 
-On Windows, run [HermesPluginsUninstall.exe](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/releases/latest/download/HermesPluginsUninstall.exe) or the one-liner:
+On Windows, run [HermesPluginsUninstall.exe](https://github.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/releases/latest/download/HermesPluginsUninstall.exe) or the one-liner:
 ```powershell
-irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/uninstall.ps1 | iex
+irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/uninstall.ps1 | iex
 ```
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/uninstall.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/uninstall.sh | bash
 ```
 User history (`~/.dev-kit`) and Unreal indexes (`~/.evidence-first/indexes`) are preserved on uninstall.
 

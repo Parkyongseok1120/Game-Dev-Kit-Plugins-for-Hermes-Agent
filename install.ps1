@@ -1,5 +1,5 @@
 # Hermes Game Dev-Kit Plugins - installer launcher (Windows)
-#   One-liner:  irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.ps1 | iex
+#   One-liner:  irm https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/install.ps1 | iex
 #   From clone: powershell -ExecutionPolicy Bypass -File install.ps1 [options]     (options: see installer\install.ps1)
 #
 # Keep this file plain ASCII without a BOM: "irm | iex" fails on a BOM. The real script (installer\install.ps1) needs
@@ -18,7 +18,7 @@
         exit $LASTEXITCODE
     }
 
-    $repo = if ($env:HERMES_PLUGINS_REPO) { $env:HERMES_PLUGINS_REPO } else { "Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent" }
+    $repo = if ($env:HERMES_PLUGINS_REPO) { $env:HERMES_PLUGINS_REPO } else { "Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent" }
     $ref  = if ($env:HERMES_PLUGINS_REF)  { $env:HERMES_PLUGINS_REF }  else { "main" }
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $tmp = Join-Path $env:TEMP ("hermes-devkit-" + [guid]::NewGuid().ToString("N"))

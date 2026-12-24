@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Hermes Game Dev-Kit Plugins Installer (macOS / Linux)
 # One-liner:
-#   curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent/main/install.sh | bash
 # Options:
 #   --plugins calculator,fresh-facts,dev-kit[,unreal-autoindex]
 #   --hermes-home PATH   --repo OWNER/REPO   --ref BRANCH_OR_TAG   --restart yes|no   --quiet
 set -euo pipefail
 
-REPO="${HERMES_PLUGINS_REPO:-Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hemes-Agent}"
+REPO="${HERMES_PLUGINS_REPO:-Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent}"
 REF="${HERMES_PLUGINS_REF:-main}"
 HERMES_HOME_ARG="${HERMES_HOME:-$HOME/.hermes}"
 PLUGINS_ARG="${HERMES_PLUGINS_SELECT:-calculator,fresh-facts,dev-kit}"
