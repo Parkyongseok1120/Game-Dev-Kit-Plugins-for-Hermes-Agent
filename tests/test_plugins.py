@@ -1,4 +1,4 @@
-"""Portable automated test suite for Hermes Game Dev-Kit Plugins (v0.4.1).
+"""Portable automated test suite for Hermes Game Dev-Kit Plugins (v0.4.0).
 
 Runs on Windows, macOS, and Linux using Python's standard library unittest.
 Tests:
