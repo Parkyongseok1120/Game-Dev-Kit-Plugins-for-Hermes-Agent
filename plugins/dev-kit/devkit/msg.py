@@ -550,7 +550,7 @@ M = {
     "review.f.tree": ("작업 트리: 변경 %d개, 추적 안 됨 %d개 (검토는 지금 파일 기준, 커밋과 다를 수 있다)",
                       "Working tree: %d changed, %d untracked (the review reads the files as they are, which may differ from the commit)"),
     "review.f.clean": ("작업 트리: 깨끗함 (HEAD와 같다)", "Working tree: clean (same as HEAD)"),
-    "review.f.files": ("코드 파일 %d개: %s", "%d code files: %s"),
+    "review.f.files": ("코드 파일 %d개 (에셋 등을 합친 전체 파일 %d개): %s", "%d code files (%d files in all, assets included): %s"),
     "review.f.big": ("큰 파일(줄): %s", "largest files (lines): %s"),
     "review.f.defs": ("최상위 정의 %d개 (repo_map 기준)", "%d top-level definitions (repo_map)"),
     "review.made": ("검토 틀을 만들었다: %s\n항목을 채운 뒤 검사한다: {kit} %s\n위의 사실 부분은 고치지 않는다.",
@@ -567,6 +567,10 @@ M = {
                        "%s: marked 확실 but `- 입력:` is empty. Name the situation or input. Lower it to 가능성 있음 if unknown."),
     "review.p.result": ("%s: '확실'인데 `- 결과:`가 비었다. 지금 무엇이 되고 무엇이 되어야 하는지 적는다.",
                         "%s: marked 확실 but `- 결과:` is empty. Say what happens now and what should happen."),
+    "review.p.unsure": ("%s: '확실'인데 5절(확인하지 못한 것)에 이 버그가 나온다. 입력이 실제로 생기는지 확인하지 못했으면 '가능성 있음'으로 내린다. "
+                        "확인했으면 그 줄을 증거에 더하고 5절을 고친다. 5절에서 번호만 지우지 않는다.",
+                        "%s: marked 확실, but section 5 (not confirmed) mentions this bug. Lower it to 가능성 있음 if you could not confirm that the input "
+                        "happens. If you did confirm it, add that line as evidence and correct section 5. Do not just delete the number from section 5."),
     "review.p.noevidence": ("%s: '%s'인데 확인된 증거가 없다. `파일:줄 >> 내용`을 붙이거나 '추측'으로 내린다.",
                             "%s: '%s' without verified evidence. Add `file:line >> text` or lower it to 추측."),
     "review.p.noevidence.item": ("%s: 확인된 증거가 없다. `- 증거: 파일:줄 >> 내용`을 붙인다.", "%s: no verified evidence. Add `- 증거: file:line >> text`."),

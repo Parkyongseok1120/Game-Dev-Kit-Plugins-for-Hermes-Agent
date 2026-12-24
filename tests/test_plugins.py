@@ -1,4 +1,4 @@
-"""Portable automated test suite for Hermes Game Dev-Kit Plugins (v0.4.0).
+"""Portable automated test suite for Hermes Game Dev-Kit Plugins (v0.4.1).
 
 Runs on Windows, macOS, and Linux using Python's standard library unittest.
 Tests:
@@ -506,10 +506,26 @@ class TestReviewTools(unittest.TestCase):
         res = self.review.check(self.repo, self.cfg, good_path)
         self.assertEqual(res["problems"], [], res["problems"])
         self.assertEqual(res["bugs"]["확실"], 1)
+        # section 5 names B1 as unconfirmed ("B1과": no word boundary after the number) -> it cannot be 확실
+        unsure = good.replace("## 5. 확인하지 못한 것\n없음", "## 5. 확인하지 못한 것\n- 에셋 값: B10·R1과 B1과 관련된 발현 여부")
+        self.assertNotEqual(unsure, good)
+        good_path.write_text(unsure, encoding="utf-8")
+        res = self.review.check(self.repo, self.cfg, good_path)
+        self.assertEqual([p for p in res["problems"] if "5절" in p and p.startswith("B1:")], res["problems"])
+        self.assertEqual(len(res["problems"]), 1)
+        good_path.write_text(unsure.replace("확신도: 확실", "확신도: 가능성 있음"), encoding="utf-8")
+        self.assertEqual(self.review.check(self.repo, self.cfg, good_path)["problems"], [])
+        good_path.write_text(unsure.replace("B1과", "B12와"), encoding="utf-8")
+        self.assertEqual(self.review.check(self.repo, self.cfg, good_path)["problems"], [], "B10 and B12 are not B1")
         edited = good.replace("sha1:", "sha1:0")
         good_path.write_text(edited, encoding="utf-8")
         res = self.review.check(self.repo, self.cfg, good_path)
         self.assertTrue(any("사실 부분" in p for p in res["problems"]))
+
+    def test_review_facts_count_code_files_apart_from_assets(self):
+        text = "\n".join(self.review.facts(self.repo, self.cfg, None)["lines"])
+        self.assertIn("코드 파일 3개", text)
+        self.assertIn("전체 파일 4개", text)
 
     def test_broken_git_message_names_the_dot_git(self):
         import devkit.gitio as gitio

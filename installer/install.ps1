@@ -31,7 +31,7 @@ if (-not $Plugins.Count -and $env:HERMES_PLUGINS_SELECT) {
 
 $PluginMeta = [ordered]@{
     "dev-kit" = @{
-        Version = "v0.4.0"
+        Version = "v0.4.1"
         Accent  = "#8B5CFF"
         Title   = @("개발 도우미", "Dev helper")
         Desc    = @("코드가 잘린 채 덮어써지거나 게임 에셋이 깨지는 걸 막고, 긴 빌드 에러를 핵심만 추려 줘요.", "Blocks truncated code and broken game assets, and sums up build errors.")

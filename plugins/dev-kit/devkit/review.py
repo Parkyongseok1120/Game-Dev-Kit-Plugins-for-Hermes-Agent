@@ -8,6 +8,7 @@ The check re-reads every quoted line, and enforces what a reviewer most often sk
   - a bug marked `확실` names its input and its wrong result, and has evidence that was found on the line it cites
   - a claim that something is unused, never called or never referenced carries `[refs Name]` (or `[state Name]`),
     and that tool was really run for that name (its record exists)
+  - a bug the review itself lists under "not confirmed" (section 5) is not marked `확실`
   - the first section says what blocked the review (or `없음`), so broken tooling is reported, not worked around
 Korean only, like the verdict form: its words (확실, 가능성 있음, ...) are part of the format the checker reads.
 """
@@ -36,6 +37,7 @@ NEGATIVE = re.compile(
     r"(?:호출|참조|사용|구독|읽|불리|쓰이|쓰는|부르는|등록|연결)[^.\n]{0,12}?(?:없|않|전무|0\s*건|0\s*곳|0건|0곳)|"
     r"(?:dead|unused|unreferenced|orphan)\b|never\s+(?:called|used|read|invoked|referenced)|no\s+(?:callers?|references?|users?)\b|"
     r"(?:한\s*번도|아무도|어디에도|어디서도)[^.\n]{0,16}?(?:않|없)", re.I)
+BUG_ID = re.compile(r"(?<![A-Za-z0-9])B(\d+)(?!\d)")          # not \b: "B11과" has no word boundary after the number
 PLACEHOLDER = re.compile(r"<[^<>\n]{2,60}>")
 
 
@@ -58,7 +60,7 @@ def facts(repo: Path, cfg: dict, target: str | None) -> dict:
     untracked = sum(1 for x in dirty if x.startswith("??"))
     L = [t("review.f.target", rel or "(" + t("review.whole") + ")", (head(repo) or "-")[:10], current_branch(repo) or "-"),
          t("review.f.tree", len(dirty) - untracked, untracked) if dirty else t("review.f.clean"),
-         t("review.f.files", len(files), ", ".join("%s %d" % (k, n) for k, n in langs.most_common(6)))]
+         t("review.f.files", sum(langs.values()), len(files), ", ".join("%s %d" % (k, n) for k, n in langs.most_common(6)))]
     def _lines(f):
         info = data["files"].get(f) if isinstance(data.get("files"), dict) else None
         return int(info.get("lines") or 0) if isinstance(info, dict) else 0
@@ -170,6 +172,8 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
     blocked = re.sub(r"^\(.*?\)\s*$", "", blocked, flags=re.S | re.M).strip()
     if not blocked:
         problems.append(t("review.p.blocked"))
+    unsure = "\n".join(line for s, lines in sections.items() if s.startswith("5.") for line in lines)
+    unsure_ids = {"B" + n for n in BUG_ID.findall(unsure)}
     cache: dict = {}
     top = head(repo)
     rows = []
@@ -195,6 +199,8 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
             else:
                 bugs[conf] += 1
                 if conf == "확실":
+                    if key in unsure_ids:
+                        problems.append(t("review.p.unsure", key))
                     if len(_field(body, "입력")) < 4 or PLACEHOLDER.search(_field(body, "입력")) or "어떤 상황" in _field(body, "입력"):
                         problems.append(t("review.p.input", key))
                     if len(_field(body, "결과")) < 4 or PLACEHOLDER.search(_field(body, "결과")) or "지금 무엇이" in _field(body, "결과"):
