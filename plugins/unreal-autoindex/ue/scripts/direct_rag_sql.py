@@ -181,8 +181,9 @@ def fetch_like_rows(
     project_roots: Iterable[str] | None = None,
     limit: int,
     expected_generation: str | None = None,
+    exact_names: Iterable[str] = (),
 ) -> list[dict[str, Any]]:
-    """Return source/symbol rows for lexical symbol lookup."""
+    """Return source/symbol rows for lexical symbol lookup; rows named `exact_names` come first, in that order."""
 
     normalized = normalize_values(terms)[:16]
     if not normalized:
@@ -203,12 +204,14 @@ def fetch_like_rows(
         clauses = ["(" + " or ".join(groups) + ")"]
         _add_filter(clauses, parameters, "project", projects, available)
         _add_filter(clauses, parameters, "project_root", project_roots, available)
+        symbol_order = ""
+        if "symbol_name" in available:
+            symbol_order = "case when coalesce(chunks.symbol_name, '') != '' then 0 else 1 end,"
+            if names := [name.casefold() for name in exact_names]:
+                ranks = " ".join(f"when ? then {rank}" for rank in range(len(names)))
+                symbol_order = f"case lower(chunks.symbol_name) {ranks} else {len(names)} end, {symbol_order}"
+                parameters.extend(names)
         parameters.append(max(1, int(limit)))
-        symbol_order = (
-            "case when coalesce(chunks.symbol_name, '') != '' then 0 else 1 end,"
-            if "symbol_name" in available
-            else ""
-        )
         return [
             dict(row)
             for row in connection.execute(

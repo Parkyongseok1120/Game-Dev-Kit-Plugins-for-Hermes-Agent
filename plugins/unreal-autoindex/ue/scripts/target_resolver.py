@@ -202,11 +202,30 @@ def _score_candidate(
         score = coverage * 0.72 + precision * 0.12
         match_kind = "token_coverage" if score else "no_match"
 
+    # Set by the symbol query when the target names its class (`Owner::Name`).
+    owner_match = candidate.get("owner_match")
+    if owner_match == "other" and not match_kind.startswith("exact_"):
+        # The same member name in another class is a lead, not the target.
+        return _scored(candidate, fields, min(score, 0.8), "other_owner", query_tokens, candidate_tokens)
+    if owner_match in {"same", "in_file"} and score < 0.9:
+        score, match_kind = 0.9, "owner_and_name"
+
     base_tokens = set(target_tokens(expected_base_type))
     if base_tokens and base_tokens & candidate_set:
         score = min(0.98, score + 0.025)
     if directory_domain and _compact(directory_domain) in _compact(fields["filePath"]):
         score = min(0.98, score + 0.015)
+    return _scored(candidate, fields, score, match_kind, query_tokens, candidate_tokens)
+
+
+def _scored(
+    candidate: dict[str, Any],
+    fields: dict[str, str],
+    score: float,
+    match_kind: str,
+    query_tokens: list[str],
+    candidate_tokens: list[str],
+) -> dict[str, Any]:
     return {
         "candidate": candidate,
         "symbol": fields["symbol"],

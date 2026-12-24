@@ -194,6 +194,8 @@ def slim_target_resolution(resolution: dict[str, Any], limit: int = 5) -> dict[s
         out["selected"] = slim(out["selected"])
     if isinstance(out.get("candidates"), list):
         out["candidates"] = [slim(item) for item in out["candidates"][:limit]]
+    if out.get("status") == "not_found" and "::" in str(out.get("rawTarget") or ""):
+        out["nextStep"] = "The index holds reflected members only. Call again with sourceMode=engine_local to read the engine header."
     return out
 
 

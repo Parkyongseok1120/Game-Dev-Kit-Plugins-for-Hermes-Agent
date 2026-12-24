@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from direct_rag_readonly_db import connect_readonly
 from direct_rag_sql import fetch_like_rows, tokenize
 
 IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -24,6 +25,73 @@ def _identifier_terms(value: str) -> list[str]:
         if token.casefold() not in {item.casefold() for item in terms}:
             terms.append(token)
     return terms[:24]
+
+
+def split_target(query: str) -> tuple[str, str] | None:
+    """(owner, name) of `Name`, `Owner::Name`, `Owner.Name` or `Owner->Name(...)`; None for free text."""
+
+    parts = [part.strip() for part in re.split(r"::|->|\.", query.split("(")[0].strip().rstrip(";"))]
+    if not parts or not all(IDENTIFIER_RE.fullmatch(part) for part in parts):
+        return None
+    return (parts[-2] if len(parts) > 1 else ""), parts[-1]
+
+
+def _same_type(asked: str, known: str) -> bool:
+    asked, known = asked.casefold(), known.casefold()
+    return asked == known or asked == known[1:]      # `Character` is accepted for `ACharacter`
+
+
+def _types_by_file(index: Path, locators: set[str], expected_generation: str | None) -> dict[str, list[tuple[str, str]]]:
+    """The reflected types each file declares: a member row carries its file, not its class."""
+
+    found: dict[str, list[tuple[str, str]]] = {}
+    connection = connect_readonly(index, expected_generation=expected_generation)
+    try:
+        if not {"symbol_name", "symbol_kind"} <= {str(row[1]) for row in connection.execute("pragma table_info(chunks)")}:
+            return found
+        for locator, name, kind in connection.execute(
+            f"select distinct locator, symbol_name, symbol_kind from chunks where symbol_kind in ('class','struct','interface')"
+            f" and locator in ({','.join('?' for _ in locators)})",
+            sorted(locators),
+        ):
+            # UINTERFACE rows are named UThing, the functions live in IThing
+            found.setdefault(str(locator), []).append(("I" + name[1:] if kind == "interface" else str(name), str(kind)))
+    finally:
+        connection.close()
+    return found
+
+
+def _mark_owners(index: Path, owner: str, name: str, rows: list[dict[str, Any]], expected_generation: str | None) -> None:
+    """Set `owner_match` (same / in_file / other) on the rows called `name`, and `qualified_name` where it is certain."""
+
+    named = [row for row in rows if str(row.get("symbol_name") or "").casefold() == name.casefold()]
+    named = [row for row in named if row.get("symbol_kind") in {"function", "property"}]
+    if not named:
+        return
+    types = _types_by_file(index, {str(row.get("locator") or "") for row in named}, expected_generation)
+    for row in named:
+        # UFUNCTION is not allowed in a struct, UPROPERTY is
+        owners = [item for item, kind in types.get(str(row.get("locator") or ""), [])
+                  if kind != "struct" or row["symbol_kind"] == "property"]
+        if len(owners) == 1:
+            row["qualified_name"] = f"{owners[0]}::{row['symbol_name']}"
+            row["owner_match"] = "same" if _same_type(owner, owners[0]) else "other"
+        elif owners:
+            row["owner_match"] = "in_file" if any(_same_type(owner, item) for item in owners) else "other"
+
+
+OWNER_SCORE = {"same": 1.0, "in_file": 0.98, "": 0.96, "other": 0.95}
+
+
+def _target_score(target: tuple[str, str], row: dict[str, Any]) -> float:
+    owner, name = (part.casefold() for part in target)
+    symbol = str(row.get("symbol_name") or "").casefold()
+    if symbol == name:
+        return OWNER_SCORE[str(row.get("owner_match") or "")] if owner else 1.0
+    if owner and symbol == f"{owner}::{name}":
+        return 1.0
+    is_type = row.get("symbol_kind") in {"class", "struct", "interface", "enum"}
+    return 0.97 if owner and symbol == owner and is_type else 0.0
 
 
 def _similarity(query: str, row: dict[str, Any]) -> float:
@@ -60,6 +128,8 @@ def symbol_candidates(
     expected_generation: str | None = None,
 ) -> list[dict[str, Any]]:
     terms = _identifier_terms(query) or [query]
+    target = split_target(query)
+    exact_names = [*(["::".join(target)] if target[0] else []), target[1], *([target[0]] if target[0] else [])] if target else []
     rows = fetch_like_rows(
         index,
         [query, *terms],
@@ -67,10 +137,15 @@ def symbol_candidates(
         project_roots=project_roots,
         limit=max(limit * 5, 80),
         expected_generation=expected_generation,
+        exact_names=exact_names,
     )
+    if target and target[0]:
+        _mark_owners(index, *target, rows, expected_generation)
     scored: list[dict[str, Any]] = []
     for row in rows:
         score = _similarity(query, row)
+        if target and target[0]:
+            score = _target_score(target, row) or min(score, 0.94)
         if score < 0.25:
             continue
         item = dict(row)
@@ -112,4 +187,4 @@ def symbol_lookup(
     return rows[:top_k]
 
 
-__all__ = ["symbol_candidates", "symbol_lookup"]
+__all__ = ["split_target", "symbol_candidates", "symbol_lookup"]
