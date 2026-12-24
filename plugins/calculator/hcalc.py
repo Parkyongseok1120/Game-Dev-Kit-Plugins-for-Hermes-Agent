@@ -15,8 +15,10 @@ import cmath
 import json
 import math
 import operator
+import re
 import statistics
 import sys
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from fractions import Fraction
 
 MAX_INT_BITS = 4096          # refuse integers larger than this (2**4096 ~ 1e1233)
@@ -157,12 +159,24 @@ def _flatten(args):
     return out
 
 
+def _some(args, name):
+    out = _flatten(args)
+    if not out:
+        raise ValueError(f"{name} needs at least one number")
+    return out
+
+
 def _stat(fn):
     return lambda *a: fn(_flatten(a))
 
 
 def _deg_trig(fn):
-    return lambda x: fn(math.radians(x))
+    def f(x):
+        if fn is math.tan and x % 180 == 90:
+            raise ValueError(f"tan({x:g} degrees) is undefined")
+        r = fn(math.radians(x))
+        return round(r, 15) if x % 15 == 0 else r      # sind(180) = 0, cosd(60) = 0.5, not 1.2e-16 and 0.5000000000000001
+    return f
 
 
 def _deg_inv(fn):
@@ -202,16 +216,28 @@ def _parallel(*rs):
 def _round(x, n=0):
     if n and abs(int(n)) > MAX_ROUND_DIGITS:
         raise ValueError(f"round digits must be within +/-{MAX_ROUND_DIGITS}")
-    return round(x, int(n)) if n else round(x)
+    n = int(n)
+    if isinstance(x, int) and n >= 0:
+        return int(x)
+    if not isinstance(x, (int, float)):
+        raise ValueError("round needs a real number")
+    if not math.isfinite(x):
+        raise ValueError("round needs a finite number")
+    # halves go away from zero, as taught in school and as other calculators do: 2.5 -> 3, 0.125 -> 0.13.
+    # Python's own round() gives 2 and 0.12.
+    with localcontext() as ctx:
+        ctx.prec = 12000
+        q = Decimal(repr(x) if isinstance(x, float) else x).quantize(Decimal(1).scaleb(-n), rounding=ROUND_HALF_UP)
+    return float(q) if n > 0 else int(q)
 
 
 FUNCTIONS = {
     # basic
     "abs": abs, "round": _round, "floor": math.floor, "ceil": math.ceil, "trunc": math.trunc,
     "sign": lambda x: (x > 0) - (x < 0), "min": lambda *a: min(_flatten(a)), "max": lambda *a: max(_flatten(a)),
-    "mod": lambda a, b: a % b, "gcd": lambda *a: math.gcd(*[_check_int(x, "gcd") for x in _flatten(a)]),
+    "mod": lambda a, b: a % b, "gcd": lambda *a: math.gcd(*[_check_int(x, "gcd") for x in _some(a, "gcd")]),
     "lcm": _lcm,
-    "hypot": math.hypot, "fraction": lambda x, max_den=10**6: str(Fraction(x).limit_denominator(int(max_den))),
+    "hypot": lambda *a: math.hypot(*_some(a, "hypot")), "fraction": lambda x, max_den=10**6: str(Fraction(x).limit_denominator(int(max_den))),
     # powers / roots / logs
     "sqrt": _real_or_complex(math.sqrt, cmath.sqrt), "cbrt": lambda x: _root(x, 3), "root": _root,
     "exp": _real_or_complex(math.exp, cmath.exp), "pow": _pow,
@@ -266,7 +292,10 @@ def _safe_pow(a, b):
     if isinstance(a, int) and isinstance(b, int) and b > 0:
         if abs(a) > 1 and b * max(1, a.bit_length()) > MAX_INT_BITS:
             raise ValueError(f"result too large (over {MAX_INT_BITS} bits); use floats, e.g. {a}.0**{b}")
-    return operator.pow(a, b)
+    r = operator.pow(a, b)
+    if r == 0 and a != 0:
+        raise ValueError("result too small for a float (below about 5e-324); it is not 0")
+    return r
 
 
 def _no_text(a, b):
@@ -289,7 +318,54 @@ def _safe_mul(a, b):
     r = operator.mul(a, b)
     if isinstance(r, int) and r.bit_length() > MAX_INT_BITS:
         raise ValueError(f"result too large (over {MAX_INT_BITS} bits)")
+    if isinstance(r, float) and r == 0 and a != 0 and b != 0:
+        raise ValueError("result too small for a float (below about 5e-324); it is not 0")
     return r
+
+
+_THOUSANDS = re.compile(r"(?<![\w.])\d{1,3}(?:,\d{3})+(?!\w|,\d)")
+_SUPER = str.maketrans({"²": "^2", "³": "^3", "×": "*", "·": "*", "÷": "/", "−": "-", "–": "-", "π": "pi", "　": " ",
+                        **{chr(c): chr(c - 0xFEE0) for c in range(0xFF01, 0xFF5F)}})       # full-width １２３＋
+
+
+def _read_commas(text, notes):
+    """12,000/3 -> 12000/3. Between the arguments of a function or in a list a comma separates: max(100,200) stays, and
+    a mix that can be read both ways, sum(1,234, 5), is refused rather than guessed."""
+    opened, spans = [], []                       # for every open bracket: does a comma separate there
+    levels = []
+    for i, ch in enumerate(text):
+        if ch in "([":
+            opened.append(ch == "[" or bool(re.search(r"\w\s*$", text[:i])))
+        levels.append((len(opened), bool(opened) and opened[-1]))
+        if ch in ")]" and opened:
+            opened.pop()
+    for m in _THOUSANDS.finditer(text):
+        depth, separates = levels[m.start()]
+        if not separates:
+            spans.append(m)
+            continue
+        a, b = m.start(), m.end()
+        while a > 0 and levels[a - 1][0] >= depth:
+            a -= 1
+        while b < len(text) and levels[b][0] >= depth:
+            b += 1
+        if re.search(r",\s", text[a:b]):
+            raise ValueError(f"'{m.group(0)}' can be one number or several arguments; write numbers without thousands commas")
+        notes.append(f"'{m.group(0)}' was read as separate values; write a number without thousands commas")
+    for m in reversed(spans):
+        text = text[:m.start()] + m.group(0).replace(",", "") + text[m.end():]
+    return text
+
+
+def _readable(source, notes):
+    """Calculator habits Python does not know: 1,234 / 50% / 5! / full-width digits."""
+    source = _read_commas(source.translate(_SUPER), notes)
+    source = re.sub(r"(?<![\w.])(\d+|[A-Za-z_]\w*)!(?![=!])", r"factorial(\1)", source)
+    percent = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?|\.\d+)%(?=\s*(?:$|[)\]+\-*/^,;\n]))")
+    if percent.search(source):
+        notes.append("N% was read as N/100 (200+10% is 200.1, not 220)")
+        source = percent.sub(r"(\1/100)", source)
+    return source.replace("^", "**")
 
 
 _BINOPS = {
@@ -302,6 +378,7 @@ _UNARY = {ast.UAdd: operator.pos, ast.USub: operator.neg}
 class _Evaluator:
     def __init__(self, angle: str = "rad"):
         self.vars: dict[str, object] = {}
+        self.notes: list[str] = []
         self.funcs = dict(FUNCTIONS)
         if angle == "deg":  # plain sin/cos/... take and return degrees
             for name in ("sin", "cos", "tan", "asin", "acos", "atan"):
@@ -311,8 +388,9 @@ class _Evaluator:
     def run(self, source: str):
         if len(source) > MAX_EXPR_CHARS:
             raise ValueError("expression too long")
-        source = source.replace("×", "*").replace("÷", "/").replace("−", "-").replace("π", "pi")
-        source = source.replace("^", "**")
+        if not source.strip():
+            raise ValueError("the expression is empty")
+        source = _readable(source, self.notes)
         lines = [ln.strip() for ln in source.replace(";", "\n").splitlines()]
         tree = ast.parse("\n".join(ln for ln in lines if ln), mode="exec")
         if len(tree.body) > MAX_STATEMENTS:
@@ -357,7 +435,13 @@ class _Evaluator:
                 raise ValueError(f"unknown function '{node.func.id}'")
             if node.keywords:
                 raise ValueError("keyword arguments are not supported")
-            return fn(*[self._eval(a) for a in node.args])
+            args = [self._eval(a) for a in node.args]
+            try:
+                return fn(*args)
+            except TypeError as exc:
+                if "argument" in str(exc) and "were given" in str(exc) or "missing" in str(exc) or "expected" in str(exc):
+                    raise ValueError(f"wrong number of arguments for {node.func.id}(): got {len(args)}") from None
+                raise
         raise ValueError(f"unsupported syntax: {type(node).__name__}")
 
 
@@ -389,6 +473,19 @@ def scientific(x: float) -> str:
     return f"{x:.6e}"
 
 
+def _json_number(x):
+    """inf and nan are no JSON; as numbers they made the whole tool result unreadable to a strict parser."""
+    return x if math.isfinite(x) else str(x)
+
+
+def _finite(value) -> bool:
+    if isinstance(value, (list, tuple)):
+        return all(_finite(v) for v in value)
+    if isinstance(value, complex):
+        return cmath.isfinite(value)
+    return not isinstance(value, float) or math.isfinite(value)
+
+
 def describe(value) -> dict:
     """Result plus readable forms."""
     if isinstance(value, str):
@@ -407,7 +504,7 @@ def describe(value) -> dict:
     if isinstance(value, complex):
         re_, im = _sig(value.real), _sig(abs(value.imag))
         mag, ang = abs(value), math.degrees(cmath.phase(value))
-        return {"result": [value.real, value.imag],
+        return {"result": [_json_number(value.real), _json_number(value.imag)],
                 "display": f"{re_} {'-' if value.imag < 0 else '+'} {im}j",
                 "polar": f"{_sig(mag, 8)} ∠ {_sig(ang, 8)}°"}
     if isinstance(value, float):
@@ -415,7 +512,7 @@ def describe(value) -> dict:
             disp = f"{int(value):,}"
         else:
             disp = _sig(value)
-        out = {"result": value, "display": disp}
+        out = {"result": _json_number(value), "display": disp}
         if value != 0 and math.isfinite(value) and (abs(value) >= 1e4 or abs(value) < 1e-3):
             out["scientific"] = scientific(value)
             out["engineering"] = engineering(value)
@@ -424,12 +521,16 @@ def describe(value) -> dict:
 
 
 def calculate(expression: str, angle: str = "rad") -> dict:
-    angle = (angle or "rad").strip().lower()
+    expression = "" if expression is None else str(expression)
+    angle = str(angle or "rad").strip().lower()
+    angle = {"degree": "deg", "degrees": "deg", "°": "deg", "radian": "rad", "radians": "rad"}.get(angle, angle)
     if angle not in ("rad", "deg"):
         return {"ok": False, "error": "angle must be 'rad' or 'deg'"}
     ev = _Evaluator(angle)
     try:
         value = ev.run(expression)
+        if not _finite(value) and not re.search(r"\b(?:inf|nan)\b", expression):
+            raise ValueError("result too large for a float (over about 1.8e308)")
     except ZeroDivisionError:
         return {"ok": False, "expression": expression, "error": "division by zero"}
     except SyntaxError as exc:
@@ -441,6 +542,8 @@ def calculate(expression: str, angle: str = "rad") -> dict:
                 "error": "expression too deeply nested; split it into steps with variables (a = ...; b = ...)"}
     try:
         out = {"ok": True, "expression": expression, "angle": angle, **describe(value)}
+        if ev.notes:
+            out["note"] = "; ".join(dict.fromkeys(ev.notes))
         if ev.vars:
             out["variables"] = {k: describe(v)["display"] for k, v in ev.vars.items()}
     except (ValueError, OverflowError):
@@ -474,7 +577,7 @@ def main(argv: list[str]) -> int:
         print(json.dumps(res, ensure_ascii=False))
     elif res["ok"]:
         print(f"= {res['display']}")
-        for key in ("scientific", "engineering", "polar"):
+        for key in ("scientific", "engineering", "polar", "note"):
             if key in res:
                 print(f"  {key}: {res[key]}")
         if "variables" in res:

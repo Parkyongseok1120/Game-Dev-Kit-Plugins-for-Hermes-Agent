@@ -48,8 +48,14 @@ SCHEMA = {
 
 
 def _handle(params, **kwargs):
-    params = params or {}
-    result = _hcalc.calculate(str(params.get("expression", "")), str(params.get("angle") or "rad"))
+    if isinstance(params, str):                      # some models send the expression itself
+        params = {"expression": params}
+    params = params if isinstance(params, dict) else {}
+    expression = params.get("expression")
+    try:
+        result = _hcalc.calculate("" if expression is None else str(expression), str(params.get("angle") or "rad"))
+    except Exception as exc:                         # the model gets an error it can read, never a crashed tool
+        result = {"ok": False, "expression": str(expression), "error": f"{type(exc).__name__}: {exc}"}
     return json.dumps(result, ensure_ascii=False)
 
 

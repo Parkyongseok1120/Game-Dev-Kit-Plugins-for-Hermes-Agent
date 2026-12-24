@@ -15,7 +15,7 @@ from pathlib import Path
 from .gitio import Timeout, find_repo, left
 from .lang import SCRIPT_EXT, SKIP_DIRS, SRC_EXT
 from .msg import t
-from .util import Fail, decode
+from .util import Fail, decode, native_path
 
 PREFIX = "files-"                    # a "revision" made of the files on disk
 MAX_FILES = 60000
@@ -61,7 +61,7 @@ def _marker(folder: Path) -> str:
 
 
 def project_root(start, marked: bool = False) -> Path | None:
-    here = Path(os.path.abspath(os.path.expanduser(str(start))))
+    here = Path(os.path.abspath(native_path(start)))
     if here.is_file():
         here = here.parent
     if not here.is_dir():
@@ -102,6 +102,20 @@ def find_root(start, marked: bool = False) -> Path:
         return root
 
 
+def rel(repo, target) -> str:
+    """A path given by a person or a model -> the path inside the project with / separators ("" is the whole project).
+    An absolute path is accepted; one outside the project comes back as it is, so it matches nothing."""
+    text = native_path(str(target or "").strip().strip('"').replace("\\", "/")).replace("\\", "/")
+    if os.path.isabs(text):
+        try:
+            inside = os.path.relpath(os.path.realpath(text), os.path.realpath(str(repo))).replace("\\", "/")
+        except ValueError:                                     # another drive
+            return text
+        return text if inside == ".." or inside.startswith("../") else "" if inside == "." else inside
+    text = re.sub(r"^(?:\./)+", "", text).strip("/")
+    return "" if text == "." else text
+
+
 def _link(path) -> bool:
     """A symbolic link or a Windows junction. OneDrive's placeholders are reparse points too, but not links."""
     try:
@@ -124,7 +138,7 @@ def walk(repo) -> list:
     for folder, dirs, names in os.walk(base, onerror=lambda e: missed.append(rel_of(e.filename or base))):
         budget = left()
         if budget is not None and budget <= 0:
-            raise Timeout("시간 예산을 다 썼다")
+            raise Timeout(t("git.budget"))
         dirs[:] = sorted(d for d in dirs if d.lower() not in SKIP and not d.startswith("."))
         links = [d for d in dirs if _link(os.path.join(folder, d))]          # may lead back here, or out of the project
         missed += [rel_of(os.path.join(folder, d)) for d in links]
@@ -178,7 +192,7 @@ def grep(repo, words, match=None) -> dict:
             continue
         budget = left()
         if budget is not None and budget <= 0:
-            raise Timeout("시간 예산을 다 썼다")
+            raise Timeout(t("git.budget"))
         try:
             data = (Path(repo) / f).read_bytes()
         except OSError:

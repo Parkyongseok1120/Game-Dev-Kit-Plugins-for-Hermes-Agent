@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 
 from .msg import t
+from .util import decode, native_path
 
 # Binary / generated game-engine files that text tools must never overwrite.
 GAME_BINARY_EXTS = frozenset({
@@ -36,7 +37,7 @@ _PLACEHOLDER_RE = re.compile(
 )
 _BARE_ELLIPSIS_COMMENT = re.compile(r"(?m)^[ \t]*(?://|#|/\*)[ \t]*(?:\.\.\.|…)[ \t]*(?:\*/)?[ \t]*$")
 
-_V4A_HEADER_RE = re.compile(r"(?m)^\*\*\*\s+(?:Update|Add)\s+File:\s+(.+?)\s*$")
+_V4A_HEADER_RE = re.compile(r"(?m)^\*\*\*[ \t]+(?:(?:Update|Add|Delete)[ \t]+File|Move[ \t]+(?:to|File)):[ \t]+(.+?)[ \t]*$")
 
 MAX_READ_BYTES = 2 * 1024 * 1024  # 2 MiB
 SHRINK_MIN_OLD_LINES = 80
@@ -44,7 +45,8 @@ SHRINK_MAX_RATIO = 0.45
 
 
 def _mode(cfg: dict | None) -> str:
-    m = str((cfg or {}).get("edit_guard") or "block").strip().lower()
+    m = (cfg or {}).get("edit_guard")
+    m = "off" if m is False else str(m or "block").strip().lower()
     return m if m in ("off", "warn", "approve", "block") else "block"
 
 
@@ -72,7 +74,7 @@ def _extract_paths(tool_name: str, args: dict, base_dir: str) -> list[str]:
                 raws.append(p)
     out: list[str] = []
     for r in raws:
-        p = os.path.expanduser(r)
+        p = native_path(r)
         if not os.path.isabs(p) and base_dir:
             p = os.path.join(base_dir, p)
         if p not in out:
@@ -102,9 +104,9 @@ def _check_write_truncation(path: str, new_content: str) -> tuple[str, str] | No
         if st.st_size == 0 or st.st_size > MAX_READ_BYTES:
             return None
         raw = p.read_bytes()
-        if b"\x00" in raw[:4096]:
+        old_text = decode(raw)                           # UTF-16 with a BOM too: Unreal and Visual Studio write it
+        if "\x00" in old_text[:4096]:
             return None
-        old_text = raw.decode("utf-8-sig", errors="replace")
     except OSError:
         return None
 

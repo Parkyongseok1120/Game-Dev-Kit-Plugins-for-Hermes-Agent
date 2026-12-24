@@ -24,7 +24,7 @@ from . import config, folder, impact, profiles, repomap
 from .gitio import run_git, state_dir
 from .lang import SKIP_DIRS, Lang, chain_at, code_mask, units_of
 from .msg import t
-from .util import Fail, say, short
+from .util import Fail, read_json, say, short
 
 ASSET_EXTS = (".uasset", ".umap", ".asset", ".prefab", ".unity", ".mat", ".anim", ".controller", ".tscn", ".tres", ".scn",
               ".res", ".pck", ".blend", ".fbx", ".json", ".ini", ".cfg", ".xml", ".yaml", ".yml", ".txt", ".md", ".csv")
@@ -47,6 +47,8 @@ def _files(repo: Path) -> list:
     if folder.is_plain(repo):
         return folder.files(repo)
     cp = run_git(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    if cp.returncode != 0:                           # an empty list would read as "nothing uses it"
+        raise Fail(t("git.failed", "ls-files", cp.stderr.decode("utf-8", "replace").strip()))
     return [x for x in cp.stdout.decode("utf-8", "replace").split("\0") if x]
 
 
@@ -73,10 +75,7 @@ def _limits(res: dict) -> list:
 def record(repo: Path, kind: str, key: str) -> dict | None:
     """The saved result of `refs`/`state` for this name, or None when the tool was never run for it."""
     path = state_dir(repo, make=False) / "reviews" / "tools" / ("%s-%s.json" % (kind, re.sub(r"[^\w.-]+", "_", key)[:60]))
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    return read_json(path)
 
 
 # ------------------------------------------------------------------ refs: a symbol
@@ -207,7 +206,9 @@ def path_refs(repo: Path, cfg: dict, target: str) -> dict:
 
 def refs(repo: Path, cfg: dict, target: str, assets: bool = True) -> dict:
     target = target.strip()
-    as_path = target.replace("\\", "/").strip("/")
+    as_path = folder.rel(repo, target)
+    if not as_path or os.path.isabs(as_path):
+        raise Fail(t("refs.nopath", target))
     if "/" in as_path or os.path.splitext(as_path)[1] or (repo / as_path).is_dir():
         if (repo / as_path).exists():
             return path_refs(repo, cfg, as_path)
@@ -316,7 +317,9 @@ def shared_state(repo: Path, cfg: dict, name: str, where: str | None = None) -> 
     if not WORD.fullmatch(word or ""):
         raise Fail(t("impact.badsym", name))
     hits = impact._grep(repo, word)
-    scope = (where or "").replace("\\", "/").strip("/")
+    scope = folder.rel(repo, where)
+    if scope and (os.path.isabs(scope) or not (repo / scope).exists()) and not any(os.path.basename(f) == scope for f in _files(repo)):
+        raise Fail(t("refs.nopath", where))                   # else a typo would read as "nothing touches it"
     rows = []
     for path, items in sorted(hits.items()):
         if repomap._skipped(path) or not repomap.language(path):

@@ -26,7 +26,7 @@ from .gitio import WORKTREE, empty_tree, find_repo, git, head, parallel, run_git
 from .lang import kind_of
 from .logs import build_result, parse_test_log
 from .msg import t
-from .util import Fail, decode, say, short, span, when
+from .util import Fail, decode, kill_tree, path_chunks, read_json, say, shell_group, short, span, when
 
 KEEP = 100                     # records kept per repository
 CODE_KINDS = ("코드", "테스트", "빌드")
@@ -82,7 +82,8 @@ def detect(repo: Path, kind: str, cfg: dict, files: list | None = None) -> tuple
             raise Fail(cmds["note"])
     if "package.json" in top:
         try:
-            scripts = json.loads(_read(repo, "package.json") or "{}").get("scripts") or {}
+            meta = json.loads(_read(repo, "package.json") or "{}")
+            scripts = (meta.get("scripts") if isinstance(meta, dict) else None) or {}
         except ValueError:
             scripts = {}
         script = scripts.get(kind)
@@ -142,6 +143,8 @@ def _hash_paths(repo: Path, paths: list) -> dict:
         chunk = exist[i:i + 400]
         cp = run_git(repo, "hash-object", "--stdin-paths", data=("\n".join(chunk) + "\n").encode("utf-8"))
         ids = cp.stdout.decode("ascii", "replace").split()
+        if len(ids) != len(chunk):                   # git stops at a file it cannot read: ask for each, or they shift
+            ids = [run_git(repo, "hash-object", "--", p).stdout.decode("ascii", "replace").strip() or "?" for p in chunk]
         for p, h in zip(chunk, ids):
             out[p] = h
     return out
@@ -170,8 +173,8 @@ def _head_blobs(repo: Path, rev: str | None, paths: list) -> dict:
     out: dict = {}
     if not rev or not paths:
         return out
-    for i in range(0, len(paths), 200):
-        for row in git(repo, "ls-tree", "-z", rev, "--", *paths[i:i + 200], check=False).split("\0"):
+    for group in path_chunks(paths):
+        for row in git(repo, "ls-tree", "-z", rev, "--", *group, check=False).split("\0"):
             meta, _, path = row.partition("\t")
             parts = meta.split()
             if len(parts) == 3 and parts[1] == "blob":
@@ -280,11 +283,8 @@ def records(repo: Path) -> list:
     if not d.is_dir():
         return out
     for p in sorted(d.glob("*.json")):
-        try:
-            rec = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(rec, dict) and rec.get("state"):
+        rec = read_json(p)
+        if rec and isinstance(rec.get("state"), dict) and isinstance(rec["state"].get("files"), dict) and rec.get("kind"):
             rec["_json"] = str(p)
             out.append(rec)
     out.sort(key=lambda r: r.get("started", 0))
@@ -329,13 +329,13 @@ def execute(repo: Path, kind: str, cfg: dict, extra: list, timeout: float | None
     with open(str(log_path), "wb") as fh:
         try:
             proc = subprocess.Popen(command, shell=True, cwd=str(repo), stdout=fh, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL)
+                                    stdin=subprocess.DEVNULL, **shell_group())
         except OSError as exc:
             raise Fail(t("verify.cantrun", command, exc))
         try:
             code = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            kill_tree(proc)
             code = proc.wait()
             timed_out = True
     took = time.time() - started
@@ -485,10 +485,11 @@ def gate_check(repo, cfg, *, files=None, task=None, target=None, old=None, new=N
     paths = [f["path"] for f in code]
     then = content_then(Path(repo), green["state"], paths)
     staged = {}
-    for row in git(repo, "ls-files", "-s", "-z", "--", *paths, check=False).split("\0"):
-        meta, _, path = row.partition("\t")
-        if len(meta.split()) >= 2:
-            staged[path] = meta.split()[1]
+    for group in path_chunks(paths):
+        for row in git(repo, "ls-files", "-s", "-z", "--", *group, check=False).split("\0"):
+            meta, _, path = row.partition("\t")
+            if len(meta.split()) >= 2:
+                staged[path] = meta.split()[1]
     disk = _hash_paths(Path(repo), [f["path"] for f in code if f.get("rev") == WORKTREE])
     now = {}
     for f in code:

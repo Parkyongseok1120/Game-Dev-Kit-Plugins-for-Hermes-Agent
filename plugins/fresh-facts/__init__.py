@@ -100,7 +100,7 @@ _GATEWAY_ORIGIN_BLOCK = re.compile(
 )
 _TRIGGER_MSG_HEADER = re.compile(r"^\s*\[Triggering message id:[^\]]+\]\s*", re.IGNORECASE)
 _ATTACHED_CONTEXT_SPLIT = re.compile(r"\r?\n\r?\n--- (?:Attached Context|Context Warnings) ---")
-_AUTO_ATTACHMENT_LINE = re.compile(r"(?m)^\s*@file:[^\r\n]+\r?\n?")
+_AUTO_ATTACHMENT_LINE = re.compile(r"(?m)^[ \t]*@file:[^\r\n]+\r?\n?")
 _TEXT_DOC_HEADER = re.compile(
     r"\[The user sent a (?:text )?document:\s*'([^']+)'\.[^\]]*?(?:saved at:\s*([^\]]+?))?\]\s*",
     re.IGNORECASE,

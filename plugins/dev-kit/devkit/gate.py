@@ -12,17 +12,16 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import time
 
 from . import config, deps, profiles
-from .gitio import (INDEX, WORKTREE, Timeout, blob_size, current_branch, default_base, file_at, first_parent, git, head,
+from .gitio import (INDEX, WORKTREE, Timeout, blob_sizes, blobs_read, current_branch, default_base, file_at, first_parent, git, head,
                     is_ancestor, kit_home, message_of, parallel, read_diff, rev, set_deadline, state_dir, tracked)
 from .lang import Lang, kind_of
 from .msg import t
 from .tasktext import find_task_text, id_regex, lead_id
 from .testdiff import analyze_tests, bare_name
-from .util import Fail, decode, norm, say, short, to_lines
+from .util import Fail, decode, native_path, norm, read_json, say, short, to_lines
 
 ITEMS = ("conflict", "secret", "test_weakened", "task_mismatch", "task_swapped", "branch_base", "test_count", "no_verify",
          "plan_files", "plan_steps", "debug_output", "new_todo", "commented_code", "large_binary", "unknown_import",
@@ -52,7 +51,7 @@ CODE_LIKE = re.compile(r"[;{}]\s*$|^\s*(?:if|for|while|return|var|let|const|auto
 
 # ------------------------------------------------------------------ reading a shell command
 HEREDOC_SUB = re.compile(r"""\$\(\s*cat\s*<<-?\s*(['"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*\n?\s*\)""", re.S)
-HEREDOC_IN = re.compile(r"""<<-?\s*(['"]?)(\w+)\1[^\n]*\n(.*?)\n[ \t]*\2[ \t]*(?:\n|$)""", re.S)
+HEREDOC_IN = re.compile(r"""<<-?[ \t]*(['"]?)([A-Za-z_]\w*)\1([^\n]*)\n(.*?)(?:^|\n)[ \t]*\2[ \t]*(?=\n|$)""", re.S)
 GIT_VALUE_OPTS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix"}
 COMMIT_VALUE_LONG = {"message", "file", "reuse-message", "reedit-message", "fixup", "squash", "author", "date", "cleanup",
                      "template", "trailer", "pathspec-from-file", "pathspec-file-nul"}
@@ -63,6 +62,91 @@ def mentions_commit(command: str) -> bool:
     return "commit" in command and "git" in command and bool(re.search(r"\bgit\b[^\n]*?\bcommit\b|\bgit\b[\s\S]{0,200}\bcommit\b", command))
 
 
+def _split(text: str):
+    """A shell command -> its simple commands as lists of words, with "(" and ")" kept as items of their own.
+    Knows quotes, comments, new lines, continued lines and redirections (`2>&1`, `> file` are not words of the
+    command). ValueError when a quote is not closed."""
+    segs: list = []
+    words: list = []
+    cur = None                                   # the word being read; None between words ("" is a word: -m "")
+    skip = False                                 # the next word is the target of a redirection
+    i, n = 0, len(text)
+
+    def word():
+        nonlocal cur, skip
+        if cur is not None:
+            if skip:
+                skip = False
+            else:
+                words.append(cur)
+        cur = None
+
+    def command():
+        nonlocal words, skip
+        word()
+        skip = False
+        if words:
+            segs.append(words)
+        words = []
+
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if text.startswith("\\\r\n", i) or text.startswith("\\\n", i):
+                i += 3 if text[i + 1] == "\r" else 2
+                continue
+            if i + 1 >= n:
+                raise ValueError("no escaped character")
+            cur = (cur or "") + text[i + 1]
+            i += 2
+        elif ch == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                raise ValueError("no closing quotation")
+            cur = (cur or "") + text[i + 1:end]
+            i = end + 1
+        elif ch == '"':
+            i += 1
+            cur = cur or ""
+            while True:
+                if i >= n:
+                    raise ValueError("no closing quotation")
+                if text[i] == '"':
+                    break
+                if text[i] == "\\" and i + 1 < n and text[i + 1] in '"\\\n':
+                    cur += "" if text[i + 1] == "\n" else text[i + 1]
+                    i += 2
+                    continue
+                cur += text[i]
+                i += 1
+            i += 1
+        elif ch in " \t\r":
+            word()
+            i += 1
+        elif ch == "#" and cur is None:
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif ch in "<>" or ch == "&" and text[i + 1:i + 2] == ">":
+            if cur is not None and not cur.isdigit():       # `2>`: the number belongs to the redirection
+                word()
+            cur = None
+            while i < n and text[i] in "<>&|":
+                i += 1
+            skip = True
+        elif ch in ";&|\n":
+            command()
+            i += 1
+        elif ch in "()":
+            command()
+            segs.append([ch])
+            i += 1
+        else:
+            cur = (cur or "") + ch
+            i += 1
+    command()
+    return segs
+
+
 def _tokens(command: str):
     texts: list = []
 
@@ -71,37 +155,76 @@ def _tokens(command: str):
         return "__DEVKIT_TEXT_%d__" % (len(texts) - 1)
     body = HEREDOC_SUB.sub(keep, command)
     stdin = None
-    m = HEREDOC_IN.search(body)
-    if m:
-        stdin = m.group(3)
-        body = body[:m.start()] + " " + body[m.end():]
+    while True:                                  # what a here-document holds is text, not commands
+        m = HEREDOC_IN.search(body)
+        if not m:
+            break
+        stdin = m.group(4) if stdin is None else stdin
+        body = body[:m.start()] + " " + m.group(3) + body[m.end():]
     try:
-        lex = shlex.shlex(body, posix=True, punctuation_chars=";&|()")
-        lex.whitespace_split = True
-        lex.commenters = ""
-        toks = list(lex)
+        segs = _split(body)
     except ValueError:
         return None, stdin, texts
-    segs, cur = [], []
-    for tok in toks:
-        if tok and set(tok) <= set(";&|()"):
-            if cur:
-                segs.append(cur)
-            cur = []
+    return [[re.sub(r"__DEVKIT_TEXT_(\d+)__", lambda x: texts[int(x.group(1))], w) for w in seg] for seg in segs], stdin, texts
+
+
+# words that only stand in front of a command
+LEAD = {"command", "exec", "sudo", "env", "time", "nohup", "nice", "builtin", "call", "then", "do", "else", "if", "elif", "while",
+        "until", "!", "{", "winpty"}
+
+
+def _strip_lead(seg: list) -> list:
+    i = 0
+    while i < len(seg):
+        if seg[i] in LEAD or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[i]):
+            i += 1
+        elif seg[i] == "timeout" and i + 1 < len(seg):
+            i += 1
+            while i < len(seg) and (seg[i].startswith("-") or re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", seg[i])):
+                i += 1
         else:
-            cur.append(re.sub(r"__DEVKIT_TEXT_(\d+)__", lambda x: texts[int(x.group(1))], tok))
-    if cur:
-        segs.append(cur)
-    return segs, stdin, texts
+            break
+    return seg[i:]
+
+
+def _inner_script(seg: list):
+    """`bash -c "..."`, `cmd /c ...`, `powershell -Command "..."`, `eval ...` -> the command line they run, else None."""
+    name = re.split(r"[\\/]", seg[0])[-1].lower() if seg else ""
+    name = name[:-4] if name.endswith(".exe") else name
+    if name in ("bash", "sh", "zsh", "dash"):
+        for i, a in enumerate(seg[1:], 1):
+            if re.fullmatch(r"-[a-z]*c", a):
+                return seg[i + 1] if i + 1 < len(seg) else None
+            if not a.startswith("-"):
+                return None
+    elif name == "eval":
+        return " ".join(seg[1:])
+    elif name in ("cmd", "powershell", "pwsh"):
+        for i, a in enumerate(seg[1:], 1):
+            if a.lower() in (("/c", "/k", "//c", "//k") if name == "cmd" else ("-command", "-c")):
+                rest = seg[i + 1:]
+                text = rest[0] if len(rest) == 1 else " ".join('"%s"' % w if re.search(r"\s", w) else w for w in rest)
+                return text.replace("\\", "/")               # there the backslash is a path separator
+    return None
+
+
+def _expand(segs: list, depth: int = 0) -> list:
+    out = []
+    for seg in segs:
+        seg = _strip_lead(seg)
+        script = _inner_script(seg) if depth < 4 else None
+        inner = _tokens(script)[0] if script else None
+        if inner:
+            out += [["("]] + _expand(inner, depth + 1) + [[")"]]
+        elif seg:
+            out.append(seg)
+    return out
 
 
 def _git_call(seg: list[str]):
     """(git-level -C folders, subcommand, its arguments) when the segment runs git, else None."""
+    seg = _strip_lead(seg)
     i = 0
-    while i < len(seg) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[i]):
-        i += 1                                   # VAR=value before the command
-    if i < len(seg) and seg[i] in ("command", "exec", "sudo", "env"):
-        i += 1
     if i >= len(seg) or not re.search(r"(?:^|[\\/])git(?:\.exe)?$", seg[i]):
         return None
     i += 1
@@ -120,24 +243,46 @@ def _git_call(seg: list[str]):
     return dirs, seg[i], seg[i + 1:]
 
 
+def _under(folder: str, path: str) -> str:
+    path = native_path(os.path.expandvars(path))
+    return path if os.path.isabs(path) else os.path.join(folder, path)
+
+
 def parse_command(command: str, cwd: str) -> dict | None:
-    """The first `git commit` in a shell command -> {cwd, all, amend, message, message_known, paths, adds, dry_run}.
-    `adds` are the `git add` calls that run before it in the same command. None when there is no commit."""
+    """The `git commit` of a shell command -> {cwd, all, amend, message, message_known, paths, adds, dry_run}.
+    `adds` are the `git add` calls that run before it in the same command. Several commits in one command are looked at
+    as one, so nothing the later ones record is missed. None when there is no commit."""
     if not mentions_commit(command):
         return None
+    cwd = native_path(cwd)
     segs, stdin, _ = _tokens(command)
     if segs is None:
         return {"cwd": cwd, "all": False, "amend": False, "message": None, "message_known": False, "paths": [], "adds": [],
                 "dry_run": False, "unparsed": True}
     here = cwd
-    adds = []
-    queue = list(segs)
-    while queue:
-        seg = queue.pop(0)
-        if seg and seg[0] in ("cd", "pushd") and len(seg) >= 2:
-            here = seg[1] if os.path.isabs(seg[1]) else os.path.join(here, seg[1])
-            if len(seg) > 2:
-                queue.insert(0, seg[2:])         # a newline-separated command after the folder
+    before: list = []                                # folders to come back to: ( ... ) and pushd
+    adds: list = []
+    found: list = []
+    for seg in _expand(segs):
+        if seg == ["("]:
+            before.append(("(", here))
+            continue
+        if seg == [")"]:
+            while before:
+                kind, folder = before.pop()
+                if kind == "(":
+                    here = folder
+                    break
+            continue
+        if seg[0] in ("cd", "pushd", "popd", "chdir"):
+            to = [w for w in seg[1:] if w not in ("--", "-P", "-L", "/d", "/D")]
+            if seg[0] == "popd":
+                if before and before[-1][0] == "pushd":
+                    here = before.pop()[1]
+            elif to and to[0] != "-":
+                if seg[0] == "pushd":
+                    before.append(("pushd", here))
+                here = _under(here, to[0])
             continue
         call = _git_call(seg)
         if not call:
@@ -145,93 +290,109 @@ def parse_command(command: str, cwd: str) -> dict | None:
         dirs, sub, args = call
         where = here
         for d in dirs:
-            where = d if os.path.isabs(d) else os.path.join(where, d)
+            where = _under(where, d)
         if sub in ("add", "stage"):
             specs = [a for a in args if not a.startswith("-")]
             flags = [a for a in args if a.startswith("-")]
             every = any(f in ("-A", "--all") for f in flags) or (not specs and any(f in ("-u", "--update") for f in flags))
             adds.append({"cwd": where, "all": every, "update": any(f in ("-u", "--update") for f in flags),
                          "specs": specs, "dry": any(f in ("-n", "--dry-run") for f in flags)})
-            continue
-        if sub != "commit":
-            continue
-        info = {"cwd": where, "all": False, "amend": False, "message": None, "message_known": False, "paths": [],
-                "adds": [a for a in adds if not a["dry"]], "dry_run": False, "unparsed": False}
-        msgs, file_arg, reuse, fixup, no_edit = [], None, None, None, False
-        i = 0
-        while i < len(args):
-            a = args[i]
-            nxt = args[i + 1] if i + 1 < len(args) else ""
-            if a == "--":
-                info["paths"] += args[i + 1:]
-                break
-            if a.startswith("--"):
-                name, eq, val = a[2:].partition("=")
-                if name in COMMIT_VALUE_LONG and not eq:
-                    val, i = nxt, i + 1
-                if name == "message":
-                    msgs.append(val)
-                elif name == "file":
-                    file_arg = val
-                elif name in ("reuse-message", "reedit-message"):
-                    reuse = val
-                elif name in ("fixup", "squash"):
-                    fixup = val
-                elif name == "all":
+        elif sub == "commit":
+            info = _commit_args(args, where, stdin)
+            info["adds"] = [a for a in adds if not a["dry"]]
+            found.append(info)
+    real = [x for x in found if not x["dry_run"]] or found[:1]
+    if not real:
+        return None
+    info = real[0]
+    for more in real[1:]:
+        if os.path.normcase(os.path.normpath(more["cwd"])) != os.path.normcase(os.path.normpath(info["cwd"])):
+            continue                                 # another folder: only the first repository is looked at
+        info["adds"] = more["adds"]
+        info["all"] = info["all"] or more["all"]
+        info["paths"] = info["paths"] + more["paths"] if info["paths"] and more["paths"] else []
+        info["message_known"] = info["message_known"] and more["message_known"]
+        info["message"] = "\n\n".join(m for m in (info["message"], more["message"]) if m) or None
+    return info
+
+
+def _commit_args(args: list, where: str, stdin: str | None) -> dict:
+    """The options of one `git commit`."""
+    info = {"cwd": where, "all": False, "amend": False, "message": None, "message_known": False, "paths": [], "adds": [],
+            "dry_run": False, "unparsed": False}
+    msgs, file_arg, reuse, fixup, no_edit = [], None, None, None, False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else ""
+        if a == "--":
+            info["paths"] += args[i + 1:]
+            break
+        if a.startswith("--"):
+            name, eq, val = a[2:].partition("=")
+            if name in COMMIT_VALUE_LONG and not eq:
+                val, i = nxt, i + 1
+            if name == "message":
+                msgs.append(val)
+            elif name == "file":
+                file_arg = val
+            elif name in ("reuse-message", "reedit-message"):
+                reuse = val
+            elif name in ("fixup", "squash"):
+                fixup = val
+            elif name == "all":
+                info["all"] = True
+            elif name == "amend":
+                info["amend"] = True
+            elif name == "no-edit":
+                no_edit = True
+            elif name == "dry-run":
+                info["dry_run"] = True
+        elif a.startswith("-") and len(a) > 1:
+            j = 1
+            while j < len(a):
+                c = a[j]
+                if c in "mFCct":
+                    val = a[j + 1:]
+                    if not val:
+                        val, i = nxt, i + 1
+                    if c == "m":
+                        msgs.append(val)
+                    elif c == "F":
+                        file_arg = val
+                    elif c in "Cc":
+                        reuse = val
+                    break
+                if c == "a":
                     info["all"] = True
-                elif name == "amend":
-                    info["amend"] = True
-                elif name == "no-edit":
-                    no_edit = True
-                elif name == "dry-run":
-                    info["dry_run"] = True
-            elif a.startswith("-") and len(a) > 1:
-                j = 1
-                while j < len(a):
-                    c = a[j]
-                    if c in "mFCct":
-                        val = a[j + 1:]
-                        if not val:
-                            val, i = nxt, i + 1
-                        if c == "m":
-                            msgs.append(val)
-                        elif c == "F":
-                            file_arg = val
-                        elif c in "Cc":
-                            reuse = val
-                        break
-                    if c == "a":
-                        info["all"] = True
-                    elif c in "uS":
-                        break                    # optional attached value
-                    j += 1
-            else:
-                info["paths"].append(a)
-            i += 1
-        if msgs:
-            info["message"] = "\n\n".join(msgs)
-        elif file_arg:
-            if file_arg == "-":
-                info["message"] = stdin
-            else:
-                path = file_arg if os.path.isabs(file_arg) else os.path.join(where, file_arg)
-                try:
-                    with open(path, "rb") as fh:
-                        info["message"] = decode(fh.read())
-                except OSError:
-                    info["message"] = None
-        elif reuse:
-            info["reuse"] = reuse
-        elif fixup:
-            info["fixup"] = fixup
-        elif info["amend"] and no_edit:
-            info["reuse"] = "HEAD"
-        msg = info["message"]
-        info["message_known"] = (msg is not None and not re.search(r"\$\(|`|\$\{?[A-Za-z_]", msg)) or bool(info.get("reuse") or info.get("fixup"))
-        if msg is not None and not info["message_known"]:
-            info["message"] = None
-        return info
-    return None
+                elif c in "uS":
+                    break                        # optional attached value
+                j += 1
+        else:
+            info["paths"].append(a)
+        i += 1
+    if msgs:
+        info["message"] = "\n\n".join(msgs)
+    elif file_arg:
+        if file_arg == "-":
+            info["message"] = stdin
+        else:
+            try:
+                with open(_under(where, file_arg), "rb") as fh:
+                    info["message"] = decode(fh.read())
+            except OSError:
+                info["message"] = None
+    elif reuse:
+        info["reuse"] = reuse
+    elif fixup:
+        info["fixup"] = fixup
+    elif info["amend"] and no_edit:
+        info["reuse"] = "HEAD"
+    msg = info["message"]
+    info["message_known"] = (msg is not None and not re.search(r"\$\(|`|\$\{?[A-Za-z_]", msg)) or bool(info.get("reuse") or info.get("fixup"))
+    if msg is not None and not info["message_known"]:
+        info["message"] = None
+    return info
 
 
 # ------------------------------------------------------------------ what a commit will record
@@ -240,6 +401,10 @@ def _untracked(repo) -> list[str]:
 
 
 def _rel_spec(repo, cwd: str, spec: str) -> str:
+    top = re.match(r":(?:/|\(top\))", spec)                      # `:/x` counts from the top of the repository
+    if top:
+        return spec[top.end():].strip("/")
+    spec = native_path(spec)
     full = os.path.normpath(spec if os.path.isabs(spec) else os.path.join(cwd, spec))
     try:
         rel = os.path.relpath(full, str(repo)).replace("\\", "/")
@@ -275,10 +440,10 @@ def commit_files(repo, info: dict) -> tuple[str | None, list[dict]]:
     top = head(repo)
     old = (first_parent(repo, top) if info.get("amend") else top) if top else None
     adds = info.get("adds", [])
-    every = info.get("all") or any(a["all"] for a in adds)
+    every = info.get("all") or any(a["all"] and not a["specs"] for a in adds)
     specs = [_rel_spec(repo, a["cwd"], s) for a in adds for s in a["specs"]]
     paths = [_rel_spec(repo, info.get("cwd") or str(repo), p) for p in info.get("paths", [])]
-    new_specs = [s for a in adds if not a["update"] for s in ([_rel_spec(repo, a["cwd"], ".")] if a["all"] and not a["specs"]
+    new_specs = [s for a in adds if not a["update"] for s in ([""] if a["all"] and not a["specs"]      # `git add -A` in a subfolder adds everywhere
                                                                else [_rel_spec(repo, a["cwd"], x) for x in a["specs"]])]
     wide = bool(every or specs or paths)
     staged_d, disk_d, untracked = parallel(lambda: read_diff(repo, old, INDEX),
@@ -308,13 +473,23 @@ def _finding(item, cls, file="", line=0, text="", detail="", fix="", subject="")
             "key": "%s:%s" % (item, subject or file)}
 
 
+def looks_secret(text: str) -> bool:
+    """Not a placeholder, and for the loose `sk-...` shape not a hyphenated name (sk-my-long-css-class-name-...)."""
+    if FAKE_SECRET.search(text) or len(set(text)) <= 6:
+        return False
+    return not text.startswith("sk-") or bool(re.search(r"\d", text) and re.search(r"[A-Z]", text))
+
+
 def hygiene(repo, files: list[dict], cfg: dict, profile, default_rev: str = INDEX) -> list[dict]:
     out = []
     dbg = profiles.debug_pattern(profile)
+    sizes: dict = {}
+    for r in {f.get("rev", default_rev) for f in files if f["binary"]}:
+        sizes.update(blob_sizes(repo, r, [f["path"] for f in files if f["binary"] and f.get("rev", default_rev) == r]))
     for f in files:
         if f["binary"]:
             if f["status"] in "AM":
-                size = blob_size(repo, f.get("rev", default_rev), f["path"]) or 0
+                size = sizes.get(f["path"]) or 0
                 if size >= int(cfg.get("large_binary_kb") or 1024) * 1024:
                     out.append(_finding("large_binary", "warn", f["path"], 0, "", t("gate.large_binary", size // 1024)))
             continue
@@ -325,7 +500,7 @@ def hygiene(repo, files: list[dict], cfg: dict, profile, default_rev: str = INDE
             if CONFLICT_RE.match(text):
                 out.append(_finding("conflict", "block", f["path"], no, short(text, 60), t("gate.conflict"), t("gate.conflict.fix")))
             m = SECRET_RE.search(text)
-            if m and not FAKE_SECRET.search(m.group(0)) and len(set(m.group(0))) > 6:
+            if m and looks_secret(m.group(0)):
                 out.append(_finding("secret", "block", f["path"], no, m.group(0)[:6] + "…", t("gate.secret"), t("gate.secret.fix")))
             if not code_file:
                 continue
@@ -526,7 +701,14 @@ def evaluate(repo, cfg: dict, *, info: dict | None = None, target: str | None = 
     """All findings for a commit about to be made (`info` from parse_command) or for commits already made (`target`)."""
     from . import anchor                                     # late: anchor imports gate for its own checks
     t0 = time.monotonic()
-    (base, _), top, branch, files_all = parallel(lambda: default_base(repo, cfg.get("base")), lambda: head(repo),
+    def base_of():
+        try:
+            return default_base(repo, cfg.get("base"))[0], None
+        except Timeout:
+            raise
+        except Fail as exc:                              # a `base` that does not exist must not switch every check off
+            return default_base(repo, None)[0], str(exc)
+    (base, no_base), top, branch, files_all = parallel(base_of, lambda: head(repo),
                                                  lambda: current_branch(repo), lambda: tracked(repo))
     profile = profiles.active(cfg, files_all)
     active = anchor.load_task(repo)
@@ -595,34 +777,40 @@ def evaluate(repo, cfg: dict, *, info: dict | None = None, target: str | None = 
     else:
         names = {os.path.basename(x) for x in files_all}
 
-    findings = []
-    findings += hygiene(repo, files, cfg, profile, new if target else INDEX)
-    findings += weakened(repo, old, new, files, message, known)
-    new_tests = []
-    if task and task.get("sheet_parsed"):
-        if target or task_old == old:
-            new_tests = analyze_tests(repo, old, new, files)["new_tests"]
-        else:
-            by_name: dict = {}
-            for o, n, fs in ((task_old, task_new, read_diff(repo, task_old, task_new) if task_old != task_new else []), (old, new, files)):
-                for nt in (analyze_tests(repo, o, n, fs)["new_tests"] if fs else []):
-                    by_name[nt["name"]] = nt
-            new_tests = list(by_name.values())
-    findings += task_findings(repo, task, title, branch_of, files, task_files, new_tests, wip, range_titles, names)
-    findings += branch_finding(repo, base, start, branch if not target else "", cfg, bool(task_id) or bool(target))
-    findings += import_findings(repo, files, profile) if not target else import_findings_range(repo, old, new, files, profile)
-    for extra in _extensions():
-        try:
-            findings += extra(repo, cfg, files=files, task=task, target=target, old=old, new=new, top=top)
-        except Timeout:
-            raise
-        except Exception as exc:                         # one broken extension must not stop the gate
-            findings.append(_finding(getattr(extra, "ITEM", "cochange_missing"), "warn", "", 0, "", "check failed: %s" % exc))
-    findings.sort(key=lambda f: (CLASS_ORDER[f["cls"]], ITEMS.index(f["item"]), f["file"], f["line"]))
-    return {"findings": findings, "what": what, "target": target, "title": title, "task": (task or {}).get("id"),
-            "task_sheet": (task or {}).get("sheet"), "wip": wip, "message_known": known, "base": base, "files": len(files),
-            "elapsed": time.monotonic() - t0, "mode": cfg.get("gate", "warn"), "source": source, "head": top,
-            "profile": getattr(profile, "NAME", None)}
+    texts = [f for f in files if not f["binary"] and f["kind"] in ("코드", "테스트")]
+    wanted = [(f.get("rev", new), f["path"]) for f in texts if f["status"] != "D"]
+    wanted += [(old, f["old_path"]) for f in texts if f["status"] != "A"]
+    with blobs_read(repo, wanted):
+        findings = []
+        if no_base:
+            findings.append(_finding("branch_base", "warn", "", 0, "", no_base, t("gate.base.fix"), "nobase"))
+        findings += hygiene(repo, files, cfg, profile, new if target else INDEX)
+        findings += weakened(repo, old, new, files, message, known)
+        new_tests = []
+        if task and task.get("sheet_parsed"):
+            if target or task_old == old:
+                new_tests = analyze_tests(repo, old, new, files)["new_tests"]
+            else:
+                by_name: dict = {}
+                for o, n, fs in ((task_old, task_new, read_diff(repo, task_old, task_new) if task_old != task_new else []), (old, new, files)):
+                    for nt in (analyze_tests(repo, o, n, fs)["new_tests"] if fs else []):
+                        by_name[nt["name"]] = nt
+                new_tests = list(by_name.values())
+        findings += task_findings(repo, task, title, branch_of, files, task_files, new_tests, wip, range_titles, names)
+        findings += branch_finding(repo, base, start, branch if not target else "", cfg, bool(task_id) or bool(target))
+        findings += import_findings(repo, files, profile) if not target else import_findings_range(repo, old, new, files, profile)
+        for extra in _extensions():
+            try:
+                findings += extra(repo, cfg, files=files, task=task, target=target, old=old, new=new, top=top)
+            except Timeout:
+                raise
+            except Exception as exc:                         # one broken extension must not stop the gate
+                findings.append(_finding(getattr(extra, "ITEM", "cochange_missing"), "warn", "", 0, "", "check failed: %s" % exc))
+        findings.sort(key=lambda f: (CLASS_ORDER[f["cls"]], ITEMS.index(f["item"]), f["file"], f["line"]))
+        return {"findings": findings, "what": what, "target": target, "title": title, "task": (task or {}).get("id"),
+                "task_sheet": (task or {}).get("sheet"), "wip": wip, "message_known": known, "base": base, "files": len(files),
+                "elapsed": time.monotonic() - t0, "mode": cfg.get("gate", "warn"), "source": source, "head": top,
+                "profile": getattr(profile, "NAME", None)}
 
 
 def import_findings_range(repo, old, new, files, profile) -> list[dict]:
@@ -684,10 +872,7 @@ def decide(repo, result: dict, record: bool = True) -> dict:
     mode = result["mode"]
     findings = result["findings"]
     path = state_dir(repo, make=mode == "block" and record) / "gate_blocks.json"
-    try:
-        counts = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        counts = {}
+    counts = {k: n for k, n in (read_json(path) or {}).items() if isinstance(n, int)}
     action, lines = None, []
     if mode == "block":
         blocks = [f for f in findings if f["cls"] == "block"]

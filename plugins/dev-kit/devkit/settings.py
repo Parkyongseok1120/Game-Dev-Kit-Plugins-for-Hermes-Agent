@@ -29,8 +29,11 @@ def run(args) -> int:
         path = config.save(repo, args.key, value)
         say("%s = %s  (%s)" % (args.key, json.dumps(value, ensure_ascii=False), path))
         return 0
-    cfg = config.load(repo)
+    issues: list = []
+    cfg = config.load(repo, issues)
     say("# %s" % (state_dir(repo, make=False) / "config.json"))
     for k in sorted(cfg):
         say("%s = %s" % (k, json.dumps(cfg[k], ensure_ascii=False)))
+    for line in issues:
+        say("! " + line)
     return 0

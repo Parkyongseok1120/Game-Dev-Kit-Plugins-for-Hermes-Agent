@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .gitio import NO_WINDOW
 from .msg import t
+from .util import decode, native_path
 
 MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
 _JSON_GAME_EXTS = frozenset({".uproject", ".uplugin"})
@@ -29,18 +30,121 @@ _UE_MACRO_RE = re.compile(r"\b(UCLASS|USTRUCT|UENUM|UPROPERTY|UFUNCTION|UINTERFA
 
 def _check_json_file(p: Path) -> str | None:
     try:
-        json.loads(p.read_text(encoding="utf-8-sig"))
+        raw = p.read_bytes()
+        if not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            try:
+                raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                return f"{p.name}:{raw.count(bytes([10]), 0, exc.start) + 1}: not saved as UTF-8 (Unreal shows this text broken)"
+        json.loads(decode(raw))
         return None
     except json.JSONDecodeError as exc:
         return f"{p.name}:{exc.lineno}:{exc.colno}: {exc.msg}"
-    except OSError:
+    except (OSError, RecursionError):
         return None
+
+
+_DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w*)")
+_NUMBER = re.compile(r"(?<![\w])[0-9][0-9A-Za-z_.']*$")
+
+
+def _end_of_directive(src: str, i: int) -> int:
+    """The end of a preprocessor line, lines continued with a backslash included. Its text is no code: `#error don't`,
+    `#define BEGIN {`."""
+    while True:
+        nl = src.find("\n", i)
+        if nl < 0:
+            return len(src)
+        if src[nl - 1:nl] != "\\":
+            return nl
+        i = nl + 1
+
+
+def _skip_branch(src: str, i: int) -> int:
+    """From inside a branch that is not compiled (`#if 0`): the start of the #else, #elif or #endif that ends it."""
+    depth = 0
+    while i < len(src):
+        nl = src.find("\n", i)
+        nl = len(src) if nl < 0 else nl
+        m = _DIRECTIVE.match(src, i, nl)
+        if m:
+            word = m.group(1)
+            if word in ("if", "ifdef", "ifndef"):
+                depth += 1
+            elif depth == 0 and word in ("else", "elif", "elifdef", "elifndef", "endif"):
+                return i
+            elif word == "endif":
+                depth -= 1
+        i = nl + 1
+    return len(src)
+
+
+def _cs_string(src: str, i: int) -> int:
+    """The end of the C# string that starts at i with any of $ @ in front, holes `{...}` with their own strings included."""
+    n, dollars, verbatim = len(src), 0, False
+    while src[i] in "$@":
+        dollars += src[i] == "$"
+        verbatim = verbatim or src[i] == "@"
+        i += 1
+    quotes = 0
+    while i + quotes < n and src[i + quotes] == '"':
+        quotes += 1
+    if quotes >= 3 and not verbatim:                       # raw string: ends at as many quotes
+        end = src.find('"' * quotes, i + quotes)
+        if end < 0:
+            return n
+        end += quotes
+        while end < n and src[end] == '"':
+            end += 1
+        return end
+    i += 1
+    while i < n:
+        c = src[i]
+        if c == "\\" and not verbatim:
+            i += 2
+        elif c == '"':
+            if verbatim and src[i + 1:i + 2] == '"':
+                i += 2
+                continue
+            return i + 1
+        elif c == "\n" and not verbatim:
+            return i
+        elif dollars and c == "{":
+            if src[i + 1:i + 2] == "{":
+                i += 2
+                continue
+            i = _cs_hole(src, i + 1, verbatim)
+        else:
+            i += 1
+    return n
+
+
+def _cs_hole(src: str, i: int, verbatim: bool) -> int:
+    depth = 0
+    while i < len(src):
+        c = src[i]
+        if c == '"' or c in "$@" and re.match(r'[$@]+"', src[i:i + 4]):
+            i = _cs_string(src, i)
+            continue
+        if c == "'" and (m := re.match(r"'(?:\\.[^'\n]*|[^'\\\n])'", src[i:i + 12])):
+            i += m.end()
+            continue
+        if c == "\n" and not verbatim:
+            return i                                       # unclosed: go on with the next line
+        if c in "({[":
+            depth += 1
+        elif c in ")]" or c == "}" and depth:
+            depth -= 1
+        elif c == "}":
+            return i + 1
+        i += 1
+    return i
 
 
 def _check_c_like(p: Path) -> str | None:
     """Fast lexer-aware bracket balance check for C/C++/C#, plus unclosed Unreal macro parens."""
     try:
-        src = p.read_text(encoding="utf-8-sig", errors="replace")
+        src = decode(p.read_bytes()).replace("\r\n", "\n")
     except OSError:
         return None
 
@@ -51,13 +155,38 @@ def _check_c_like(p: Path) -> str | None:
     stack: list[tuple[str, int]] = []
     match = {")": "(", "}": "{", "]": "["}
     expected = {"(": ")", "{": "}", "[": "]"}
+    ifs: list[list] = []         # for each open #if: [brackets open before it, brackets open after its first compiled branch, `#if 0` now]
+    fresh = True                 # nothing but spaces so far on this line
 
     while i < n:
         ch = src[i]
         if ch == "\n":
             line += 1
             i += 1
+            fresh = True
             continue
+        if ch == "#" and fresh:
+            word = _DIRECTIVE.match(src, i).group(1)
+            end = _end_of_directive(src, i)
+            if word in ("if", "ifdef", "ifndef"):
+                dead = bool(re.match(r"#[ \t]*if[ \t]+(?:0|false)[ \t]*(?:/[/*].*)?$", src[i:end]))
+                ifs.append([list(stack), None, dead])
+                if dead:
+                    end = max(end, _skip_branch(src, end + 1) - 1)
+            elif word in ("else", "elif", "elifdef", "elifndef") and ifs:
+                # each branch starts from what was open before the #if; only one of them is compiled
+                if ifs[-1][1] is None and not ifs[-1][2]:
+                    ifs[-1][1] = list(stack)
+                ifs[-1][2] = False
+                stack = list(ifs[-1][0])
+            elif word == "endif" and ifs:
+                first = ifs.pop()[1]
+                stack = first if first is not None else stack
+            line += src.count("\n", i, end)
+            i = end
+            continue
+        if ch not in " \t\r":
+            fresh = False
         # Line comment //
         if ch == "/" and i + 1 < n and src[i + 1] == "/":
             nl = src.find("\n", i + 2)
@@ -87,20 +216,15 @@ def _check_c_like(p: Path) -> str | None:
                     line += src.count("\n", i, end + len(close_seq))
                     i = end + len(close_seq)
                     continue
-        # C# verbatim string @"..." (or $@"..." / @$"...")
-        if is_cs and ch == "@" and i + 1 < n and src[i + 1] == '"':
-            j = i + 2
-            while j < n:
-                if src[j] == "\n":
-                    line += 1
-                elif src[j] == '"':
-                    if j + 1 < n and src[j + 1] == '"':
-                        j += 2
-                        continue
-                    j += 1
-                    break
-                j += 1
+        # C# strings: "...", $"...{x}...", @"...", $@"...", """..."""
+        if is_cs and (ch == '"' or ch in "$@" and re.match(r'[$@]+"', src[i:i + 8])):
+            j = _cs_string(src, i)
+            line += src.count("\n", i, j)
             i = j
+            continue
+        # C++ digit separator: 1'000'000
+        if ch == "'" and not is_cs and src[i + 1:i + 2].isalnum() and _NUMBER.search(src, max(0, i - 40), i):
+            i += 1
             continue
         # Standard string or char literal
         if ch in ('"', "'"):
@@ -112,14 +236,13 @@ def _check_c_like(p: Path) -> str | None:
                     j += 2
                     continue
                 if c == "\n":
-                    line += 1
-                    j += 1
                     break
                 if c == quote:
                     j += 1
                     break
                 j += 1
-            i = j
+            line += src.count("\n", i, j)               # a string continued with a backslash
+            i = min(j, n)
             continue
         if ch in "({[":
             stack.append((ch, line))
@@ -147,7 +270,7 @@ def _check_c_like(p: Path) -> str | None:
 def _check_gdscript(p: Path) -> str | None:
     """Fast bracket balance check for GDScript (.gd), skipping # comments and quoted strings."""
     try:
-        src = p.read_text(encoding="utf-8-sig", errors="replace")
+        src = decode(p.read_bytes()).replace("\r\n", "\n")
     except OSError:
         return None
 
@@ -185,14 +308,13 @@ def _check_gdscript(p: Path) -> str | None:
                     j += 2
                     continue
                 if src[j] == "\n":
-                    line += 1
-                    j += 1
                     break
                 if src[j] == ch:
                     j += 1
                     break
                 j += 1
-            i = j
+            line += src.count("\n", i, j)
+            i = min(j, n)
             continue
         if ch in "({[":
             stack.append((ch, line))
@@ -215,7 +337,7 @@ def _check_ps1(p: Path) -> str | None:
         return None
     escaped = str(p).replace("'", "''")
     script = (
-        "$e = $null; $t = $null; "
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $e = $null; $t = $null; "
         f"[void][System.Management.Automation.Language.Parser]::ParseFile('{escaped}', [ref]$t, [ref]$e); "
         "if ($e -and $e.Count -gt 0) { "
         "  $e | Select-Object -First 3 | ForEach-Object { "
@@ -227,7 +349,7 @@ def _check_ps1(p: Path) -> str | None:
         cp = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=3.0, creationflags=NO_WINDOW,
+            timeout=8.0, creationflags=NO_WINDOW,
         )
         if cp.returncode != 0 and (cp.stdout or "").strip():
             first = (cp.stdout or "").strip().splitlines()[:2]
@@ -240,10 +362,10 @@ def _check_ps1(p: Path) -> str | None:
 def check_file(path: str | Path, cfg: dict | None = None) -> str | None:
     """Return a short warning string on syntax error, or None when clean / unsupported."""
     cfg = cfg or {}
-    if str(cfg.get("quicklint") or "on").strip().lower() == "off":
+    if cfg.get("quicklint") is False or str(cfg.get("quicklint") or "on").strip().lower() == "off":
         return None
     try:
-        p = Path(path).expanduser().resolve()
+        p = Path(native_path(path)).resolve()
         if not p.is_file() or p.stat().st_size > MAX_BYTES:
             return None
     except OSError:

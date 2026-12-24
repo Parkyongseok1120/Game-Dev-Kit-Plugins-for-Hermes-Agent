@@ -17,7 +17,7 @@ from . import config
 from .gitio import current_branch, find_repo, head, state_dir
 from .msg import t
 from .tasktext import find_task_text, id_regex
-from .util import Fail, read_file, say, short
+from .util import Fail, read_file, read_json, say, short
 
 ID_TOKEN = re.compile(r"(?<![\w#/.\\-])((?:[A-Za-z][A-Za-z0-9]{0,11}-?\d+)|#\d+)(?![\w/\\-])")
 MAX_LINES, MAX_CHARS = 6, 400
@@ -28,11 +28,8 @@ def _path(repo, make: bool = False):
 
 
 def load_task(repo) -> dict | None:
-    try:
-        data = json.loads(_path(repo).read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) and data.get("id") else None
-    except (OSError, ValueError):
-        return None
+    data = read_json(_path(repo))
+    return data if data and isinstance(data.get("id"), str) and data["id"] else None
 
 
 def save_task(repo, data: dict) -> None:

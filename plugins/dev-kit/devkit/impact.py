@@ -49,6 +49,8 @@ def _grep(repo: Path, *words: str) -> dict:
     for w in words:
         args += ["-e", w]
     cp = run_git(repo, "grep", "-n", "-w", "-I", "-z", "--untracked", *args)
+    if cp.returncode > 1:                            # 1 is "no hits"; an error must not read as "no uses"
+        raise Fail(t("git.failed", "grep", cp.stderr.decode("utf-8", "replace").strip()))
     out: dict = defaultdict(list)
     for row in cp.stdout.decode("utf-8", "replace").split("\n"):
         parts = row.split("\0", 2)
@@ -214,7 +216,7 @@ def render(res: dict, limit: int = 60) -> str:
         if res["uses"]:
             L.append(t("impact.uses.summary"))
             for name, n, files in res["uses"]:
-                L.append("    %s: %d곳, 파일 %d개" % (name, n, files))
+                L.append("    " + t("impact.count", name, n, files))
     else:
         code = [p for p in res["places"] if p["role"] == "code"]
         tests = [p for p in res["places"] if p["role"] == "test"]

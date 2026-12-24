@@ -23,7 +23,7 @@ from . import config, deps, folder, gate, profiles
 from .gitio import git, head, run_git, state_dir
 from .lang import SKIP_DIRS, Lang, code_mask, definitions, kind_of
 from .msg import t
-from .util import Fail, decode, say, short
+from .util import Fail, decode, read_json, say, short, strip_dot
 
 VERSION = 3
 MAX_BYTES = 1024 * 1024
@@ -224,12 +224,10 @@ def history(repo: Path, rev: str, limit: int = 500, max_files: int = 50) -> dict
         return _HISTORY[key]
     cache = state_dir(repo, make=False) / "map" / ("history-%s-%d-%d.json" % (rev[:16], limit, max_files))
     if cache.is_file():
-        try:
-            data = json.loads(cache.read_text(encoding="utf-8"))
+        data = read_json(cache)
+        if data and isinstance(data.get("together"), list) and isinstance(data.get("changes"), dict):
             _HISTORY[key] = data
             return data
-        except (OSError, ValueError):
-            pass
     raw = git(repo, "log", "-n", str(limit), "--no-merges", "--no-renames", "--name-only", "--format=%x00%H", rev, check=False)
     now = set(x for x in git(repo, "ls-tree", "-r", "--name-only", "-z", rev, check=False).split("\0") if x)
     changes: Counter = Counter()
@@ -383,12 +381,13 @@ def build(repo: Path, cfg: dict, rev: str) -> dict:
     if pkg:
         try:
             meta = json.loads("\n".join(pkg))
+            meta = meta if isinstance(meta, dict) else {}
             for k in ("main", "module"):
                 if isinstance(meta.get(k), str):
-                    entries.append([meta[k].lstrip("./"), 0, "package.json %s" % k])
+                    entries.append([strip_dot(meta[k]), 0, "package.json %s" % k])
             b = meta.get("bin")
             for v in ([b] if isinstance(b, str) else list(b.values()) if isinstance(b, dict) else []):
-                entries.append([str(v).lstrip("./"), 0, "package.json bin"])
+                entries.append([strip_dot(str(v)), 0, "package.json bin"])
         except ValueError:
             pass
     for hint in getattr(prof, "ENTRY_HINTS", ()) if prof is not None else ():
@@ -460,13 +459,10 @@ def load(repo: Path, cfg: dict | None = None, rebuild: bool = False, save: bool 
         rev = folder.revision(repo)
     path = cache_path(repo, rev, cfg)
     if not rebuild and path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if data.get("version") == VERSION:
-                data["cached"] = True
-                return data
-        except (OSError, ValueError):
-            pass
+        data = read_json(path)
+        if data and data.get("version") == VERSION:
+            data["cached"] = True
+            return data
     data = build(repo, cfg, rev)
     if save:
         try:
@@ -514,8 +510,8 @@ def overview(data: dict, repo: Path, cfg: dict) -> str:
             langs[f["lang"]][0] += 1
             langs[f["lang"]][1] += f["lines"] or 0
     skipped = sum(1 for f in files.values() if f["skipped"] and f["lang"])
-    L.append(t("map.files", _n(len(files)), ", ".join("%s %s" % (k, _n(v)) for k, v in kinds.most_common())))
-    L.append(t("map.langs", ", ".join("%s %s개 %s줄" % (k, _n(v[0]), _n(v[1])) for k, v in
+    L.append(t("map.files", _n(len(files)), ", ".join("%s %s" % (t("kind." + k), _n(v)) for k, v in kinds.most_common())))
+    L.append(t("map.langs", ", ".join(t("map.lang1", k, _n(v[0]), _n(v[1])) for k, v in
                                       sorted(langs.items(), key=lambda kv: -kv[1][1])[:8])))
     if skipped:
         L.append(t("map.skipped", _n(skipped)))
@@ -573,9 +569,9 @@ def overview(data: dict, repo: Path, cfg: dict) -> str:
             L.append("    %s + %s (%d번, 각각 %d·%d번 바뀜)" % (a, b, n, ca, cb))
     L.append("")
     tests = data["tests"]
-    L.append(t("map.tests", tests["files"], ", ".join("%s %d" % kv for kv in tests["patterns"][:5]) or "-"))
+    L.append(t("map.tests", tests["files"], ", ".join("%s %d" % tuple(kv) for kv in tests["patterns"][:5]) or "-"))
     if tests["dirs"]:
-        L.append(t("map.testdirs", ", ".join("%s (%d)" % kv for kv in tests["dirs"][:5])))
+        L.append(t("map.testdirs", ", ".join("%s (%d)" % tuple(kv) for kv in tests["dirs"][:5])))
     no_tests = [name for name, m in mods if m["code"] and not m["tests"]]
     if no_tests and tests["files"]:
         L.append(t("map.notests", len(no_tests), ", ".join(no_tests[:8]) + (" ..." if len(no_tests) > 8 else "")))
@@ -676,7 +672,7 @@ def focus(data: dict, repo: Path, target: str) -> str:
     tests = related_tests(data, members)
     inside = sorted(p for p in members if files[p]["kind"] == "테스트")
     L.append(t("map.focus.tests", len(tests), len(inside)))
-    L += ["    %s (%s)" % kv for kv in tests[:20]]
+    L += ["    %s (%s)" % tuple(kv) for kv in tests[:20]]
     L += ["    %s" % p for p in inside[:20] if p not in dict(tests)]
     defs = [(p, d) for p in sorted(members) for d in data["defs"].get(p, ())]
     L.append(t("map.focus.defs", len(defs)))

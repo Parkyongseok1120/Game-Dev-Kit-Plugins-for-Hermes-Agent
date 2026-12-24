@@ -753,6 +753,34 @@ class TestWithoutGit(unittest.TestCase):
         self.assertTrue(plan.check(repo, config.load(repo), path)["problems"])    # an unfilled form is checked, not refused
 
     # ---- things that go wrong
+    def test_the_saved_map_reads_like_the_new_one(self):
+        folder, repomap, config = self.m("folder"), self.m("repomap"), self.m("config")
+        (self.git / "Tests").mkdir()
+        (self.git / "Tests" / "test_timer.py").write_text("def test_a():\n    pass\n", encoding="utf-8")
+        _git(self.git, "add", ".")
+        _git(self.git, "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-m", "test")
+        repo = folder.find_root(self.git)
+        cfg = config.load(repo)
+        for view, focus in (("overview", None), ("focus", "Source/Timer.cpp"), ("focus", "Tests")):
+            shown = [repomap.view(repo, cfg, view, focus).split("\n", 1)[1] for _ in range(2)]
+            self.assertEqual(shown[0], shown[1])                # the second one comes from the saved JSON
+        self.assertTrue(repomap.load(repo, cfg)["cached"])
+
+    def test_paths_may_be_absolute_and_options_in_any_order(self):
+        folder, review, config = self.m("folder"), self.m("review"), self.m("config")
+        repo = folder.find_root(self.plain)
+        whole = review.facts(repo, config.load(repo), str(self.plain))
+        self.assertEqual(whole["target"], "")
+        self.assertEqual(review.facts(repo, config.load(repo), str(self.plain / "Source"))["target"], "Source")
+        main = importlib.import_module(review.__package__ + ".__main__")
+        for argv in (["review", "new", "--repo", str(repo), str(repo)], ["review", "new", str(repo / "Source"), "--repo", str(repo)]):
+            code, text = main.run_captured(argv)
+            self.assertEqual(code, 0, text)
+        for where in (str(self.plain / "Source" / "Timer.cpp"), "Source", "Timer.cpp"):
+            self.assertEqual(self._state(where=where)["text"].count("Timer.cpp"), 2, where)
+        for where in ("Sorce", str(self.git)):
+            self.assertFalse(self._state(where=where)["ok"], where)
+
     def test_two_reviews_in_one_second_are_two_files(self):
         folder, review, config = self.m("folder"), self.m("review"), self.m("config")
         repo = folder.find_root(self.plain)
@@ -766,7 +794,7 @@ class TestWithoutGit(unittest.TestCase):
         for bad in ("", "  ", None):
             err = self._state(name=bad)["error"]
             self.assertIn('{"name":', err)
-        self.assertTrue(self._state(where=5)["ok"])
+        self.assertIn("5", self._state(where=5)["error"])
         res = json.loads(self.plugin._code_impact({"target": "Remaining", "repo": str(self.plain), "limit": "abc"}))
         self.assertTrue(res["ok"], res)
 
@@ -825,6 +853,257 @@ class TestWithoutGit(unittest.TestCase):
         self.assertLess(time.time() - t0, 5)
         found = check.citations("`Source/My Folder/Timer.cpp:3`")
         self.assertEqual(found[0]["wide"], "Source/My Folder/Timer.cpp")
+
+
+class TestDefectsOfTheFullReview(unittest.TestCase):
+    """One case for each defect the review of 2026-12-25 reproduced, and the inputs that must stay quiet."""
+    CONFLICT = "<<<<<<< HEAD\na\n"
+
+    @classmethod
+    def setUpClass(cls):
+        cls._env = {k: os.environ.get(k) for k in ("DEVKIT_HOME", "DEVKIT_LANG")}
+        os.environ.pop("DEVKIT_LANG", None)
+        cls._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.root = Path(cls._td.name).resolve()
+        cls.dk = _load("devkit_review_test", PLUGINS / "dev-kit" / "__init__.py")
+        cls.calc = _load("calc_review_test", PLUGINS / "calculator" / "hcalc.py")
+        cls.calc_tool = _load("calc_tool_review_test", PLUGINS / "calculator" / "__init__.py")
+        cls.calc_tool._hcalc = cls.calc                     # never this PC's shared copy
+
+        class Ctx:
+            cwd, cfg = "", {}
+
+            def session_cwd(self):
+                return self.cwd
+
+            def get_config(self, key, default=None):
+                return self.cfg.get(key, default)
+        cls.ctx = cls.dk._ctx = Ctx()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dk._ctx = None
+        for k, v in cls._env.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        cls._td.cleanup()
+
+    def setUp(self):
+        self.box = Path(tempfile.mkdtemp(dir=str(self.root)))
+        os.environ["DEVKIT_HOME"] = str(self.box / "home")
+        self.ctx.cfg = {"lang": "ko"}
+        self.dk._errors.clear()
+
+    def repo(self):
+        r = self.box / "repo"
+        r.mkdir()
+        _git(r, "init", "-b", "main")
+        for k, v in (("user.email", "t@example.com"), ("user.name", "T"), ("core.autocrlf", "false")):
+            _git(r, "config", k, v)
+        (r / "a.py").write_text("x = 1\n", encoding="utf-8")
+        _git(r, "add", "-A")
+        _git(r, "commit", "-m", "init")
+        self.ctx.cwd = str(r)
+        return r
+
+    def commit(self, command, **args):
+        out = self.dk.on_pre_tool_call("terminal", dict(args, command=command), tool_call_id="c")
+        return (out or {}).get("action")
+
+    def test_every_way_to_write_a_commit_is_seen(self):
+        parse = self.dk.gate.parse_command
+        for command in ('git commit -m x 2>&1 | tail -5', 'git commit -m x > out.txt', 'git commit -m x &> o', 'git commit -m x # note',
+                        'bash -c "git commit -m x"', "sh -c 'git add -A && git commit -m x'", 'cmd /c "git commit -m x"',
+                        'powershell -Command "git commit -m x"', 'if true; then git commit -m x; fi', '{ git commit -m x; }',
+                        '! git commit -m x', 'time git commit -m x', 'A=1 git commit -m x', 'timeout 60 git commit -m x',
+                        'git status\ngit commit -m x', 'git status && \\\ngit commit -m x', 'git commit \\\n  -m x',
+                        'cat <<EOF > n.txt && git commit -m x\ntext\nEOF'):
+            with self.subTest(command):
+                info = parse(command, "/repo")
+                self.assertIsNotNone(info)
+                self.assertEqual((info["message"], info["paths"]), ("x", []))
+        for command in ('echo "git commit -m x"', '# git commit -m x', "cat > n.md <<'EOF'\ngit commit -m x\nEOF", 'git log --grep commit',
+                        'grep -r "git commit" .', 'git status # then git commit'):
+            with self.subTest(command):
+                self.assertIsNone(parse(command, "/repo"))
+        info = parse('git commit -m "fix: don\'t (break) > it; ok # 3"', "/repo")
+        self.assertEqual(info["message"], "fix: don't (break) > it; ok # 3")
+        info = parse("(cd sub && git add x.py); git commit -m x", "/repo")
+        self.assertEqual(Path(info["cwd"]), Path("/repo"))
+        self.assertEqual(Path(info["adds"][0]["cwd"]), Path("/repo/sub"))
+        info = parse("git commit -m a && git add b.py && git commit -m b", "/repo")
+        self.assertEqual(info["adds"][0]["specs"], ["b.py"])
+
+    def test_gate_stops_what_it_used_to_miss(self):
+        self.ctx.cfg["gate"] = "block"
+        r = self.repo()
+        (r / "sub").mkdir()
+        (r / "sub" / "k.py").write_text("y = 1\n", encoding="utf-8")
+        (r / "bad.py").write_text(self.CONFLICT, encoding="utf-8")
+        self.assertEqual(self.commit("cd sub && git add -A && git commit -m x"), "block")
+        self.assertIsNone(self.commit("git add sub && git commit -m x"))
+        if os.name == "nt":
+            p = str(r).replace("\\", "/")
+            p = "/" + p[0].lower() + p[2:]
+            self.ctx.cwd = str(self.root)
+            self.assertEqual(self.commit("cd %s && git add . && git commit -m x" % p), "block")
+            shell = os.path.join(p, "..") + "/repo"
+            self.assertEqual(self.commit("git add . && git commit -m x", workdir=shell), "block")
+
+    def test_a_big_commit_is_checked_within_the_time_of_the_hook(self):
+        self.ctx.cfg["gate"] = "block"
+        r = self.repo()
+        for i in range(200):
+            (r / ("f%d.py" % i)).write_text("a = %d\n" % i, encoding="utf-8")
+        (r / "z.py").write_text(self.CONFLICT, encoding="utf-8")
+        _git(r, "add", "-A")
+        self.assertEqual(self.commit("git commit -m x"), "block", self.dk._errors)
+
+    def test_broken_settings_and_state_do_not_switch_the_gate_off(self):
+        self.ctx.cfg["gate"] = "block"
+        r = self.repo()
+        (r / "z.py").write_text(self.CONFLICT, encoding="utf-8")
+        _git(r, "add", "z.py")
+        state = self.dk.gitio.state_dir(r)
+        for name in ("gate_blocks.json", "task.json", "handoff.meta.json"):
+            (state / name).write_text("[]", encoding="utf-8")
+        (state / "plans").mkdir()
+        (state / "plans" / "active.json").write_text("null", encoding="utf-8")
+        (r / ".dev-kit.json").write_text(json.dumps({"large_binary_kb": "abc", "base": "nobranch", "map_commits": [1],
+                                                     "wip_prefixes": 5}), encoding="utf-8")
+        self.assertEqual(self.commit("git commit -m x"), "block", self.dk._errors)
+        text = self.dk._dev_command("status", "s")
+        for word in ("large_binary_kb", "map_commits", "wip_prefixes", "nobranch"):
+            self.assertIn(word, text)
+
+    def test_a_long_name_is_no_secret(self):
+        real, looks = self.dk.gate.SECRET_RE, self.dk.gate.looks_secret
+        found = [bool(m and looks(m.group(0))) for m in map(real.search, (
+            "sk-my-very-long-component-class-name-for-buttons", "sk-" + "proj-aB3dE5gH7jK9mN1pQ2sT4uV6wX8yZ0bC1dE"))]
+        self.assertEqual(found, [False, True])
+
+    def test_a_skipped_check_is_said(self):
+        self.ctx.cfg["gate"] = "block"
+        self.repo()
+        real = self.dk.gate.run_budgeted
+        self.dk.gate.run_budgeted = lambda fn, budget: (None, "timeout")
+        try:
+            self.assertIsNone(self.commit("git commit -m x"))
+        finally:
+            self.dk.gate.run_budgeted = real
+        out = self.dk.on_transform_tool_result("terminal", {"command": "git commit -m x"}, '{"exit_code": 0}', tool_call_id="c")
+        self.assertIn("검사하지 못했다", out)
+
+    def test_settings_as_people_write_them(self):
+        config = self.dk.config
+        r = self.repo()
+        for raw, want in ((False, "off"), ("OFF", "off"), ("Block", "block"), ("nonsense", "warn")):
+            self.ctx.cfg["gate"] = raw
+            self.assertEqual(config.load(r)["gate"], want)
+        self.ctx.cfg = {"edit_guard": False, "output_trim": False, "quicklint": False, "output_trim_chars": "abc"}
+        cfg = config.load(r)
+        self.assertEqual([cfg[k] for k in ("edit_guard", "output_trim", "quicklint", "output_trim_chars")], ["off", "off", "off", 8000])
+        self.ctx.cfg = {}
+        for enc in ("utf-8-sig", "utf-16"):
+            (r / ".dev-kit.json").write_bytes('{"gate": "block"}'.encode(enc))
+            self.assertEqual(config.load(r)["gate"], "block", enc)
+        (r / ".dev-kit.json").write_text("{broken", encoding="utf-8")
+        self.assertEqual(len(config.problems(r)), 1)
+        own = self.dk.gitio.state_dir(r) / "config.json"
+        own.write_text("{broken", encoding="utf-8")
+        with self.assertRaises(self.dk.util.Fail):
+            config.save(r, "gate", "warn")
+        self.assertEqual(own.read_text(encoding="utf-8"), "{broken")
+
+    def test_handoff_keeps_the_note_and_the_task(self):
+        r = self.repo()
+        self.dk.anchor.save_task(r, {"id": "T1", "title": "Timer", "status": "active"})
+        text = self.dk._dev_command("handoff don't touch C:\\a\\b --repo", "s")
+        self.assertIn("don't touch C:\\a\\b --repo", text)
+        self.assertIn("`T1`", text)
+
+    def test_chat_commands_without_git(self):
+        d = self.box / "plain"
+        d.mkdir()
+        (d / "package.json").write_text("{}", encoding="utf-8")
+        (d / "a.js").write_text("function foo() {}\n", encoding="utf-8")
+        self.ctx.cwd = str(d)
+        for command in ("map", "refs foo", "impact foo", "state foo", "review", "plan list"):
+            self.assertNotIn("git 저장소가 아니다", self.dk._dev_command(command, "n"), command)
+        self.assertIn("git 저장소가 아니다", self.dk._dev_command("gate", "n"))
+
+    def test_unreal_log_shows_what_ended_the_run(self):
+        ue = self.dk.uecrash
+        d = self.box / "Game"
+        logs = d / "Saved" / "Logs"
+        logs.mkdir(parents=True)
+        (d / "Game.uproject").write_text("{}", encoding="utf-8")
+        log = logs / "Game.log"
+        log.write_text("".join("[1][%d]LogBlueprint: Error: early %d\n" % (i, i) for i in range(200)) + "Fatal error: THE_END\n", encoding="utf-8")
+        old = log.stat().st_mtime - 50
+        os.utime(str(log), (old, old))
+        (logs / "cef3.log").write_text("noise\n", encoding="utf-8")
+        text = ue.render(ue.summarize(d))
+        self.assertIn("THE_END", text)
+        self.assertIn("early 0", text)
+        self.assertNotIn("cef3.log", text)
+        other = logs / "Old.log"
+        other.write_bytes("LogTemp: Error: WIDE\n".encode("utf-16"))
+        self.assertIn("WIDE", ue.render(ue.summarize(other)))            # the file that was named, in UTF-16
+        self.ctx.cwd = str(d)
+        for bad in ({"lines": "abc"}, {"path": ["x"]}, {"lines": float("inf")}):
+            self.assertTrue(json.loads(self.dk._ue_log_tail(bad))["ok"], bad)
+
+    def test_quicklint_leaves_correct_code_alone(self):
+        good = {"sep.cpp": "int f(){ return (1'000'000); }\n",
+                "if.cpp": "#if A\nvoid f(int a) {\n#else\nvoid f() {\n#endif\n}\n#if 0\n don't (\n#endif\n#error it's {\n#define B {\n",
+                "c.h": "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint a;\n#ifdef __cplusplus\n}\n#endif\n",
+                "i.cs": "class A { string s = $\"{d[\"a\"]} }} {{ {(x ? \"}\" : \"{\")}\"; string r = \"\"\"\n { \" (\n\"\"\"; string v = @\"c:\\\"; char c = '\"'; }\n"}
+        for name, text in good.items():
+            p = self.box / name
+            p.write_text(text, encoding="utf-8")
+            self.assertIsNone(self.dk.quicklint.check_file(p), name)
+        bad = {"b.cpp": "#if A\nvoid f() {\n#else\nvoid g() {\n#endif\n", "n.cpp": "int a = 1'000;\nint f() { return (1; }\n", "b.cs": "class A { string s = $\"{x}\"; \n"}
+        for name, text in bad.items():
+            p = self.box / name
+            p.write_text(text, encoding="utf-8")
+            self.assertIsNotNone(self.dk.quicklint.check_file(p), name)
+        for enc, ok in (("utf-16", True), ("cp949", False)):
+            p = self.box / "k.uproject"
+            p.write_bytes('{"Description": "한글"}'.encode(enc))
+            self.assertEqual(self.dk.quicklint.check_file(p) is None, ok, enc)
+
+    def test_a_timeout_ends_the_whole_command(self):
+        r = self.repo()
+        mark = self.box / "still-running"
+        child = self.box / "child.py"
+        child.write_text("import time, sys\ntime.sleep(3)\nopen(sys.argv[1], 'w').close()\n", encoding="utf-8")
+        cfg = dict(self.dk.config.load(r), test='"%s" "%s" "%s"' % (sys.executable, child, mark))
+        with self.dk.util.capture():
+            rec = self.dk._m("verify").execute(r, "test", cfg, [], timeout=1)
+        self.assertTrue(rec["timed_out"])
+        time.sleep(3)
+        self.assertFalse(mark.exists(), "the program the shell started was still running after the timeout")
+
+    def test_calculator_answers(self):
+        cases = {"1,234*2": "2,468", "12,000/3": "4,000", "1,234,567+1": "1,234,568", "(1,234+1)*2": "2,470", "max(100,200)": "200",
+                 "1,234, 5,678": "1,234, 5,678", "round(2.5)": "3", "round(-2.5)": "-3", "round(0.125,2)": "0.13", "round(1250,-2)": "1,300",
+                 "sind(180)": "0", "50%": "0.5", "200*10%": "20", "10 % 3": "1", "5!": "120", "3²": "9", "３+４": "7", "2^10": "1,024"}
+        for text, want in cases.items():
+            self.assertEqual(self.calc.calculate(text).get("display"), want, text)
+        for text in ("sum(1,234, 5)", "tand(90)", "2**-5000", "1e308*10", "", "gcd()", "log(1,000)"):
+            self.assertFalse(self.calc.calculate(text)["ok"], text)
+        for params in ("2+3", None, 5, [], {"expression": None}, {"expression": "inf"}, {"expression": "nan"}, {"expression": [1]}):
+            text = self.calc_tool._handle(params)
+            json.loads(text, parse_constant=lambda name: self.fail("not JSON: " + name))
+        self.assertEqual(json.loads(self.calc_tool._handle("2+3"))["result"], 5)
+
+    def test_prompts_of_many_lines_stay_fast(self):
+        text = "\n" * 100000 + "x"
+        for name in ("fresh-facts", "unreal-autoindex"):
+            mod = _load(name.replace("-", "_") + "_review_test", PLUGINS / name / "__init__.py")
+            t0 = time.time()
+            mod._AUTO_ATTACHMENT_LINE.sub("", text)
+            self.assertLess(time.time() - t0, 2, name)
 
 
 if __name__ == "__main__":

@@ -4,13 +4,16 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .lang import kind_of
-from .util import Fail, decode, read_file, to_lines
+from .msg import t
+from .util import Fail, decode, native_path, path_chunks, read_file, short, to_lines
 
 INDEX = "<index>"           # the staged content: what `git commit` would record
 WORKTREE = "<worktree>"     # the files on disk (tracked files only in diffs)
@@ -65,20 +68,23 @@ def run_git(repo, *args: str, data: bytes | None = None):
            "-C", str(repo), *args]
     budget = left()
     if budget is not None and budget <= 0:
-        raise Timeout("시간 예산을 다 썼다")
+        raise Timeout(t("git.budget"))
     try:
         return subprocess.run(cmd, capture_output=True, input=data, stdin=None if data is not None else subprocess.DEVNULL,
                               timeout=budget, creationflags=NO_WINDOW)
-    except FileNotFoundError:
-        raise Fail("git 명령을 찾지 못했다. git을 설치하고 PATH에 넣는다.")
+    except FileNotFoundError as exc:
+        # Windows gives the same exception when the command line is too long (winerror 206)
+        if getattr(exc, "winerror", 0) == 206 or shutil.which("git"):
+            raise Fail(t("git.cantrun", " ".join(args[:2]), exc))
+        raise Fail(t("git.noexe"))
     except subprocess.TimeoutExpired:
-        raise Timeout("git %s: 시간 예산을 넘었다" % " ".join(args[:2]))
+        raise Timeout(t("git.slow", " ".join(args[:2])))
 
 
 def git(repo, *args: str, check: bool = True) -> str:
     cp = run_git(repo, *args)
     if check and cp.returncode != 0:
-        raise Fail("git %s 실패: %s" % (" ".join(args), cp.stderr.decode("utf-8", "replace").strip()))
+        raise Fail(t("git.failed", short(" ".join(args), 200), cp.stderr.decode("utf-8", "replace").strip()))
     return cp.stdout.decode("utf-8", "replace")
 
 
@@ -96,22 +102,57 @@ def file_at(repo, revision: str, path: str) -> list[str] | None:
             return read_file(Path(repo) / path)
         except OSError:
             return None
-    cp = run_git(repo, "show", "%s:%s" % ("" if revision == INDEX else revision, path))
+    spec = "%s:%s" % ("" if revision == INDEX else revision, path)
+    kept = getattr(_local, "blobs", None)
+    if kept is not None and (str(repo), spec) in kept:
+        data = kept[(str(repo), spec)]
+        return None if data is None else to_lines(decode(data))
+    cp = run_git(repo, "show", spec)
     return to_lines(decode(cp.stdout)) if cp.returncode == 0 else None
 
 
+@contextmanager
+def blobs_read(repo, wanted):
+    """with blobs_read(repo, [(revision, path), ...]): file_at() of these in this thread answers from one
+    `git cat-file --batch` instead of one git process per file (a commit of 150 files took longer than the hook has)."""
+    specs = sorted({"%s:%s" % ("" if r == INDEX else r, p) for r, p in wanted if r and p and r != WORKTREE and "\n" not in p})
+    before = getattr(_local, "blobs", None)
+    kept = dict(before or {})
+    for group in path_chunks(specs, 10 ** 9, 500):
+        out = run_git(repo, "cat-file", "--batch", data=("\n".join(group) + "\n").encode("utf-8")).stdout
+        at = 0
+        for spec in group:
+            end = out.find(b"\n", at)
+            if end < 0:
+                break
+            head_line = out[at:end].split()
+            at = end + 1
+            if len(head_line) == 3 and head_line[2].isdigit() and len(head_line[0]) >= 40:
+                size = int(head_line[2])
+                kept[(str(repo), spec)] = out[at:at + size] if head_line[1] == b"blob" else None
+                at += size + 1
+            else:                                                  # "<spec> missing"
+                kept[(str(repo), spec)] = None
+    _local.blobs = kept
+    try:
+        yield
+    finally:
+        _local.blobs = before
+
+
 def find_repo(start: str) -> Path:
+    start = native_path(start)
     if os.path.isfile(start):
         start = os.path.dirname(os.path.abspath(start))
     elif not os.path.isdir(start):                        # a typo; never "the repository above it is broken"
-        exc = Fail("폴더가 없다: %s. 경로를 확인한다." % os.path.abspath(start))
+        exc = Fail(t("git.nofolder", os.path.abspath(start)))
         exc.reason = "missing"
         raise exc
     try:
         cp = subprocess.run(["git", "-C", start, "rev-parse", "--show-toplevel"], capture_output=True,
                             stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
     except FileNotFoundError:
-        exc = Fail("git 명령을 찾지 못했다. git을 설치하고 PATH에 넣는다.")
+        exc = Fail(t("git.noexe"))
         exc.reason = "noexe"
         raise exc
     if cp.returncode != 0:
@@ -134,24 +175,20 @@ def broken_git_dir(start: str):
 
 
 def owner_message(start: str) -> str:
-    return ("git이 이 저장소를 열기를 거부했다: %s (폴더의 소유자가 지금 계정과 다르다). 저장소가 깨진 것이 아니므로 다시 clone하지 않는다. "
-            "사용자가 믿는 폴더인지 확인한 뒤 직접 git config --global --add safe.directory <저장소 경로>를 실행하면 풀린다. "
-            "이 설정을 대신 바꾸지 않는다." % os.path.abspath(start))
+    return t("git.owner", os.path.abspath(start))
 
 
 def norepo_message(start: str) -> str:
     dot = broken_git_dir(start)
     if dot is not None:
-        return ("git 저장소가 깨져 있다: %s (.git은 있지만 git이 읽지 못한다. HEAD나 objects가 없는 상태). 되돌릴 수단이 없으니 "
-                "이것을 먼저 사용자에게 알린다. 복구(원격에서 다시 clone하거나 .git을 되살리기) 전까지 커밋을 보는 기능(게이트, 판정, 검증, "
-                "dev_status)은 모두 같은 이유로 실패하므로 --repo를 바꿔 가며 다시 시도하지 않는다. 코드 검토 도구는 프로젝트 폴더를 지정하면 된다." % dot)
-    return "git 저장소가 아니다: %s. 저장소 안에서 실행하거나 --repo로 알려 준다." % os.path.abspath(start)
+        return t("git.broken", dot)
+    return t("git.norepo", os.path.abspath(start))
 
 
 def default_base(repo, given: str | None) -> tuple[str | None, str]:
     if given:
         if not rev(repo, given):
-            raise Fail("기준 브랜치 '%s'가 없다." % given)
+            raise Fail(t("git.nobase", given))
         return given, "--base로 지정"
     head = git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False).strip()
     local = head.split("/", 1)[1] if "/" in head else ""
@@ -316,6 +353,19 @@ def tracked(repo, revision: str | None = None) -> list[str]:
             _TREES[key] = out
         return list(out)
     return [x for x in git(repo, "ls-files", "-z", check=False).split("\0") if x]
+
+
+def blob_sizes(repo, revision: str, paths: list) -> dict:
+    """{path: bytes} of many files with one git process (see blob_size)."""
+    if revision == WORKTREE:
+        return {p: blob_size(repo, revision, p) for p in paths}
+    out: dict = {}
+    good = [p for p in paths if "\n" not in p]
+    for group in path_chunks(good, 10 ** 9, 2000):
+        text = "".join("%s:%s\n" % ("" if revision == INDEX else revision, p) for p in group)
+        rows = run_git(repo, "cat-file", "--batch-check=%(objectsize)", data=text.encode("utf-8")).stdout.decode("utf-8", "replace").split("\n")
+        out.update((p, int(r)) for p, r in zip(group, rows) if r.isdigit())
+    return out
 
 
 def blob_size(repo, revision: str, path: str) -> int | None:

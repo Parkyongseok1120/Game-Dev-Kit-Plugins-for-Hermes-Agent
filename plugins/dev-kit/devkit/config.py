@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import msg
 from .gitio import kit_home, state_dir
+from .util import Fail, decode, short
 
 DEFAULTS = {
     "gate": "warn",               # off | warn | block. warn: every finding is only reported
@@ -90,27 +91,106 @@ def resolve_lang(configured: str | None) -> str:
     return detect_os_lang()
 
 
-def _read(path: Path) -> dict:
+def _read(path: Path, issues: list | None = None) -> dict:
+    """The settings in one file. A file that cannot be read is named in `issues`, not silently skipped."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+        raw = path.read_bytes()
+    except OSError:
         return {}
+    try:
+        data = json.loads(decode(raw))          # with a BOM or in UTF-16, as Notepad and PowerShell 5.1 write it
+    except (ValueError, RecursionError) as exc:
+        data = str(exc)
+    if isinstance(data, dict):
+        return data
+    if issues is not None:
+        issues.append(msg.t("cfg.broken", path, data if isinstance(data, str) else type(data).__name__))
+    return {}
 
 
-def load(repo=None) -> dict:
+def clean(key: str, value):
+    """A value from a settings file or from Hermes -> the form the kit uses. ValueError says what was expected.
+    YAML reads a bare `off` as False and `on` as True, so both are taken for the choices that have them."""
+    default = DEFAULTS[key]
+    if key in CHOICES:
+        if isinstance(value, bool):
+            value = "on" if value else "off"
+        text = str(value).strip().lower()
+        if text not in CHOICES[key]:
+            raise ValueError("|".join(CHOICES[key]))
+        return text
+    if isinstance(default, (int, float)):
+        want = "a number above 0"
+        if isinstance(value, bool):
+            raise ValueError(want)
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(want)
+        if not 0 < number < 1e12:                                  # also false for nan
+            raise ValueError(want)
+        return number if isinstance(default, float) else max(1, int(number))
+    if isinstance(default, list):
+        if isinstance(value, str):
+            value = value.split(",")
+        if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+            raise ValueError("a list of texts")
+        return [x.strip() for x in value if x.strip()]
+    if value is None or isinstance(value, str) and not value.strip():
+        return None
+    if not isinstance(value, str):
+        raise ValueError("a text")
+    return value
+
+
+_host = None                      # the plugin sets this: key -> the value in Hermes' own plugin settings, or None
+
+
+def set_host(fn) -> None:
+    global _host
+    _host = fn
+
+
+HOST_KEYS = ("gate", "edit_guard", "output_trim", "output_trim_chars", "output_trim_lines", "quicklint", "answer_check", "lang",
+             "unreal_engine")
+
+
+def load(repo=None, issues: list | None = None) -> dict:
+    """The settings in effect. issues: gets one line for every file or value that could not be used."""
     cfg = dict(DEFAULTS)
     layers = [kit_home() / "config.json"]
     if repo is not None:
         layers += [Path(repo) / ".dev-kit.json", state_dir(repo, make=False) / "config.json"]
-    for path in layers:
-        for k, v in _read(path).items():
-            if k in DEFAULTS:
-                cfg[k] = v
+    found = [(str(path), _read(path, issues)) for path in layers]
+    if _host is not None:                              # Hermes' settings screen wins over the files
+        host = {}
+        for k in HOST_KEYS:
+            try:
+                v = _host(k)
+            except Exception:
+                continue
+            if v is not None and v != "":
+                host[k] = v
+        found.append(("Hermes", host))
+    for where, data in found:
+        for k, v in data.items():
+            if k not in DEFAULTS or v is None and DEFAULTS[k] is not None:
+                continue
+            try:
+                cfg[k] = clean(k, v)
+            except ValueError as exc:                  # one bad value must not switch a whole check off
+                if issues is not None:
+                    issues.append(msg.t("cfg.ignored", k, short(json.dumps(v, ensure_ascii=False, default=str), 60), exc, where))
     resolved = resolve_lang(cfg.get("lang"))
     cfg["lang"] = resolved
     msg.set_lang(resolved)
     return cfg
+
+
+def problems(repo=None) -> list:
+    out: list = []
+    load(repo, out)
+    return out
 
 
 def parse_value(key: str, text: str):
@@ -121,22 +201,20 @@ def parse_value(key: str, text: str):
         return None
     if kind is bool:
         return text.lower() in ("1", "true", "yes", "on", "예")
-    if kind is int:
-        return int(text)
-    if kind is float:
-        return float(text)
-    if kind is list:
-        return [x.strip() for x in text.split(",") if x.strip()]
-    if key in CHOICES and text not in CHOICES[key]:
-        raise ValueError("%s: %s" % (key, "|".join(CHOICES[key])))
-    return text
+    try:
+        return clean(key, text)
+    except ValueError as exc:
+        raise ValueError("%s: %s" % (key, exc))
 
 
 def save(repo, key: str, value) -> Path:
     """Writes one key into the repository's own settings in the state folder (never into the repository)."""
     path = (state_dir(repo, make=True) if repo is not None else kit_home()) / "config.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    data = _read(path)
+    broken: list = []
+    data = _read(path, broken)
+    if broken:                                    # writing now would throw away what is in the file
+        raise Fail(broken[0])
     if value is None:
         data.pop(key, None)
     else:

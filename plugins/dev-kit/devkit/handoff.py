@@ -12,7 +12,7 @@ from pathlib import Path
 from . import anchor, config, verify
 from .gitio import current_branch, find_repo, git, head, state_dir
 from .msg import t
-from .util import say, when
+from .util import read_json, say, when
 
 MAX_AGE_SECONDS = 7 * 24 * 3600
 
@@ -29,7 +29,7 @@ def save_handoff(repo: Path, note: str = "") -> tuple[Path, str]:
     diff_stat = git(repo, "diff", "--stat", check=False).strip()
     staged_stat = git(repo, "diff", "--cached", "--stat", check=False).strip()
     task = anchor.load_task(repo)
-    if task and task.get("state") != "active":
+    if task and task.get("status") != "active":
         task = None
     recs = verify.records(repo)
     last = recs[-1] if recs else None
@@ -83,13 +83,12 @@ def take_for_new_session(repo: Path) -> str | None:
     md_path, meta_path = _paths(repo, make=False)
     if not md_path.is_file():
         return None
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
-    except (OSError, ValueError):
-        meta = {}
+    meta = read_json(meta_path) or {}
     if meta.get("consumed"):
         return None
-    created = float(meta.get("created") or md_path.stat().st_mtime)
+    created = meta.get("created")
+    if not isinstance(created, (int, float)):
+        created = md_path.stat().st_mtime
     if time.time() - created > MAX_AGE_SECONDS:
         return None
     try:

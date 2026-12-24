@@ -214,7 +214,7 @@ def parse_mcp_entry(text: str, server: str) -> dict:
     writes; anything else reads as "not installed", which only means lite mode."""
     lines = text.splitlines()
     try:
-        start = next(i for i, l in enumerate(lines) if l.rstrip() == "mcp_servers:")
+        start = next(i for i, l in enumerate(lines) if re.fullmatch(r"mcp_servers:\s*(?:#.*)?", l))
     except StopIteration:
         return {}
     entry: dict = {}
@@ -495,6 +495,11 @@ def _save_entry(entry: dict) -> tuple[bool, str]:
         if not isinstance(servers, dict):
             servers = {}
             cfg["mcp_servers"] = servers
+        there = servers.get(MCP_SERVER)
+        env = there.get("env") if isinstance(there, dict) else None
+        if there and not (isinstance(env, dict) and str(env.get(MANAGED_ENV) or "") == "1"):
+            # parse_mcp_entry reads only Hermes' own block style; an entry in another style is still the user's
+            return False, "config.yaml에 사용자가 만든 unreal-rag 설정이 있어 바꾸지 않았습니다."
         servers[MCP_SERVER] = entry
         save_config(cfg)
     except Exception as exc:
@@ -653,7 +658,10 @@ def remove() -> dict:
             return {"ok": False, "state": "error", "message": f"Hermes 설정 모듈을 불러오지 못했습니다({type(exc).__name__}). "
                                                               f"Hermes 안에서 실행해야 합니다."}
         _set_auto_setup_off(True)  # an Unreal turn before `plugins disable` must not register it again
-        cfg = load_config()
+        try:
+            cfg = load_config()
+        except Exception as exc:
+            return {"ok": False, "changed": False, "state": "error", "message": f"config.yaml을 읽지 못했습니다: {type(exc).__name__}: {exc}"[:300]}
         servers = cfg.get("mcp_servers") or {}
         entry = servers.get(MCP_SERVER) if isinstance(servers, dict) else None
         jobs = stop_jobs()
@@ -700,7 +708,7 @@ _GATEWAY_ORIGIN_BLOCK = re.compile(
 _TRIGGER_MSG_HEADER = re.compile(r"^\s*\[Triggering message id:[^\]]+\]\s*", re.IGNORECASE)
 _ATTACHED_CONTEXT_SPLIT = re.compile(r"\r?\n\r?\n--- (?:Attached Context|Context Warnings) ---")
 _AUTO_ATTACHMENT_LINE = re.compile(
-    r"(?m)^\s*@file:[^\r\n]*(?:\\hermes\\attachments\\|/hermes/attachments/|\\hermes\\cache\\documents\\|/hermes/cache/documents/)[^\r\n]*\r?\n?"
+    r"(?m)^[ \t]*@file:[^\r\n]*(?:\\hermes\\attachments\\|/hermes/attachments/|\\hermes\\cache\\documents\\|/hermes/cache/documents/)[^\r\n]*\r?\n?"
 )
 _TEXT_DOC_HEADER = re.compile(
     r"\[The user sent a (?:text )?document:\s*'([^']+)'\.[^\]]*?(?:saved at:\s*([^\]]+?))?\]\s*",
@@ -1327,9 +1335,10 @@ def _read_status(path: Path) -> dict | None:
 
 def _history() -> dict:
     try:
-        return json.loads(_history_path().read_text(encoding="utf-8"))
+        data = json.loads(_history_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _record_history(job: dict) -> None:
@@ -1899,7 +1908,7 @@ def _lite_tool_result(project: Path | None) -> str:
 
 
 def _handle_tool(params, session_id: str = "", **kwargs):
-    params = params or {}
+    params = params if isinstance(params, dict) else {}
     with _lock:
         role = _roles.get(str(session_id or ""))
     if role != "admin":
@@ -2105,6 +2114,8 @@ def _cli_setup(parser) -> None:
 def _remember_engine_roots(roots: list[str]) -> None:
     path = _data_dir() / SETTINGS_NAME
     data = _read_json_cached(path)
+    if data is None and path.is_file():  # broken: keep what the user wrote before a new file replaces it
+        shutil.copy2(path, path.with_name(path.name + time.strftime(".broken-%Y%m%d-%H%M%S")))
     data = dict(data) if isinstance(data, dict) else {}
     known = [str(v) for v in data.get("engine_roots") or [] if isinstance(v, str)]
     for r in roots:

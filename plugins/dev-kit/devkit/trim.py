@@ -71,7 +71,7 @@ def _normalize_sig(line: str) -> str:
     s = re.sub(r"\b0x[0-9a-f]+\b", "<hex>", s)
     s = re.sub(r"\b\d{4,}\b", "<n>", s)
     s = re.sub(r"\s+", " ", s)
-    return hashlib.sha1(s[:220].encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha1(s[:220].encode("utf-8", "replace")).hexdigest()[:12]
 
 
 def _track_error(session_key: str, err_line: str | None, returncode) -> int:

@@ -75,19 +75,34 @@ def build_parser():
     return ap, handlers
 
 
+def _repo_last(argv) -> list:
+    """`review new --repo X Y` -> `review new Y --repo X`: argparse gives up on positionals split by an option."""
+    argv = list(argv)
+    end = argv.index("--") if "--" in argv else len(argv)
+    i = next((i for i in range(end) if argv[i] == "--repo" or argv[i].startswith("--repo=")), None)
+    if i is None or argv[:1] == ["verdict"]:
+        return argv
+    n = 1 if "=" in argv[i] else 2
+    given, words = argv[i:i + n], argv[:i] + argv[i + n:end]
+    # with a `--` the option has to stay in front of it, else it would be one of the words after it
+    return words + given + argv[end:] if end == len(argv) else words[:1] + given + words[1:] + argv[end:]
+
+
 def dispatch(argv) -> int:
     """Runs one command; its text goes through say(). -> exit code."""
     msg.set_lang(config.load(None).get("lang"))
     ap, handlers = build_parser()
     try:
-        args = ap.parse_args(list(argv))
+        args = ap.parse_args(_repo_last(argv))
         return handlers[args.cmd](args)
     except _Exit as exc:
         return exc.code
     except Fail as exc:
         say(("오류: %s" if msg.lang() == "ko" else "error: %s") % exc)
         return 2
-    except OSError as exc:                         # a full disk, no permission, a state folder that is a file
+    except Exception as exc:                       # a full disk, no permission, or a defect of the kit: no traceback in a chat
+        if os.environ.get("DEVKIT_DEBUG"):
+            raise
         say(("오류: %s: %s" if msg.lang() == "ko" else "error: %s: %s") % (type(exc).__name__, exc))
         return 2
 

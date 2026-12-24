@@ -22,7 +22,7 @@ from . import anchor, verify
 from .gitio import default_base, git, head, rev, run_git, state_dir
 from .lang import kind_of
 from .msg import t
-from .util import Fail, decode, say, span, when
+from .util import Fail, decode, kill_tree, read_json, say, shell_group, span, strip_dot, when
 
 KEEP = 30
 
@@ -35,11 +35,8 @@ def records(repo: Path) -> list:
     d = prefail_dir(repo)
     out = []
     for p in sorted(d.glob("*.json")) if d.is_dir() else []:
-        try:
-            rec = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(rec, dict) and rec.get("base"):
+        rec = read_json(p)
+        if rec and rec.get("base"):
             out.append(rec)
     out.sort(key=lambda r: r.get("started", 0))
     return out
@@ -78,7 +75,7 @@ def _remove(repo: Path, folder: Path) -> None:
 
 def check(repo: Path, cfg: dict, files: list, base_given: str | None = None, timeout: float | None = None) -> dict:
     base, why = base_commit(repo, cfg, base_given)
-    files = [f.replace("\\", "/").lstrip("./") for f in files] or new_tests(repo, base)
+    files = [strip_dot(f.replace("\\", "/")) for f in files] or new_tests(repo, base)
     missing = [f for f in files if not (repo / f).is_file()]
     if missing:
         raise Fail(t("prefail.nofile", ", ".join(missing)))
@@ -110,13 +107,13 @@ def check(repo: Path, cfg: dict, files: list, base_given: str | None = None, tim
         with open(str(log_path), "wb") as fh:
             try:
                 proc = subprocess.Popen(command, shell=True, cwd=str(wt), stdout=fh, stderr=subprocess.STDOUT,
-                                        stdin=subprocess.DEVNULL)
+                                        stdin=subprocess.DEVNULL, **shell_group())
             except OSError as exc:
                 raise Fail(t("verify.cantrun", command, exc))
             try:
                 code = proc.wait(timeout=timeout or float(cfg.get("prefail_timeout") or 1800))
             except subprocess.TimeoutExpired:
-                proc.kill()
+                kill_tree(proc)
                 code = proc.wait()
                 timed_out = True
         took = time.time() - started

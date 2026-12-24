@@ -11,6 +11,8 @@ import os
 import re
 import sys
 
+from .util import strip_dot
+
 C_EXT = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".m", ".mm", ".ipp", ".tpp", ".usf", ".ush",
          ".hlsl", ".glsl", ".cu", ".cuh"}
 JS_EXT = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte"}
@@ -164,7 +166,7 @@ class Resolver:
 
     # -- helpers
     def _suffix(self, spec: str) -> list[str]:
-        spec = spec.replace("\\", "/").lstrip("./")
+        spec = strip_dot(spec.replace("\\", "/"))
         cands = self.by_base.get(os.path.basename(spec).lower(), [])
         low = spec.lower()
         return [c for c in cands if c.lower() == low or c.lower().endswith("/" + low)]
@@ -265,7 +267,7 @@ class Resolver:
         if kind == "go":
             mod, root = self.go_module()
             if mod and (spec == mod or spec.startswith(mod + "/")):
-                d = os.path.normpath(os.path.join(root, spec[len(mod):].lstrip("/"))).replace("\\", "/").lstrip("./")
+                d = os.path.normpath(os.path.join(root, spec[len(mod):].lstrip("/"))).replace("\\", "/")
                 d = "" if d == "." else d
                 hits = [f for f in self.files if f.endswith(".go") and os.path.dirname(f) == d and not f.endswith("_test.go")]
                 return ("repo", hits) if hits else ("unresolved", [])
@@ -333,6 +335,7 @@ def declared_packages(files: list[str], read) -> dict:
                 data = json.loads("\n".join(read(f) or []) or "{}")
             except ValueError:
                 continue
+            data = data if isinstance(data, dict) else {}
             for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
                 if isinstance(data.get(key), dict):
                     out["js"].update(data[key])

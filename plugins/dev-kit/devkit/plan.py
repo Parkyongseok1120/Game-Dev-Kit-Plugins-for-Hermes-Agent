@@ -26,7 +26,7 @@ from . import anchor, config, folder, gate
 from .cite import CITE_RE, check_cite
 from .gitio import WORKTREE, find_repo, git, head, run_git, state_dir, tracked
 from .msg import lang, t
-from .util import Fail, decode, say, short
+from .util import Fail, decode, native_path, read_json, say, short, strip_dot
 
 SECTIONS = 8
 FIELD = re.compile(r"^\s*[-*]\s*(파일|files?|바꾸는\s*것|change|확인|check|충족하는\s*기준|meets|criteria)\s*:\s*(.*)$", re.I)
@@ -189,7 +189,7 @@ def new(repo: Path, cfg: dict, what: str | None) -> Path:
 
 # ------------------------------------------------------------------ reading a plan
 def locate(repo: Path, given: str) -> Path:
-    p = Path(os.path.expanduser(given))
+    p = Path(native_path(given))
     for cand in (p, Path.cwd() / p, repo / p, plans_dir(repo) / given, plans_dir(repo) / (given + ".plan.md")):
         if cand.is_file():
             return cand.resolve()
@@ -284,7 +284,7 @@ def split_files(value: str) -> list:
 
 def _find_path(repo: Path, files: list, path: str) -> tuple:
     """-> (found path or None, why). Accepts a unique tail of a tracked path."""
-    path = path.lstrip("./")
+    path = strip_dot(path)
     if path in files or (repo / path).exists():
         return path, ""
     tails = [f for f in files if f.endswith("/" + path)]
@@ -492,10 +492,11 @@ def _active_path(repo: Path) -> Path:
 
 
 def active(repo: Path) -> dict | None:
-    try:
-        return json.loads(_active_path(repo).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    data = read_json(_active_path(repo))
+    if not data or not all(isinstance(data.get(k), str) for k in ("label", "path")) or not isinstance(data.get("files"), list) \
+            or not isinstance(data.get("steps"), list) or not all(isinstance(s, dict) and s.get("id") for s in data["steps"]):
+        return None                                  # not a plan this kit registered
+    return data
 
 
 def use(repo: Path, cfg: dict, path: Path, label: str) -> dict:
@@ -577,7 +578,7 @@ def gate_check(repo, cfg, *, files=None, target=None, task=None, **_):
                                                                             ", ".join(outside[:5])),
                                  t("plan.g.outside.fix"), "outside"))
     untouched = [f["path"] for f in files
-                 if any(f["path"] == u or f["path"].endswith("/" + u.lstrip("./")) for u in plan.get("untouched", []))]
+                 if any(f["path"] == u or f["path"].endswith("/" + strip_dot(u)) for u in plan.get("untouched", []))]
     if untouched:
         out.append(gate._finding("plan_files", "warn", untouched[0], 0, "", t("plan.g.untouched", ", ".join(untouched[:5])),
                                  t("plan.g.untouched.fix"), "untouched"))

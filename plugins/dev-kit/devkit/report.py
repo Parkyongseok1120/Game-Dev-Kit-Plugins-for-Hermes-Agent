@@ -22,7 +22,7 @@ from .gitio import current_branch, default_base, find_repo, git, head, state_dir
 from .lang import kind_of
 from .msg import lang, t
 from .tasktext import lead_id
-from .util import Fail, decode, say, short, when
+from .util import Fail, decode, native_path, read_json, say, short, when
 
 BEGIN, END = "<!-- dev-kit facts begin", "<!-- dev-kit facts end -->"
 VERDICTS = ("충족", "미충족", "미확인", "해당 없음", "met", "not met", "unchecked", "n/a")
@@ -207,10 +207,7 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
         problems.append(t("report.p.nofacts"))
     elif _digest(m.group(2)) != m.group(1):
         problems.append(t("report.p.edited"))
-    try:
-        meta = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        meta = {}
+    meta = read_json(path.with_suffix(".json")) or {}
     if PLACE.search(text):
         problems.append(t("report.p.placeholder", ", ".join(sorted(set(x.group(0) for x in PLACE.finditer(text)))[:3])))
     rest = text[m.end():] if m else text
@@ -272,12 +269,12 @@ def run(args) -> int:
     if words[:1] == ["check"]:
         if len(words) < 2:
             raise Fail(t("report.need.file"))
-        path = Path(words[1])
+        path = Path(native_path(words[1]))
         if not path.is_file():
             cand = reports_dir(repo) / words[1]
             path = cand if cand.is_file() else path
         if not path.is_file():
-            raise Fail(t("plan.nofile", words[1], reports_dir(repo)))
+            raise Fail(t("report.nofile", words[1], reports_dir(repo)))
         res = check(repo, cfg, path)
         say(render_check(res))
         return 1 if res["problems"] else 0

@@ -6,6 +6,7 @@ import datetime as dt
 import locale
 import os
 import re
+import subprocess
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -74,12 +75,75 @@ def when(ts: float) -> str:
 
 
 def span(seconds: float) -> str:
+    from .msg import lang
     s = abs(int(seconds))
+    en = lang() == "en"
     if s < 60:
-        return "%d초" % s
+        return ("%d s" if en else "%d초") % s
     if s < 3600:
-        return "%d분 %d초" % (s // 60, s % 60)
-    return "%d시간 %d분" % (s // 3600, s % 3600 // 60) if s < 172800 else "%d일" % (s // 86400)
+        return ("%d min %d s" if en else "%d분 %d초") % (s // 60, s % 60)
+    if s < 172800:
+        return ("%d h %d min" if en else "%d시간 %d분") % (s // 3600, s % 3600 // 60)
+    return ("%d days" if en else "%d일") % (s // 86400)
+
+
+def native_path(path) -> str:
+    """A path a person, a model or a shell gave -> one Python can open: ~ expanded, and on Windows Git Bash's
+    /c/Users/x -> C:/Users/x (os.path.isabs() is true for both, so it has to be done before that test)."""
+    text = os.path.expanduser(str(path))
+    if os.name == "nt" and re.match(r"/[A-Za-z](?:/|$)", text):
+        text = text[1].upper() + ":" + (text[2:] or "/")
+    return text
+
+
+def strip_dot(path: str) -> str:
+    """./a/b -> a/b. Not lstrip("./"), which also eats the dot of `.github/x` and the dots of `../x`."""
+    return re.sub(r"^(?:\./+)+", "", path)
+
+
+def read_json(path, kind=dict):
+    """A JSON file of the kit's own state; None when it is missing, broken or holds something else (`[]`, `null`)."""
+    try:
+        import json
+        data = json.loads(decode(Path(path).read_bytes()))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return data if isinstance(data, kind) else None
+
+
+def path_chunks(paths, chars: int = 20000, most: int = 400):
+    """Paths in groups that fit on one command line (Windows allows 32767 characters in all)."""
+    group, size = [], 0
+    for p in paths:
+        if group and (size + len(p) + 3 > chars or len(group) >= most):
+            yield group
+            group, size = [], 0
+        group.append(p)
+        size += len(p) + 3
+    if group:
+        yield group
+
+
+def shell_group() -> dict:
+    """Popen arguments that let kill_tree reach everything the shell starts."""
+    return {} if os.name == "nt" else {"start_new_session": True}
+
+
+def kill_tree(proc) -> None:
+    """Ends a shell command with everything it started: proc.kill() alone ends the shell and leaves the build running."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=20,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            import signal
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
 
 
 def norm(text: str) -> str:
@@ -122,7 +186,7 @@ def safe_label(text: str) -> str:
 
 
 def locate(repo: Path, given: str) -> Path:
-    path = Path(os.path.expanduser(given))
+    path = Path(native_path(given))
     if path.is_absolute():
         return path
     return repo / path if (repo / path).exists() else path.resolve()

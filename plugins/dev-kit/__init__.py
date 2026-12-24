@@ -68,6 +68,7 @@ quicklint = _m("quicklint")
 handoff = _m("handoff")
 uecrash = _m("uecrash")
 cli = _m("__main__")
+util = _m("util")
 t = msg.t
 
 _ctx = None
@@ -141,31 +142,23 @@ def _command_folder(args, task_id):
     base = _session_folder(task_id)
     workdir = args.get("workdir") if isinstance(args, dict) else None
     if isinstance(workdir, str) and workdir.strip():
-        workdir = os.path.expanduser(workdir.strip())
+        workdir = util.native_path(workdir.strip())
         return workdir if os.path.isabs(workdir) else os.path.join(base, workdir)
     return base
 
 
-_SCHEMA_KEYS = ("gate", "edit_guard", "output_trim", "output_trim_chars", "output_trim_lines", "quicklint", "answer_check", "lang", "unreal_engine")
+def _host_setting(key):
+    """A value from Hermes' own settings screen for this plugin; None when it is not set there."""
+    if _ctx is None or not hasattr(_ctx, "get_config"):
+        return None
+    return _ctx.get_config(key, None)
+
+
+config.set_host(_host_setting)        # every config.load() in this process sees Hermes' settings: hooks, tools and /dev
 
 
 def _load_cfg(repo):
-    """Load dev-kit config layered with Hermes Desktop plugin settings (ctx.get_config)."""
-    cfg = config.load(repo)
-    if _ctx is not None and hasattr(_ctx, "get_config"):
-        for k in _SCHEMA_KEYS:
-            try:
-                v = _ctx.get_config(k, None)
-                if v is not None and v != "":
-                    if k == "lang":
-                        resolved = config.resolve_lang(str(v))
-                        cfg["lang"] = resolved
-                        msg.set_lang(resolved)
-                    else:
-                        cfg[k] = v
-            except Exception:
-                continue
-    return cfg
+    return config.load(repo)
 
 
 def _repo_of(folder):
@@ -181,7 +174,7 @@ def _target_path(args, task_id, session_id):
     raw = args.get("path") or args.get("file_path") or args.get("target_file")
     if not isinstance(raw, str) or not raw.strip():
         return None
-    p = os.path.expanduser(raw.strip())
+    p = util.native_path(raw.strip())
     if not os.path.isabs(p):
         p = os.path.join(_session_folder(task_id, session_id), p)
     return p
@@ -244,6 +237,9 @@ def _gate_commit(command, args, task_id, tool_call_id):
         _note_error("gate", err or "no result")
         gate.log(repo, {"source": "hook", "mode": cfg.get("gate"), "findings": [], "title": "", "target": None},
                  "skipped", {"error": err})
+        if tool_call_id:                              # not silent: the model reads under the result that nothing was checked
+            with _lock:
+                _pending[tool_call_id] = (repo, None, {"message": t("gate.skipped", err or "no result")})
         return None
     decision = gate.decide(repo, result)
     gate.log(repo, result, decision["action"], {"tool_call_id": tool_call_id or ""})
@@ -290,10 +286,7 @@ def _begin_turn(key, user_message, session_id=""):
 
 def _native(path):
     """/c/Users/x (Git Bash on Windows) -> C:/Users/x"""
-    path = os.path.expanduser(path.strip().strip("\"'"))
-    if os.name == "nt" and re.match(r"/[A-Za-z]/", path):
-        path = path[1].upper() + ":" + path[2:]
-    return path
+    return util.native_path(path.strip().strip("\"'"))
 
 
 def _saved_log(path):
@@ -365,7 +358,7 @@ def _why_norepo(folder):
     """The real reason: no such folder, no .git, a broken one, another owner, or no git command."""
     try:
         gitio.find_repo(folder)
-    except _m("util").Fail as exc:
+    except util.Fail as exc:
         return str(exc)
     return gitio.norepo_message(folder)
 
@@ -454,6 +447,9 @@ def _tool_notes(tool_name, result, tool_call_id):
     try:
         repo, res, decision = item
         notes = []
+        if res is None:
+            res = {"findings": []}
+            notes.append(decision["message"])
         if res["findings"]:
             notes.append(decision["message"])
         if _exit_code(result) == 0:
@@ -486,6 +482,7 @@ VERIFY_SKIP = ("branch_base", "test_count")           # about the task's commits
 def _verify_changes(session_id, changed_paths):
     repos = []
     for p in list(changed_paths)[:20]:
+        p = util.native_path(p)
         folder = p if os.path.isdir(p) else os.path.dirname(p) if os.path.isabs(p) else ""
         repo = _repo_of(folder) if folder and os.path.isdir(folder) else None
         if repo is not None and repo not in repos:
@@ -495,14 +492,14 @@ def _verify_changes(session_id, changed_paths):
         repos = [repo] if repo is not None else []
     parts = []
     for repo in repos[:3]:
-        cfg = config.load(repo)
+        cfg = _load_cfg(repo)
         if cfg.get("gate") == "off":
             continue
         result, err = gate.run_budgeted(lambda: gate.evaluate(repo, cfg, info=status.preview_info(repo), source="pre_verify"),
                                         _budget(cfg))
         if result is None:
             _note_error("pre_verify gate", err or "no result")
-            continue
+            continue                                  # dev_status and the commit itself say it when it matters
         result["findings"] = [f for f in result["findings"] if f["item"] not in VERIFY_SKIP]
         gate.log(repo, result, "nudge" if result["findings"] else None, {"pre_verify": True})
         if result["findings"]:
@@ -599,6 +596,10 @@ def _dev_status(params=None, task_id="", session_id="", **kwargs):
             return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
         data["ok"] = True
         data["text"] = status.render(data)
+        bad = config.problems(_repo_of(folder))
+        if bad:
+            data["settings_problems"] = bad
+            data["text"] += "\n" + "\n".join("  ! " + x for x in bad)
         return json.dumps(data, ensure_ascii=False)
     except Exception as exc:
         _note_error("dev_status", exc)
@@ -706,15 +707,18 @@ UE_LOG_TAIL = {
 def _ue_log_tail(params=None, task_id="", session_id="", **kwargs):
     params = params if isinstance(params, dict) else {}
     try:
-        folder = params.get("path") or _session_folder(task_id, session_id)
-        max_lines = max(5, min(60, int(params.get("lines") or 25)))
+        base = _session_folder(task_id, session_id)
+        given = params.get("path")
+        given = given.strip() if isinstance(given, str) else ""
+        folder = os.path.join(base, util.native_path(given)) if given else base
+        max_lines = max(5, min(60, _limit({"limit": params.get("lines")}, 25)))
         config.load(_repo_of(folder) if os.path.isdir(folder) else None)
         data, err = gate.run_budgeted(lambda: uecrash.summarize(folder, max_lines=max_lines), 10.0)
         if data is None:
             return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
         data["text"] = uecrash.render(data)
         return json.dumps(data, ensure_ascii=False)
-    except _m("util").Fail as exc:
+    except util.Fail as exc:
         return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
     except Exception as exc:
         _note_error("ue_log_tail", exc)
@@ -731,7 +735,7 @@ def _run_tool(name, params, task_id, session_id, work):
         if text is None:
             return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
         return json.dumps({"ok": True, "repo": str(repo), "text": text}, ensure_ascii=False)
-    except _m("util").Fail as exc:
+    except util.Fail as exc:
         return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
     except Exception as exc:
         _note_error(name, exc)
@@ -742,7 +746,7 @@ def _need(p, key, example):
     """A required text argument; the model gets an example instead of a bare exception."""
     value = p.get(key)
     if value is None or not str(value).strip():
-        raise _m("util").Fail(t("arg.need", key, key, example))
+        raise util.Fail(t("arg.need", key, key, example))
     return str(value).strip()
 
 
@@ -802,7 +806,7 @@ def _plan_check(params=None, task_id="", session_id="", **kwargs):
         res, label = out
         return json.dumps({"ok": not res["problems"], "problems": res["problems"], "warnings": res["warnings"],
                            "notes": res["notes"], "path": res["path"], "text": pl.render(res, label)}, ensure_ascii=False)
-    except _m("util").Fail as exc:
+    except util.Fail as exc:
         return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
     except Exception as exc:
         _note_error("plan_check", exc)
@@ -834,13 +838,21 @@ def _shared_state(params=None, task_id="", session_id="", **kwargs):
 # ------------------------------------------------------------------ /dev in the chat
 SHORT = {"done": ["task", "done"], "clear": ["task", "clear"]}
 NO_REPO_ARG = ("verdict", "crash")
+PLAIN_OK = ("map", "impact", "refs", "state", "review", "plan")      # these also work on a project folder without git
 
 
 def _dev_argv(raw):
-    words = shlex.split((raw or "").replace("\\", "/")) if raw and raw.strip() else []
+    raw = (raw or "").strip()
+    first = raw.split(None, 1)
+    if first and first[0].lower() == "handoff" and len(first) == 2 and first[1].strip().lower() not in ("show", "clear"):
+        return ["handoff", "--", first[1].strip()]            # a note is prose: apostrophes and backslashes stay
+    try:
+        words = shlex.split(raw.replace("\\", "/"))
+    except ValueError:                                        # an apostrophe that is no quote
+        words = raw.replace("\\", "/").split()
     if not words:
         return ["status"]
-    head = words[0].lower()
+    head = words[0] = words[0].lower()
     if head in SHORT:
         return SHORT[head] + words[1:]
     if head == "task" and len(words) >= 2 and words[1] not in ("start", "show", "done", "clear", "remind", "detect"):
@@ -860,23 +872,26 @@ def _dev_command(raw_args="", session_id="", **kwargs):
             return t("dev.help")
         argv = _dev_argv(raw_args)
         folder = _command_session_folder(session_id)
-        if argv[0] == "crash" and "--repo" not in argv:
-            argv = argv + ["--repo", folder]
-        elif argv[0] not in NO_REPO_ARG and "--repo" not in argv:
-            if _repo_of(folder) is None:
+        options = argv[:argv.index("--")] if "--" in argv else argv
+        if argv[0] != "verdict" and not any(a == "--repo" or a.startswith("--repo=") for a in options):
+            if argv[0] not in NO_REPO_ARG + PLAIN_OK and _repo_of(folder) is None:
                 return "[dev-kit] " + _why_norepo(folder)
-            argv = argv + ["--repo", folder]
+            argv = argv[:1] + ["--repo", folder] + argv[1:]
         box = {}
 
         def work():
             box["out"] = cli.run_captured(argv)
         _, err = gate.run_budgeted(work, 120.0)
+        if err == "timeout":                                  # the thread goes on: a long build still ends in a record
+            return t("dev.still")
         if err:
             return "[dev-kit] %s" % err
         code, text = box["out"]
         if argv[0] == "status":
             with _lock:
                 recent = list(_errors[-3:])
+            for line in config.problems(_repo_of(folder)):
+                text += "\n  ! " + line
             if recent:
                 text += "\n" + "\n".join("  ! %s %s: %s" % e for e in recent)
         return text or ("exit %d" % code)

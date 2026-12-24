@@ -26,7 +26,7 @@ from . import config, folder, refs, repomap
 from .cite import CITE_RE, check_cite
 from .gitio import WORKTREE, current_branch, git, head, state_dir
 from .msg import t
-from .util import Fail, decode, say, short
+from .util import Fail, decode, native_path, say, short
 
 BEGIN, END = "<!-- dev-kit review facts begin", "<!-- dev-kit review facts end -->"
 CONFIDENCE = ("확실", "가능성 있음", "추측")
@@ -50,8 +50,8 @@ def _digest(text: str) -> str:
 
 
 def facts(repo: Path, cfg: dict, target: str | None) -> dict:
-    rel = (target or "").replace("\\", "/").strip("/")
-    if rel and not (repo / rel).exists():
+    rel = folder.rel(repo, target)
+    if rel and (os.path.isabs(rel) or not (repo / rel).exists()):
         raise Fail(t("review.nopath", target))
     data = repomap.load(repo, cfg)
     files = [f for f in data["files"] if not rel or f == rel or f.startswith(rel + "/")]
@@ -263,12 +263,12 @@ def run(args) -> int:
     if words[:1] == ["check"]:
         if len(words) < 2:
             raise Fail(t("review.need.file"))
-        path = Path(words[1])
+        path = Path(native_path(words[1]))
         if not path.is_file():
             cand = reviews_dir(repo) / words[1]
             path = cand if cand.is_file() else path
         if not path.is_file():
-            raise Fail(t("plan.nofile", words[1], reviews_dir(repo)))
+            raise Fail(t("review.nofile", words[1], reviews_dir(repo)))
         res = check(repo, cfg, path)
         say(render_check(res))
         return 1 if res["problems"] else 0

@@ -441,6 +441,55 @@ M = {
     "verify.nogreen": ("통과한 검증 기록이 없다.", "No passing verification record."),
     "verify.since": ("마지막 통과: %s (%s, %s). 그 뒤 내용이 바뀐 파일 %d개:", "Last pass: %s (%s, %s). Files changed since: %d"),
     # ---- settings
+    # ---- git, settings files and what the kit could not do
+    "git.budget": ("시간 예산을 다 썼다", "the time budget is used up"),
+    "git.slow": ("git %s: 시간 예산을 넘었다", "git %s: over the time budget"),
+    "git.noexe": ("git 명령을 찾지 못했다. git을 설치하고 PATH에 넣는다.", "The git command was not found. Install git and put it on PATH."),
+    "git.cantrun": ("git %s을 실행하지 못했다: %s", "git %s could not be run: %s"),
+    "git.failed": ("git %s 실패: %s", "git %s failed: %s"),
+    "git.nofolder": ("폴더가 없다: %s. 경로를 확인한다.", "No such folder: %s. Check the path."),
+    "git.nobase": ("기준 브랜치 '%s'가 없다.", "The base branch '%s' does not exist."),
+    "git.norepo": ("git 저장소가 아니다: %s. 저장소 안에서 실행하거나 --repo로 알려 준다.",
+                   "Not a git repository: %s. Run inside a repository or name one with --repo."),
+    "git.owner": ("git이 이 저장소를 열기를 거부했다: %s (폴더의 소유자가 지금 계정과 다르다). 저장소가 깨진 것이 아니므로 다시 clone하지 않는다. "
+                  "사용자가 믿는 폴더인지 확인한 뒤 직접 git config --global --add safe.directory <저장소 경로>를 실행하면 풀린다. "
+                  "이 설정을 대신 바꾸지 않는다.",
+                  "git refuses to open this repository: %s (the folder belongs to another account). It is not broken, so do not clone it "
+                  "again. The user can allow it, if they trust the folder, with git config --global --add safe.directory <repository path>. "
+                  "Do not change that setting for them."),
+    "git.broken": ("git 저장소가 깨져 있다: %s (.git은 있지만 git이 읽지 못한다. HEAD나 objects가 없는 상태). 되돌릴 수단이 없으니 "
+                   "이것을 먼저 사용자에게 알린다. 복구(원격에서 다시 clone하거나 .git을 되살리기) 전까지 커밋을 보는 기능(게이트, 판정, 검증, "
+                   "dev_status)은 모두 같은 이유로 실패하므로 --repo를 바꿔 가며 다시 시도하지 않는다. 코드 검토 도구는 프로젝트 폴더를 지정하면 된다.",
+                   "The git repository is broken: %s (.git is there but git cannot read it: no HEAD or no objects). There is no way back from "
+                   "mistakes, so tell the user this first. Until it is repaired (a new clone from the remote, or .git restored) everything that "
+                   "looks at commits (gate, verdict, verify, dev_status) fails for the same reason: do not retry with other --repo values. The "
+                   "code review tools work when given the project folder."),
+    "gate.skipped": ("[dev-kit 게이트] 이번 커밋을 검사하지 못했다 (%s). 커밋은 막지 않았다. 검사를 통과한 것이 아니니 "
+                     "dev_status나 `gate --range HEAD`로 따로 확인한다.",
+                     "[dev-kit gate] This commit was not checked (%s). It was not stopped, and it did not pass either: check it with "
+                     "dev_status or `gate --range HEAD`."),
+    "gate.base.fix": ("설정 base를 있는 브랜치로 고치거나 지운다 (config unset base).", "Set `base` to a branch that exists, or remove it (config unset base)."),
+    "cfg.broken": ("설정 파일을 읽지 못해 쓰지 않았다: %s (%s)", "Settings file not used, it cannot be read: %s (%s)"),
+    "cfg.ignored": ("설정 %s = %s 을 쓰지 않았다 (맞는 값: %s) [%s]", "Setting %s = %s not used (expected: %s) [%s]"),
+    "dev.still": ("[dev-kit] 2분 안에 끝나지 않았다. 명령은 계속 돌고 있다. 빌드나 테스트면 /dev verify show로 결과를 본다.",
+                  "[dev-kit] Not finished within 2 minutes; the command is still running. For a build or tests see /dev verify show."),
+    "review.nofile": ("검토 파일을 찾지 못했다: %s (이름만 주면 %s 안에서 찾는다)", "Review file not found: %s (a bare name is looked up in %s)"),
+    "report.nofile": ("보고 파일을 찾지 못했다: %s (이름만 주면 %s 안에서 찾는다)", "Report file not found: %s (a bare name is looked up in %s)"),
+    "impact.count": ("%s: %d곳, 파일 %d개", "%s: %d places in %d files"),
+    "map.lang1": ("%s %s개 %s줄", "%s %s files, %s lines"),
+    "uecrash.when": ("(%s, %s 전)", "(%s, %s ago)"),
+    "uecrash.old": ("  이 크래시는 아래 로그보다 먼저 났다. 지금 문제와 다른 것일 수 있다.",
+                    "  This crash is older than the log below; it may be another problem than the current one."),
+    "uecrash.more": ("    ... 자리가 없어 뺀 오류 %d줄 (lines를 늘리면 더 보인다)", "    ... %d more error lines left out (raise `lines` to see more)"),
+    "uecrash.badxml": ("크래시 파일을 읽지 못했다: %s", "The crash file cannot be read: %s"),
+    "kind.코드": ("코드", "code"),
+    "kind.테스트": ("테스트", "tests"),
+    "kind.스크립트": ("스크립트", "scripts"),
+    "kind.설정": ("설정", "settings"),
+    "kind.문서": ("문서", "documents"),
+    "kind.바이너리": ("바이너리", "binary"),
+    "kind.기타": ("기타", "other"),
+    "kind.빌드": ("빌드", "build"),
     "cfg.unknown": ("모르는 설정: %s (있는 것: %s)", "Unknown setting: %s (known: %s)"),
     "cfg.bad": ("값이 맞지 않는다: %s", "Bad value: %s"),
     # ---- inside Hermes
