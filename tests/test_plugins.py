@@ -3251,6 +3251,51 @@ class TestV044Improvements(_Game):
         self.assertNotIn("Source/Game/Hero.h", cl.to_change(plan_text))
         self.assertFalse(cl.claimed(plan_text).get("AHero", {}).get("remove"))
 
+    def test_v045_unreal_autoindex_allows_python_build_helper_with_ue_signal(self):
+        uai = _load("uai_v045_test", PLUGINS / "unreal-autoindex" / "__init__.py")
+        with tempfile.TemporaryDirectory() as td:
+            ue_dir = Path(td) / "JRPG"
+            ue_dir.mkdir()
+            up = ue_dir / "JRPG.uproject"
+            up.write_text('{"EngineAssociation": "5.7"}', encoding="utf-8")
+            prompt = (
+                "이 언리얼 프로젝트의 현재 코드 구조에서 문제를 찾고, 고치는 계획을 세워줘.\n"
+                "- 환경: 이 PC에는 UE 5.8이 설치돼 있고, 빌드는 python ../build.py 로 한다."
+            )
+            projs, sig = uai.detect_projects(prompt, workspace_dir=ue_dir, workspace_uproject=up)
+            self.assertTrue(sig)
+            self.assertEqual(projs, [up])
+            # Pure Python prompt without Unreal signal still stays silent inside UE workspace
+            self.assertEqual(
+                uai.detect_projects("이 파이썬 코드 test 돌려봐", workspace_dir=ue_dir, workspace_uproject=up),
+                ([], False),
+            )
+
+    def test_v045_plan_check_draft_table_consistency_and_deferred_section(self):
+        # Draft with bad quote only -> quotes row fails, claims row says ok in BOTH columns
+        draft = "근거: `Source/Game/Hero.cpp:2 >> void AHero::WrongName() {}`\n"
+        res = json.loads(self.dk._plan_check({"draft": draft, "repo": str(self.r)}))
+        self.assertFalse(res["ok"], res)
+        claims_row = next(ln for ln in res["text"].splitlines() if "에셋·삭제 검사" in ln or "assets and removal" in ln)
+        self.assertNotIn("통과 | 문제", claims_row)
+        self.assertNotIn("ok | problem", claims_row)
+
+        # Deferred section ("단계 7 - 보류") must not trigger immediate removal claims
+        cl = self.dk._m("claims")
+        deferred_plan = (
+            "단계 1 - 실제 삭제\n"
+            "- `Source/Game/Item.h` 삭제\n\n"
+            "단계 7 - 보류: 에셋 교체가 먼저인 경우에만\n"
+            "이 단계는 이번 계획의 단계 1~6에서는 하지 않습니다.\n"
+            "삭제 대상: `AHero`, `Source/Game/Hero.h`\n"
+        )
+        got = cl.claimed(deferred_plan)
+        self.assertFalse(got.get("AHero", {}).get("remove"), got)
+        repo = self.dk._repo_of(str(self.r))
+        by = self.dk._m("answercheck")._index(self.dk._m("gitio").tracked(repo))
+        rem = cl.to_remove(repo, deferred_plan, by)
+        self.assertNotIn("Source/Game/Hero.h", rem)
+
 
 if __name__ == "__main__":
     unittest.main()

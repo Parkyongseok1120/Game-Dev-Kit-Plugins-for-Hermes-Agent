@@ -610,6 +610,7 @@ def check_draft(repo: Path, cfg: dict, text: str, opened=None) -> dict:
     # Quotes (`file:line >> text`) and file:line citations anywhere in the draft
     top = WORKTREE if folder.is_plain(repo) else head(repo)
     cites = []
+    cite_probs: list[str] = []
     for no, line in enumerate(text.splitlines(), 1):
         for m in read_cites(line):
             ok, why = check_cite(repo, {"old": None, "new": top}, m, {})
@@ -619,15 +620,15 @@ def check_draft(repo: Path, cfg: dict, text: str, opened=None) -> dict:
             cites.append((no, ok, why))
     bad_cites = [c for c in cites if not c[1]]
     for no, _, why in bad_cites:
-        problems.append(t("plan.p.cite", no, why))
+        cite_probs.append(t("plan.p.cite", no, why))
     if not cites:
         c_list = answercheck.citations(text)
         if c_list:
             _, bad_ac = answercheck.check(repo, answercheck._index(files), c_list)
             for label, why in bad_ac:
-                problems.append("`%s`: %s" % (label, why))
-    row(t("plan.i.cite"), not bad_cites and not any("`: " in x for x in problems),
-        t("plan.d.cite", len(cites), len(bad_cites)))
+                cite_probs.append("`%s`: %s" % (label, why))
+    problems += cite_probs
+    row(t("plan.i.cite"), not cite_probs, t("plan.d.cite", len(cites), len(bad_cites)))
 
     removed_step_files: list[str] = []
     data = None
@@ -652,8 +653,9 @@ def check_draft(repo: Path, cfg: dict, text: str, opened=None) -> dict:
         notes.append(t("plan.n.nomap", exc))
 
     _claims(repo, cfg, text, opened, [f for _, f in step_files], problems, warnings, notes, removed_step_files=removed_step_files)
-    row(t("plan.i.claims"), not [x for x in problems if x not in bad_files and "인용" not in x and "Quote" not in x],
-        t("plan.ok") if not problems else t("plan.bad"))
+    non_claim = set(bad_files) | set(cite_probs)
+    claim_probs = [x for x in problems if x not in non_claim]
+    row(t("plan.i.claims"), not claim_probs, t("plan.ok") if not claim_probs else t("plan.bad"))
     return {"path": "(draft)", "title": p["title"] or "draft", "rows": rows, "problems": problems, "warnings": warnings,
             "notes": notes[:20], "steps": [{"id": s["id"], "title": s["title"],
                                              "files": [f for sid, f in step_files if sid == s["id"]]} for s in p["steps"]],

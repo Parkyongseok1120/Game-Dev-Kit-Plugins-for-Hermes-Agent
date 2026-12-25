@@ -32,7 +32,7 @@ if (-not $Plugins.Count -and $env:HERMES_PLUGINS_SELECT) {
 
 $PluginMeta = [ordered]@{
     "dev-kit" = @{
-        Version = "v0.4.4"
+        Version = "v0.4.5"
         Accent  = "#8B5CFF"
         Title   = @("개발 도우미", "Dev helper")
         Desc    = @("코드가 잘린 채 덮어써지거나 게임 에셋이 깨지는 걸 막고, 긴 빌드 에러를 핵심만 추려 줘요.", "Blocks truncated code and broken game assets, and sums up build errors.")
@@ -69,7 +69,7 @@ $script:Lang = $Lang
 function Tx([string]$ko, [string]$en) { if ($script:Lang -eq "en") { $en } else { $ko } }
 function Pick($pair) { if ($script:Lang -eq "en") { $pair[1] } else { $pair[0] } }
 
-$KitVersion = "v0.4.4"   # 묶음 전체 버전 = 릴리즈 태그. 플러그인별 버전은 $PluginMeta
+$KitVersion = "v0.4.5"   # 묶음 전체 버전 = 릴리즈 태그. 플러그인별 버전은 $PluginMeta
 
 $DevKitSkills = [ordered]@{
     "bug-verdict"  = @("SKILL.md", "scripts\verdict_facts.py")

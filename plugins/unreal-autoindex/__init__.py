@@ -1178,7 +1178,7 @@ def detect_projects(
     if workspace_uproject is not None:
         if code_signal:
             return [workspace_uproject], True
-        if code_intent and not _OTHER_LANG_PROMPT.search(prompt):
+        if code_intent and (weak_signal or not _OTHER_LANG_PROMPT.search(prompt)):
             return [workspace_uproject], True
         return [], False
     if workspace_dir is not None:

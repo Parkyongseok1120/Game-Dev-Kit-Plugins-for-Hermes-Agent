@@ -65,7 +65,7 @@ _SCOPE = re.compile(r"(?:에서|에는|내부|안에|안의|외부|바깥|밖)|\
 _PLACE_AFTER = re.compile(r"(?:\(\))?[`'\")\]]*\s?(?:에서|에는|에게|의|와|과|로|으로|처럼|보다|대신|쪽|안(?=에|의|\s)|내부|속(?=에|의|\s))(?![A-Za-z])")
 _PLACE_BEFORE = re.compile(r"(?<!rid )(?<!references )(?<!reference )(?<!callers )(?<!calls )(?<!uses )(?<!users )(?<!consumers )(?<!usages )\b(?:in|inside|within|by|from|of|with|into|to|vs\.?|like|than)\s+[`'\"(]*$", re.I)
 
-HEAD = re.compile(r"^\s*(?:#{1,6}\s|\[[^\]\n]{1,40}\]\s*\S|\*\*[^*\n]+\*\*\s*:?\s*$)")
+HEAD = re.compile(r"^\s*(?:#{1,6}\s|\[[^\]\n]{1,40}\]\s*\S|\*\*[^*\n]+\*\*\s*:?\s*$|(?:단계|step)\s*\d+\s*[-:.–—]\s*\S)", re.I)
 BULLET = re.compile(r"^\s*(?:[-*•▪]|\d{1,2}[.)])\s+")
 RULE = re.compile(r"^\s*(?:[=\-*_]{3,}|```.*|~~~.*)\s*$")
 COLUMNS = re.compile(r"[^\s.!?。:]\s{2,40}(?=\S)")
@@ -316,7 +316,19 @@ def unused_claim(sentence: str) -> bool:
     return any(_USE.search(m.group(0)) for m in NEGATIVE.finditer(sentence if _NOBODY.search(sentence) else _ACTIVE.sub(" ", sentence)))
 
 
-_UNTOUCHED_SECTION = re.compile(r"^#{1,6}\s*6\b.*(?:건드리지\s*않|not\s*touched)", re.I)
+_UNTOUCHED_SECTION = re.compile(
+    r"^(?:#{1,6}\s*6\b.*(?:건드리지\s*않|not\s*touched)|"
+    r"(?:#{1,6}\s*|\*\*|\[)?(?:[^\n]{0,40})(?:건드리지\s*않|유지할\s*파일|보류(?:\s*[:\-–—(]|$|\s)|"
+    r"\b(?:not\s*touched|files?\s+to\s+keep|deferred|postponed|out\s+of\s+scope)\b))",
+    re.I,
+)
+_DEFERRED_LINE = re.compile(
+    r"(?:이번\s*(?:계획|작업|단계)[^\n.]{0,35}(?:하지\s*않|제외|보류)|"
+    r"(?:단계|step)\s*\d+\s*(?:로|으로)\s*보류|"
+    r"\b(?:deferred|postponed)\s+to\s+(?:a\s+)?(?:later|step|phase)\b|"
+    r"\bnot\s+(?:part\s+of|included\s+in)\s+this\s+plan\b)",
+    re.I,
+)
 _INLINE_DEL = re.compile(r"[`'\"*]*\s*\((?:[^()\n]{0,20}(?:삭제|제거|delete|remove)[^()\n]{0,20})\)", re.I)
 _INLINE_KEEP = re.compile(r"[`'\"*]*\s*\((?:[^()\n]{0,20}(?:유지|보존|제외|그대로|keep|kept|unchanged|stay)[^()\n]{0,20})\)", re.I)
 _INLINE_EDIT = re.compile(r"[`'\"*]*\s*\((?:[^()\n]{0,20}(?:수정|편집|변경|edit|modify|update)[^()\n]{0,20})\)", re.I)
@@ -332,7 +344,7 @@ def claimed(text: str) -> dict:
     # Structured dev-plan Section 6 ("건드리지 않는 것" / "Not touched") takes priority over prose regexes
     stays |= {n for s, _, section in rows if _UNTOUCHED_SECTION.match(section) for n in _subjects(s)}
     for s, heading, section in rows:
-        if _UNTOUCHED_SECTION.match(section):
+        if _UNTOUCHED_SECTION.match(section) or _DEFERRED_LINE.search(s):
             continue
         unused = _targets(_without_place(s), unused_claim) if unused_claim(s) else []
         rest = _without_parts(s) if _REMOVE.search(s) else ""
@@ -406,7 +418,7 @@ def file_lists(text: str) -> list:
         follows.append(after)
         after = i if only[i] is None else after
     for (block, title, section), files, after in zip(rows, only, reversed(follows)):
-        if _UNTOUCHED_SECTION.match(section):
+        if _UNTOUCHED_SECTION.match(section) or _DEFERRED_LINE.search(block):
             continue
         # Structured step file lines with explicit inline (삭제)/(유지)/(수정) markers take priority
         label = _LABEL.match(block)

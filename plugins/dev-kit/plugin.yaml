@@ -1,5 +1,5 @@
 name: dev-kit
-version: "0.4.4"
+version: "0.4.5"
 requires_hermes: ">=1.0.0"
 description: >-
   Non-overlapping mechanical checks and game-dev safety rails for local-LLM coding: commit gate,
