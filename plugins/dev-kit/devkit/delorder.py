@@ -393,7 +393,7 @@ def remove_impact(repo: Path, cfg: dict, given: list, until: float) -> dict:
     here = {n for n in here if len(n) > 2}
     twice = {_last(name) for f, rows in data["defs"].items() if f not in gone for _, kind, name in rows if kind == "type"} & here
     names = sorted(here - twice) + sorted(twice)
-    looked, hits, skipped, checked = [], {}, 0, 0
+    looked, hits, skipped, checked, settings = [], {}, 0, 0, set()
     for i in range(0, min(len(names), MAX_TYPES), refs.MAX_TARGETS):
         looked += refs.many(repo, cfg, names[i:i + refs.MAX_TARGETS])["rows"]
     rows = needs(repo, data, gone)
@@ -408,7 +408,8 @@ def remove_impact(repo: Path, cfg: dict, given: list, until: float) -> dict:
             continue
         a = r["assets"]
         skipped, checked = max(skipped, a["skipped"]), max(checked, a["checked"])
-        users = [p for p in a["hits"] if p not in gone]
+        users = [p for p in a["hits"] if p not in gone and not refs.is_settings(p)]
+        settings.update(p for p in a["hits"] if p not in gone and refs.is_settings(p))
         if users:
             hits[name] = users
         for p in r["code"] + r["tests"] + r["defs"]:       # a "definition" out there is a forward declaration
@@ -422,7 +423,7 @@ def remove_impact(repo: Path, cfg: dict, given: list, until: float) -> dict:
         hits = {n: users for n, users in hits.items() if users}
         skipped = max(skipped, got["unread"])
     return {"files": files, "bad": bad, "by_type": by_type, "types": names[:MAX_TYPES], "left": names[MAX_TYPES:], "twice": sorted(twice),
-            "outside": {f: sorted(x.items()) for f, x in sorted(outside.items())}, "needing": sorted(needing), "assets": hits,
+            "outside": {f: sorted(x.items()) for f, x in sorted(outside.items())}, "needing": sorted(needing), "assets": hits, "settings": sorted(settings),
             "checked": checked, "skipped": skipped, "rounds": order(rows, [f for f in files if repomap.language(f) or f.lower().endswith(MODULE)], data)}
 
 
@@ -439,6 +440,8 @@ def render(res: dict, limit: int = 60) -> str:
             L.append("    %s: %s" % (n, ", ".join(sorted(users)[:4]) + (" (+%d)" % (len(users) - 4) if len(users) > 4 else "")))
     elif res["checked"]:
         L.append(t("delorder.assets.none", res["checked"]))
+    if res["settings"]:
+        L.append(t("delorder.settings", len(res["settings"]), ", ".join(res["settings"][:8]) + (" ..." if len(res["settings"]) > 8 else "")))
     if res["skipped"]:
         L.append("  " + t("refs.assets.skipped", res["skipped"]))
     if res["left"]:

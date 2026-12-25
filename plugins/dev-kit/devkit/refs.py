@@ -34,6 +34,7 @@ ASSET_EXTS = (".uasset", ".umap", ".asset", ".prefab", ".unity", ".mat", ".anim"
               ".res", ".pck", ".blend", ".fbx", ".json", ".ini", ".cfg", ".xml", ".yaml", ".yml", ".txt", ".md", ".csv")
 TEXT_ASSET = (".prefab", ".unity", ".mat", ".anim", ".controller", ".asset", ".tscn", ".tres", ".json", ".ini", ".cfg", ".xml",
               ".yaml", ".yml", ".txt", ".md", ".csv")
+SETTINGS = (".json", ".ini", ".cfg", ".xml", ".yaml", ".yml", ".txt", ".md", ".csv")       # looked through with the assets, but none
 ASSET_SKIP = (SKIP_DIRS - {"content", "packages", "external"}) | {".git"}     # Unreal keeps its assets in Content
 MAX_ASSET_BYTES = 64 * 1024 * 1024
 ASSET_BUDGET_SECONDS = 60.0
@@ -110,6 +111,16 @@ def is_asset(rel: str) -> bool:
     if ext in assetindex.PACKAGE_EXTS and "content" in parts:       # Content/Build, Content/Temp ... are ordinary folders
         parts = parts[:parts.index("content")]
     return not any(p in ASSET_SKIP for p in parts)
+
+
+def is_settings(rel: str) -> bool:
+    return os.path.splitext(rel)[1].lower() in SETTINGS
+
+
+def _split(res: dict) -> tuple:
+    """(the assets that hold a name, settings and data files that do and are not among the documents of the result)"""
+    hits = [p for p, _ in sorted(res["assets"]["hits"].items(), key=lambda kv: -kv[1])]
+    return [p for p in hits if not is_settings(p)], [p for p in hits if is_settings(p) and p not in res["docs"]]
 
 
 def _count(data, needles: list) -> int:
@@ -521,14 +532,15 @@ def render_many(res: dict) -> str:
             continue
         given, name = r.get("given"), r["symbol"] if r.get("given") else name
         a = r["assets"]
-        hits = [p for p, _ in sorted(a["hits"].items(), key=lambda kv: -kv[1])]
+        hits, settings = _split(r)
+        data = "; " + t("refs.settings", len(settings), _some(settings, 2)) if settings else ""
         partial = r["none"] and _unsure(r)
         (unsure if partial else alike if r["none"] and r.get("named") else free if r["none"] else used).append(name)
         if r["mode"] == "path":
             n, first = sum(len(v) for v in r["outside"].values()), _importing_first(r)
             body.append(t("refs.row.path", t("refs.row.file", name, _some(r["called"], 3)) if r["called"] else name, len(r["names"]), n,
                           _imports(r), _some(first, 3) or "-", len(hits), _some(hits, 2) or "-")
-                        + ("; " + t("impact.docs", sum(r["docs"].values()), _some(sorted(r["docs"]), 2)).lstrip("- ") if r["docs"] else ""))
+                        + ("; " + t("impact.docs", sum(r["docs"].values()), _some(sorted(r["docs"]), 2)).lstrip("- ") if r["docs"] else "") + data)
         else:
             where = _defined(r)
             uses = ["%s:%d" % (p["path"], p["line"]) for p in r["code"]]
@@ -540,7 +552,7 @@ def render_many(res: dict) -> str:
                 more.append(t("impact.docs", sum(r["docs"].values()), _some(sorted(r["docs"]), 2)).lstrip("- "))
             if r["named"] and r["none"]:
                 more.append(t("refs.named", len(r["named"])) + ": " + _some(r["named"], 3))
-            body.append(row + (": " + "; ".join(more) if more else ""))
+            body.append(row + (": " + "; ".join(more) if more else "") + data)
         for x in _limits(r):
             if x not in notes:
                 notes.append(x)
@@ -653,7 +665,7 @@ def render_refs(res: dict, limit: int = 40) -> str:
     a = res["assets"]
     if res["mode"] == "symbol":
         L.append(t("refs.head.sym", res["symbol"], len(res["defs"]), len(res["code"]), len({p["path"] for p in res["code"]}),
-                   len(res["tests"]), len(res["named"]), len(a["hits"])))
+                   len(res["tests"]), len(res["named"]), len(_split(res)[0])))
         L.append(t("impact.approx"))
         if res.get("given"):
             L.append(t("impact.given", res["given"], res["symbol"]))
@@ -675,7 +687,7 @@ def render_refs(res: dict, limit: int = 40) -> str:
             L.append("  " + t("impact.docs", sum(res["docs"].values()), ", ".join(sorted(res["docs"])[:6])))
     else:
         n_out = sum(len(v) for v in res["outside"].values())
-        L.append(t("refs.head.path", res["target"], res["files"], len(res["names"]), n_out, len(res["outside"]), len(a["hits"])))
+        L.append(t("refs.head.path", res["target"], res["files"], len(res["names"]), n_out, len(res["outside"]), len(_split(res)[0])))
         L.append(t("impact.approx"))
         if res["called"]:
             L.append("  " + t("refs.isfile", res["target"], ", ".join(res["called"][:6]) + (" ..." if len(res["called"]) > 6 else "")))

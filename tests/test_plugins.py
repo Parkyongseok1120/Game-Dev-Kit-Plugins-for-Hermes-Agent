@@ -2601,6 +2601,18 @@ class TestNamesOfFiles(_Game):
         out = self.ask("Tags", "Lost")["text"]
         self.assertEqual([self.said(n, out)[1] for n in ("Tags", "Lost")], ["none", "used"])
 
+    def test_a_settings_file_is_not_counted_as_an_asset(self):
+        self.write("Config/DefaultGame.ini", "[/Script/Game.Hero]\nSpeed=3\n[/Script/Game.ItemRow]\nN=1\n")
+        self.save("settings")
+        for out in self.both(lambda: self.ask("AHero", "FItemRow")["text"]):
+            hero, item = self.said("AHero", out)[0], self.said("FItemRow", out)[0]
+            self.assertRegex(hero, r"에셋 2개.*설정·데이터 파일 1개: Config/DefaultGame\.ini|2 assets.*1 settings or data files: Config/DefaultGame\.ini")
+            self.assertRegex(item, r"에셋 0개.*설정·데이터 파일 1개: Config/DefaultGame\.ini|0 assets.*1 settings or data files: Config/DefaultGame\.ini")
+            self.assertEqual(self.said("FItemRow", out)[1], "used")
+        for out in self.both(lambda: self.ask("AHero")["text"]):
+            self.assertRegex(out.splitlines()[0], "에셋 2개|2 assets")
+        self.assertRegex(json.loads(self.dk._code_impact({"remove": ["AHero"], "repo": str(self.r)}))["text"], r"지울 타입을 쓰는 에셋 2개[\s\S]*설정·데이터·문서 파일 1개.*DefaultGame\.ini")
+
     def test_code_impact_takes_the_name_of_a_file(self):
         self.headers()
         for out in self.both(lambda: json.loads(self.dk._code_impact({"target": "Tags", "repo": str(self.r)}))["text"]):
