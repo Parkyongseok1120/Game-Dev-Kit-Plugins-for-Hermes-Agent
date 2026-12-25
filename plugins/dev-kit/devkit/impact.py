@@ -5,6 +5,7 @@ it, what marks make it visible to other code, the engine or the network, and the
     python -m devkit impact <symbol>          a function, type, field ... (AThing::Fire and Server.Handle work too)
     python -m devkit impact <file>            a tracked file
     python -m devkit impact ... --limit 60    lines of places at most; past that, counts per file
+    python -m devkit impact --remove <file, folder or type> ...    removing several files at once (delorder.py)
 
 Uses come from `git grep -w` over the working tree; the include graph and the history from the structure map of HEAD.
 """
@@ -13,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -330,8 +332,9 @@ def render(res: dict, limit: int = 60) -> str:
 
 # ------------------------------------------------------------------ command line
 def add_parser(sub) -> None:
-    p = sub.add_parser("impact", help="what else to look at when changing a file or symbol (E)")
-    p.add_argument("target", help="a symbol or a tracked file")
+    p = sub.add_parser("impact", help="what else to look at when changing a file or symbol, or when removing several files (E)")
+    p.add_argument("target", nargs="?", default="", help="a symbol or a tracked file")
+    p.add_argument("--remove", nargs="+", default=[], metavar="FILE", help="files, folders or types to remove: who uses them, and in which order they can go")
     p.add_argument("--limit", type=int, default=60, help="lines of places at most; past that, counts per file")
     p.add_argument("--json", action="store_true")
     p.add_argument("--repo", default=".")
@@ -340,6 +343,13 @@ def add_parser(sub) -> None:
 def run(args) -> int:
     repo = folder.find_root(args.repo)
     cfg = config.load(repo)
+    if args.remove:
+        from . import delorder
+        res = delorder.remove_impact(repo, cfg, args.remove, time.time() + 60.0)
+        say(json.dumps(res, ensure_ascii=False, indent=1) if args.json else delorder.render(res, args.limit))
+        return 0
+    if not args.target:
+        raise Fail(t("arg.need", "target", "target", "AMyWeapon::Fire"))
     res = impact(repo, cfg, args.target)
     say(json.dumps(res, ensure_ascii=False, indent=1) if args.json else render(res, args.limit))
     return 0

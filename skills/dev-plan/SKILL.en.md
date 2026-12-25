@@ -34,7 +34,7 @@ python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan new <task ID or title>
 ## Step 2. Collect facts
 
 1. Call the `repo_map` tool without arguments. If the conversation's working folder is not the repository, pass `repo=<absolute repository path>` to every tool of this skill. Look at the languages, modules, hubs, test locations, and build and test commands.
-2. Once you see where to change, call `repo_map` with `focus=<file or module>`. It shows what that uses, what uses it, files that used to change together, and related tests. When the plan removes or renames things, call `symbol_refs` once with all the names (`targets=[...]`): it also shows the assets that use them.
+2. Once you see where to change, call `repo_map` with `focus=<file or module>`. It shows what that uses, what uses it, files that used to change together, and related tests. When the plan removes or renames things, call `symbol_refs` once with all the names (`targets=[...]`): it also shows the assets that use them. When the plan removes several files or types, pass all of them to `code_impact` in one call (`remove=[...]`): it shows what outside the list still uses them, and an order of removal that keeps a build after every step working.
 3. For every function, type or variable to change, call `code_impact` with `target=<name>`. It gives definitions, uses and public surface (replication, RPC, serialization, exports) as `file:line`.
 4. Open the file itself for every line you will use in the plan. After the conversation was summarized or compacted, do not use names, values or line numbers from memory; read them again.
 5. When you build on claims from a review or an older plan, check those lines in the original again too. If one is wrong, tell the user instead of quietly leaving it out.
@@ -60,6 +60,7 @@ Open the plan file and fill every `< >`. Do not change the section titles and nu
 - Before you write "unused", "no references" or "orphan", look the name up with `symbol_refs`; the check looks for that record. If only code was searched, give the limit: "unused in C++, assets not checked".
 - A step that goes on "when the search finds nothing" first runs the same search for one name that is surely there. Assets store names without the U/A/F prefix, so a search with the prefix always finds nothing.
 - Open the files that will change or go before you write the plan. The check lists the ones you did not open as a note.
+- To check removal steps with a build, arrange them in the order that `code_impact remove=[...]` gave, with the files in `[ ]` in one step (a step that only removes may have more than 5 files). In any other order, do not build in the removal steps; build once after everything is gone.
 - Separate bug fixes from structural changes into different steps. Mixed in one step, nobody can tell what changed the behavior.
 - If a step or section 6 sets a limit ("values do not change", "bug fix only"), read all steps again at the end to see that they keep it.
 - If a behavior may be intended, ask in section 8. Say also how the feel or the result would change.

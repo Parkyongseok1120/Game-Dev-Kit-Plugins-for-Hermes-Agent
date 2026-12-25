@@ -2437,6 +2437,198 @@ class TestPlansAgainstTheRecord(_Game):
         self.assertLess(time.monotonic() - t0, 5)
 
 
+class TestOrderOfRemovals(_Game):
+    """Removing several files: which steps a build would stop at, what outside still uses them, and an order that works."""
+    H = "#pragma once\n%sclass GAME_API %s\n{\n    void Use();\n};\n"
+
+    def setUp(self):
+        super().setUp()
+        for name, head, body in (("Key", "", ""), ("Lock", "", '#include"Latch.h"\n'), ("Latch", "", '  #  include "Lock.h"\n'),      # Lock and Latch use each other
+                                 ("Door", '#include "Key.h"\n', '#include "Lock.h"\n// #include "Item.h"\n')):                       # Door uses all of them
+            self.write("Source/Game/Old/%s.h" % name, self.H % (head, "F" + name))
+            self.write("Source/Game/Old/%s.cpp" % name, '#include "%s.h"\n%svoid F%s::Use() {}\n' % (name, body, name))
+        self.save("old doors")
+        self.repo = self.dk._repo_of(str(self.r))
+        self.dorder, self.plan = self.dk._m("delorder"), self.dk._m("plan")
+
+    def told(self, *steps, lang="ko"):
+        """What plan_check says of the order. steps: (files, change, check[, title])"""
+        cfg = self.dk._load_cfg(self.repo)
+        path = self.plan.new(self.repo, cfg, "prune")
+        names = {"Doors": "Door.h, Door.cpp", "Locks": "Lock.h, Lock.cpp", "Latches": "Latch.h, Latch.cpp", "Keys": "Key.h, Key.cpp"}
+        said = ("Files", "Change", "Check", "Harm check", "Meets") if lang == "en" else ("파일", "바꾸는 것", "확인", "피해 확인", "충족하는 기준")
+        body = ""
+        for i, (files, change, check, *title) in enumerate(steps, 1):
+            listed = ", ".join("`Source/Game/Old/%s`" % f if "/" not in f else "`%s`" % f for f in names.get(files, files).split(", ") if f)
+            body += "### S%d. %s\n- %s: %s\n- %s: %s\n- %s: %s\n- %s: -\n- %s: C1\n\n" % (i, title[0] if title else "단계", said[0], listed, said[1], change, said[2], check, said[3], said[4])
+        src = path.read_text(encoding="utf-8")
+        path.write_text(re.sub(r"### S1\. .*?(?=\n## 6)", lambda m: body, src, flags=re.S), encoding="utf-8")
+        self.res = self.plan.check(self.repo, cfg, path)
+        self.assertNotRegex("\n".join(self.res["notes"]), "Error")             # the map and the order were really worked out
+        return "\n".join(p for p in self.res["problems"] if re.search("되는 순서|계획에는 없는 파일|An order that works|are not in the plan", p))
+
+    def ask(self, *remove, **k):
+        return json.loads(self.dk._code_impact(dict(k, remove=list(remove), repo=str(self.r))))
+
+    def test_steps_that_a_build_would_stop_at_are_named_with_an_order_that_works(self):
+        build = "`python build.py`"
+        for out in self.both(lambda: self.told(("Keys", "파일 삭제.", build), ("Locks", "파일 삭제.", build), ("Doors, Door.cpp".replace("Doors, ", "Door.h, "), "파일 삭제.", build), ("Latches", "파일 삭제.", build))):
+            self.assertRegex(out, r"S1: 1(?:개)? \(`Door\.h:2` → `Key\.h`\); S2: 3|S1: 1(?:개)? \(`Door\.h:2` → `Key\.h`\)")
+            self.assertRegex(out, "S2: ")
+            self.assertRegex(out, "S3: 1")                          # Latch.cpp still includes Lock.h
+            self.assertNotIn("S4: ", out)
+            self.assertRegex(out, re.escape("1) Door.h/.cpp → 2) Key.h/.cpp, [Latch.h/.cpp + Lock.h/.cpp]"))
+        good = (("Doors", "파일 삭제.", build), ("Lock.h, Lock.cpp, Latch.h, Latch.cpp", "4개 파일 삭제(`git rm`).", build), ("Keys", "파일 삭제.", build))
+        self.assertEqual(self.told(*good), "")
+        self.assertEqual(self.told(("Keys", "파일 삭제.", "`git status --short`"), ("Locks", "파일 삭제.", "빌드는 S4에서 한다"), ("Doors", "파일 삭제.", "빌드하지 않는다"), ("Latches", "파일 삭제.", build)), "")
+        out = self.told(("Door.h, Lock.h, Latch.h, Key.h", "헤더 삭제. 이 단계의 빌드는 실패할 수 있다.", build), ("Door.cpp, Lock.cpp, Latch.cpp, Key.cpp", "파일 삭제.", build))
+        self.assertIn("S1: 4개", out)                                # headers first, their .cpp one step later
+
+    def test_a_group_that_goes_together_may_be_larger_than_a_step(self):
+        for change, n in (("파일 삭제.", 0), ("점프를 고친다", 1)):
+            self.told(("Lock.h, Lock.cpp, Latch.h, Latch.cpp, Door.h, Door.cpp", change, "-"))
+            self.assertEqual("\n".join(self.res["warnings"]).count("6개"), n, self.res["warnings"])
+
+    def test_the_call_is_offered_where_a_removal_is_prepared(self):
+        call = '"remove": ['
+        for text in self.both(lambda: self.dk._symbol_refs({"targets": ["FKey", "FDoor"], "repo": str(self.r)})):
+            self.assertIn(call, text.replace("\\", ""))
+        self.assertNotIn(call, self.dk._symbol_refs({"targets": ["Use", "FDoor"], "repo": str(self.r)}).replace("\\", ""))
+        for text in self.both(lambda: (self.dk.on_pre_llm_call(session_id="h" + self.ctx.cfg["lang"], turn_id="h", user_message="FKey와 FDoor 클래스를 삭제하고 싶어") or {}).get("context") or ""):
+            self.assertIn('{"name": "code_impact", "arguments": {"remove": ["FKey", "FDoor"]}}', text)
+        for name in ("SKILL.md", "SKILL.en.md"):
+            self.assertEqual((PLUGINS.parent / "skills" / "dev-plan" / name).read_text(encoding="utf-8").count("remove=[...]"), 2, name)
+
+    def test_a_build_later_in_the_plan_counts_too(self):
+        out = self.told(("Keys", "파일 삭제.", "`git status`"), ("Source/Game/Hero.cpp", "점프를 고친다", "`python build.py`"), ("Door.h, Door.cpp, Lock.h, Lock.cpp, Latch.h, Latch.cpp", "파일 삭제.", "`python build.py`"))
+        self.assertIn("S2: 1개", out)
+        self.assertNotIn("S1:", out)
+
+    def test_files_that_keep_using_a_removed_file(self):
+        self.write("Source/Game/Room.cpp", '#include "Hero.h"\n#include "Old/Key.h"\n')
+        self.save("room")
+        for out, say in zip(self.both(lambda: self.told(("Doors", "파일 삭제.", "`python build.py`"), ("Keys", "파일 삭제.", "`python build.py`"))), ("계획에는 없는 파일 1개", "1 files keep using")):
+            self.assertIn(say, out)
+            self.assertIn("`Room.cpp:2` → `Key.h`", out)
+            self.assertNotRegex(out, "되는 순서|order that works")
+        keys = ("Keys", "파일 삭제.", "`python build.py`")
+        for first in (("Source/Game/Room.cpp", "`Old/Key.h` include 제거", "`python build.py`"), ("Source/Game/Hero.cpp", "`Source/Game/Room.cpp`에서 include를 뺀다", "`git diff`")):
+            self.assertEqual(self.told(("Doors", "파일 삭제.", "-"), first, keys), "", first)
+            out = self.told(("Doors", "파일 삭제.", "-"), keys, first)                    # changed one step too late
+            self.assertIn("S2: 1개", out)
+            self.assertIn("먼저 고칠 파일: Room.cpp", out)
+        mixed = ("Key.h, Key.cpp, Source/Game/Room.cpp", "`Key.h`와 `Key.cpp`를 삭제하고 `Room.cpp`의 include를 지운다", "`python build.py`")
+        self.assertEqual(self.told(("Doors", "파일 삭제.", "-"), mixed), "")
+        self.write("Source/Game/Room.cpp", '#include "Hero.h"\n')                        # the include is gone already, not committed yet
+        self.assertEqual(self.told(("Doors", "파일 삭제.", "-"), keys), "")
+
+    def test_how_a_step_says_that_its_files_go(self):
+        data = {"defs": {"a/Key.h": [[1, "type", "FKey"]], "a/Key.cpp": [], "a/Two.h": [[1, "type", "FTwo"], [9, "type", "FThree"]]}}
+        files = ["a/Key.h", "a/Key.cpp", "a/Room.cpp"]
+        def gone(change, title="단계", listed=files, raw=None):
+            step = {"title": title, "change": change, "files": raw or ", ".join("`%s`" % f for f in listed)}
+            return sorted(self.dorder.removed_in(step, listed, data)[0])
+        key = files[1:0:-1] + files[:1]
+        for change in ("`Key.h`와 `Key.cpp`를 삭제하고 `Room.cpp`의 include를 지운다", "`Key.h/.cpp`를 지운다. `Room.cpp`에서 include 제거", "`Room.cpp`의 include를 정리하고 `Key.h`, `Key.cpp`를 삭제한다.",
+                       "Delete `Key.h` and `Key.cpp`. Edit `Room.cpp`.", "파일 삭제. `Room.cpp`는 include만 수정", "`FKey`를 지운다. `Room.cpp`는 include를 뺀다"):
+            self.assertEqual(gone(change), sorted(key), change)
+        self.assertEqual(gone("include 정리", raw="`a/Key.h` (삭제), `a/Key.cpp` (삭제), `a/Room.cpp` (수정)"), sorted(key))
+        for change in ("파일 3개를 모두 삭제한다.", "3개 파일 삭제(`git rm`). `FKey`는 아무도 안 쓴다.", "Delete all three files.", "파일 삭제. `Keep.h`는 에셋이 쓰므로 남긴다."):
+            self.assertEqual(gone(change), sorted(files), change)
+        for change in ("`Key.h`의 include를 제거한다", "주석 삭제", "`Room.cpp`에서 `Key.h` include 제거", "파일을 삭제하지 않는다", "파일 이름을 바꾼다", "Remove the include of `Key.h`", "Remove the `Key.h` include", "호출 3개 삭제", "`FKey::Use` 호출을 지운다"):
+            self.assertEqual(gone(change), [], change)
+        self.assertEqual(gone("`FTwo`를 지운다", listed=["a/Two.h"]), [])                 # the header holds another type
+
+    def test_which_checks_build(self):
+        for check in ("`python ../build.py`", "빌드 통과", "`cmake --build build`", "컴파일이 된다", "`dotnet build`와 `git status`", "the build passes", "`npm test`", "`Build.bat GameEditor Win64 Development`",
+                      "`git grep Key` 0건, `python build.py` 성공", "빌드가 깨지지 않는지 본다", "S3: `python build.py`", "`UnrealEditor-Cmd.exe Game.uproject -ExecCmds=\"Automation RunTests Game\"`"):
+            self.assertTrue(self.dorder.builds(check, "S3"), check)
+        for check in ("`git status --short`", "`git grep -n Key Source`", "`git diff Source/Game/Game.Build.cs`", "빌드하지 않는다", "빌드 없이 `git status`만 본다", "빌드는 S9에서 한 번만 한다", "no build in this step", "without building",
+                      "`cat ../build.log`", "make sure that the list is right", "나중에 한꺼번에 빌드", "skip the build", "-", "", "build once in S9", "마지막에 한 번 빌드한다", "`symbol_refs`로 `FKey` 조회"):
+            self.assertFalse(self.dorder.builds(check, "S3"), check)
+
+    def test_the_whole_list_in_one_call(self):
+        self.write("Source/Game/Room.cpp", '#include "Old/Key.h"\nvoid R(FKey& K) {}\nclass FDoor;\n')
+        self.save("room")
+        old = ["Source/Game/Old/%s%s" % (n, e) for n in ("Door", "Key", "Lock", "Latch") for e in (".h", ".cpp")]
+        for given in (old, ["Source/Game/Old"], ["FDoor", "FKey", "FLock", "Latch.h/.cpp"], [str(self.r / "Source/Game/Old")], [", ".join(old)]):
+            for out, order in zip(self.both(lambda: self.ask(*given)), ("지우는 순서", "Order of removal")):
+                self.assertTrue(out["ok"], out)
+                self.assertIn("Source/Game/Room.cpp:1 >> #include \"Old/Key.h\"", out["text"])
+                self.assertIn("Source/Game/Room.cpp:3 >> class FDoor;", out["text"])
+                self.assertRegex(out["text"], order + r"[^\n]*\n  1\) Door\.h/\.cpp\n  2\) Key\.h/\.cpp, \[Latch\.h/\.cpp \+ Lock\.h/\.cpp\]\n")
+                self.assertRegex(out["text"], "쓰는 에셋: 없음|use the types: none")
+        self.assertIn("\n    AHero: Content/BP_Hero.uasset, Content/Maps/Town.umap\n", self.ask("Source/Game/Hero.h", "Source/Game/Hero.cpp")["text"])
+        claims = self.dk._m("claims")
+        self.assertEqual(claims.checked(self.repo, "FKey"), "all")                        # it counts as having looked the name up
+        out = self.ask("FKey", "FNoSuch")["text"]
+        self.assertIn("`FKey`는 이 파일로 보고 계산했다: Source/Game/Old/Key.h, Source/Game/Old/Key.cpp", out)
+        self.assertIn("FNoSuch", out)
+        self.assertRegex(out, r"Old/Door\.h:2 >>")
+        self.assertFalse(self.ask("FNoSuch")["ok"])
+        self.assertIn("target", json.loads(self.dk._code_impact({"repo": str(self.r)}))["error"])
+
+    def test_many_uses_outside_are_one_line_for_each_file(self):
+        for n in range(3):
+            self.write("Source/Game/Wall%d.cpp" % n, '#include "Old/Key.h"\n' + "void W%d(FKey& K) {}\n" % n * 12)
+        self.save("walls")
+        for out, say in zip(self.both(lambda: self.ask("FKey")["text"]), ("그 밖의 줄", "other lines")):
+            self.assertEqual(out.count("Source/Game/Wall"), 3, out)
+            self.assertIn("Wall0.cpp:1 >> #include \"Old/Key.h\" (%s: 2, 3, 4, 5, 6, 7, 8, 9 ...)" % say, out)
+
+    def test_the_same_name_in_two_places(self):
+        self.write("Source/Game/New/Key.h", self.H % ("", "FKey"))
+        self.write("Source/Game/New/Shelf.cpp", '#include "Key.h"\nvoid S(FKey& K) {}\n')
+        self.save("a second Key")
+        self.assertIn("Old/Key.h", self.ask("FKey").get("error") or "")                   # which one is meant?
+        out = self.ask("Source/Game/Old/Key.h", "Source/Game/Old/Key.cpp")["text"]
+        self.assertNotIn("Shelf.cpp", out)                                                # that one uses the other Key
+        self.assertRegex(out, "같은 이름의 타입이 있는 1개")
+        self.assertEqual(self.told(("Doors", "파일 삭제.", "-"), ("Keys", "파일 삭제.", "`python build.py`")), "")
+
+    def test_a_module_that_other_modules_list(self):
+        self.write("Source/Core/Core.Build.cs", "public class Core : ModuleRules {}\n")
+        self.write("Source/Core/Core.cpp", "// Core\n")
+        self.write("Source/Game/Game.Build.cs", 'public class Game : ModuleRules {\n    // Core\n    public Game() { PublicDependencyModuleNames.Add("Core"); }\n}\n')
+        self.save("a module")
+        self.assertIn("Source/Game/Game.Build.cs:", self.ask("Source/Core")["text"])
+        self.assertIn("`Game.Build.cs:", self.told(("Source/Core", "폴더째 삭제", "`python build.py`")))
+        self.assertEqual(self.told(("Source/Game/Game.Build.cs", "의존 1줄 제거", "-"), ("Source/Core", "폴더째 삭제", "`python build.py`")), "")
+
+    def test_languages_without_an_include_for_each_file(self):
+        self.write("Assets/Key.cs", "namespace Game.Old\n{\n    public class KeyItem {}\n}\n")
+        self.write("Assets/Door.cs", "namespace Game.Old\n{\n    public class DoorItem\n    {\n        KeyItem k;\n    }\n}\n")
+        self.write("Assets/Shelf.cs", "using Game.Old;\npublic class Shelf { }\n")        # the namespace stays while one file of it does
+        self.write("tool/a.py", "from .b import x\nfrom .c import x, y\n")
+        self.write("tool/b.py", "x = 1\n")
+        self.write("tool/c.py", "x = y = 1\n")
+        self.save("other languages")
+        key, door = ("Assets/Key.cs", "파일 삭제", "`dotnet build`"), ("Assets/Door.cs", "파일 삭제", "`dotnet build`")
+        shelf = ("Assets/Shelf.cs", "using 제거", "-")
+        self.assertRegex(self.told(shelf, key, door), r"S2: 1개 \(`Door\.cs:5` → `Key\.cs`\)[^\n]*1\) Door\.cs → 2\) Key\.cs")
+        self.assertEqual(self.told(shelf, door, key), "")
+        self.assertRegex(self.told(door, key), r"계획에는 없는 파일 1개: `Shelf\.cs:1`")
+        self.assertIn("`a.py:1` → `b.py`", self.told(("tool/b.py", "파일 삭제", "`pytest`")))
+
+    def test_long_lists_stay_fast_and_complete(self):
+        n = 400
+        for i in range(n):                                                               # a chain: each file uses the next one
+            self.write("Source/Game/Long/C%d.h" % i, '#pragma once\n%sclass FC%d {};\n' % ('#include "C%d.h"\n' % (i + 1) if i + 1 < n else "", i))
+        self.save("a chain")
+        data = self.dk._m("repomap").load(self.repo, self.dk._load_cfg(self.repo))
+        files = ["Source/Game/Long/C%d.h" % i for i in range(n)]
+        t0 = time.monotonic()
+        rounds = self.dorder.order(self.dorder.needs(self.repo, data, files), files, data)
+        self.assertEqual([g for r in rounds for g in r], [(f,) for f in files])
+        for text in ("삭제 " * 20000, "`a.h` " * 20000 + "삭제", "빌드 " * 20000, "(" * 40000, "고 " * 20000, "`" * 40000):
+            self.dorder.removed_in({"title": "x", "change": text, "files": "`a.h`"}, ["a.h"], {"defs": {}})
+            self.dorder.builds(text, "S1")
+        self.assertLess(time.monotonic() - t0, 8)
+        out = self.ask("Source/Game/Long")["text"]
+        self.assertRegex(out, "그 밖에 340개")
+        self.assertLess(len(out), 9000)
+
+
 class TestSameNameProjects(unittest.TestCase):
     """unreal-autoindex: which copy is meant, and notes that stay true without the tool."""
 

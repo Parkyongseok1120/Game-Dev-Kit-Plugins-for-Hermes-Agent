@@ -7,7 +7,7 @@ description: >-
   C++/C#/GDScript brackets, .ps1, Unreal includes that do not exist), a question before a script on the command
   line deletes a whole folder, trimming of long build logs with C++/UBT/MSVC/C# compiler error and failed Unreal
   automation test summaries and API-mismatch hints, Unreal crash/log extractor (ue_log_tail / /dev crash),
-  session handoff notes (/dev handoff), task anchoring, repo_map, code_impact, plan_check, facts under plans and
+  session handoff notes (/dev handoff), task anchoring, repo_map, code_impact (also an order in which several files can be removed), plan_check, facts under plans and
   structure answers (assets that use a type called unused, files never opened), and evidence-based
   code review (code-review skill with symbol_refs and shared_state: "unused" claims and shared-variable writers verified by tools).
   State lives in ~/.dev-kit (DEVKIT_HOME), never in the repository.

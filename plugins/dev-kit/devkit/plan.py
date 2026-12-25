@@ -369,6 +369,7 @@ def check(repo: Path, cfg: dict, path: Path, opened=None) -> dict:
     if not steps:
         problems.append(t("plan.p.nosteps"))
     files = folder.files(repo) if folder.is_plain(repo) else tracked(repo)
+    from . import delorder
     limit = int(cfg.get("plan_step_files_max") or 5)
     step_files, bad_files = [], []
     covered: dict = {c: [] for c in crit_ids}
@@ -377,7 +378,7 @@ def check(repo: Path, cfg: dict, path: Path, opened=None) -> dict:
             if not _filled(s[key]):
                 problems.append(t("plan.p.field", s["id"], s["line"], t("plan.f." + key)))
         listed = split_files(s["files"])
-        if len(listed) > limit:
+        if len(listed) > limit and not delorder.only_removes(s, [fp for fp, _ in listed]):      # files that use each other go together
             warnings.append(t("plan.w.many", s["id"], len(listed), limit))
         for fp, is_new in listed:
             found, why = _find_path(repo, files, fp)
@@ -463,10 +464,11 @@ def check(repo: Path, cfg: dict, path: Path, opened=None) -> dict:
     # what the plan calls unused or removes, next to the records and the assets; files it changes unseen
     _claims(repo, cfg, text, opened, [f for _, f in step_files], problems, warnings, notes)
 
-    # files tied to the plan's files that the plan never mentions
+    # files tied to the plan's files that the plan never mentions; what a build between removal steps would trip over
     try:
         from . import repomap
         data = repomap.load(repo, cfg)
+        problems += delorder.plan_problems(repo, data, [(s, [f for sid, f in step_files if sid == s["id"]]) for s in steps], files)
         mentioned = text.replace("\\", "/")
         members = {f for _, f in step_files if f in data["files"]}
         related = {}

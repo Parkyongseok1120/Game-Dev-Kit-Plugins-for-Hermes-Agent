@@ -469,6 +469,8 @@ def render_many(res: dict) -> str:
         L.append(t("refs.many.unsure", ", ".join(unsure)))
     if used:
         L.append(t("refs.many.some", ", ".join(used), json.dumps({"target": used[0]}, ensure_ascii=False)))
+    if sum(1 for _, r in res["rows"] if r.get("type") and r.get("def_files")) > 1:
+        L.append(t("delorder.hint", json.dumps({"remove": [t("delorder.sample"), "..."]}, ensure_ascii=False)))
     return "\n".join(L)
 
 
@@ -547,7 +549,8 @@ def hint(message: str, seen: set | None = None) -> str | None:
                  call_text(("code_impact", {"target": sample[0]}))), plan)
     if asks["remove"] and "remove" not in seen:
         seen.add("remove")
-        return _lines(t("refs.hint.remove", call_text(("symbol_refs", {"targets": sample})), call_text(("symbol_refs", {"target": t("refs.hint.folder")}))), plan)
+        return _lines(t("refs.hint.remove", call_text(("symbol_refs", {"targets": sample})), call_text(("symbol_refs", {"target": t("refs.hint.folder")})),
+                        call_text(("code_impact", {"remove": sample}))), plan)
     return plan or None
 
 

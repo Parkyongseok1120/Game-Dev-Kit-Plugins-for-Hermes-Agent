@@ -810,16 +810,18 @@ CODE_IMPACT = {
         "files that include or import the defining files, files that changed together with them, marks that make it "
         "visible to other code, the engine, the editor or the network (exported, public header, virtual, serialized, "
         "Unreal UPROPERTY/UFUNCTION replication and RPC, Unity SerializeField, Godot @export), and related tests. "
-        "Read-only."
+        "Before a plan that removes several files or types: remove=[all of them] in one call gives what outside the list "
+        "still uses them, the assets that use them, and an order of removal in which every build in between passes. Read-only."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "target": {"type": "string", "description": "A symbol (Name, Class::Name, Type.Name) or a tracked file path."},
+            "target": {"type": "string", "description": "A symbol (Name, Class::Name, Type.Name) or a tracked file path. Use this or remove."},
+            "remove": {"type": "array", "items": {"type": "string"},
+                       "description": "Everything that is to be removed together: file paths, folders or type names. Use this or target."},
             "limit": {"type": "integer", "description": "Most place lines to list; past that, counts per file. Default 60."},
             "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
         },
-        "required": ["target"],
     },
 }
 SYMBOL_REFS = {
@@ -996,6 +998,10 @@ def _plan_check(params=None, task_id="", session_id="", **kwargs):
 def _code_impact(params=None, task_id="", session_id="", **kwargs):
     def work(repo, cfg, p):
         imp = _m("impact")
+        gone = _m("refs").targets_of(repo, p.get("remove"))
+        if gone:
+            d = _m("delorder")
+            return d.render(d.remove_impact(repo, cfg, gone, time.time() + 60.0), _limit(p, 60))
         return imp.render(imp.impact(repo, cfg, _need(p, "target", "AMyWeapon::Fire")), _limit(p, 60))
     return _run_tool("code_impact", params, task_id, session_id, work)
 
