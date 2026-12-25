@@ -2180,6 +2180,34 @@ class TestPlansAgainstTheRecord(_Game):
             self.use("q%d" % i, "read_file", path=str(self.r / "Source/Game/Lamp.cpp"))
             self.assertEqual(self.answer("q%d" % i, "## 단계\n" + plan), "", plan)
 
+    def test_a_title_over_a_list_is_read_however_it_is_written(self):
+        titles = ("## 삭제할 파일", "**삭제할 파일**", "**삭제할 파일:**", "### 삭제 대상", "삭제할 파일:", "삭제할 파일은 다음과 같다.", "- 삭제할 파일:", "- **삭제:**", "1. **삭제할 파일**", "2) 삭제할 클래스",
+                  "구조를 정리한다. 제거할 파일은 아래와 같습니다:", "### 1. 클래스 삭제", "## Files to delete", "**Files to delete:**", "Files to delete:", "- **Remove:**", "The following files will be removed:", "1. **Classes to remove**", "Deletion list:")
+        items = ("- Source/Game/Hero.h", "- `Source/Game/Hero.h`", "- Hero.h", "- AHero", "  - `Hero.h`: 쓰지 않는 사본", "* **Hero.h** — not used any more", "\n- `Source/Game/Lamp.cpp`\n- `Source/Game/Hero.h`\n")
+        claims, repo = self.dk._m("claims"), self.dk._repo_of(str(self.r))
+        by = self.dk._m("answercheck")._index(self.dk._m("gitio").tracked(repo))
+
+        def goes(text):
+            return "Source/Game/Hero.h" in claims.to_remove(repo, text, by) or bool(claims.claimed(text).get("AHero", {}).get("remove"))
+        for title in titles:
+            for item in items:
+                with self.subTest(title + " / " + item):
+                    self.assertTrue(goes("## 계획\n\n" + title + "\n" + item))
+        self.turn("title")
+        self.assertIn("BP_Hero.uasset", self.answer("title", "## 계획\n삭제할 파일:\n- `Source/Game/Hero.h`"))
+        for text in ("## 삭제할 파일\n- Lamp.h\n\n유지할 파일:\n- Hero.h", "삭제할 파일:\n- Lamp.h\n\n수정할 파일:\n- Hero.h", "- 삭제할 파일:\n  - Lamp.h\n- 참고한 파일:\n  - Hero.h",
+                     "삭제할 파일:\n- Lamp.h\n\n그다음에는 아래 파일을 연다.\n- Hero.h", "- 삭제할 파일:\n  - Lamp.h\n- Hero.h", "1. **삭제할 파일**\n   - Lamp.h\n2. **수정할 파일**\n   - Hero.h",
+                     "## 삭제할 파일\n- `Hero.h`: 안 쓰는 include 2줄만 제거", "## 삭제할 파일\n- `Hero.h`: 에셋이 쓰므로 유지한다", "## 삭제할 파일\n- `Hero.h`를 연 뒤에 정한다", "## 삭제할 파일\n- Lamp.h\n- 수정: `Hero.h`",
+                     "제거할 include:\n- Hero.h", "삭제할 코드:\n- Hero.h: `Jump()`", "삭제하지 않을 파일:\n- Hero.h", "삭제 전에 확인할 파일:\n- Hero.h", "삭제할 파일을 찾는 방법:\n- Hero.h", "- 파일: `Source/Game/Hero.cpp`\n- 바꾸는 것: 헤더 삭제",
+                     "Files to change:\n- Hero.h", "Files to keep:\n- Hero.h", "Files not to delete:\n- Hero.h", "Files to delete:\n- Lamp.h\n\nFiles to update:\n- Hero.h", "## Files to delete\n- `Hero.h`: keep, assets use it",
+                     "- 파일:\n  - `Hero.h`\n- 바꾸는 것:\n  - 점프 높이를 바꾼다"):
+            with self.subTest(text):
+                self.assertFalse(goes("## 계획\n\n" + text))
+        both = "`Source/Game/Hero.h`, `Source/Game/Hero.cpp`"
+        for text in ("- 파일: %s\n- 바꾸는 것:\n  - 파일 삭제" % both, "- 파일: `Source/Game/Hero.h`\n- 바꾸는 것: 헤더 삭제. 구현은 다음 단계에서 지운다", "- 삭제: %s\n- 수정: `Source/Game/Lamp.h`" % both, "- Delete: %s" % both):
+            with self.subTest(text):
+                self.assertTrue(goes("### S1. 영웅\n" + text))
+
     def test_a_function_called_unused_that_code_calls_is_named(self):
         self.turn("f")
         text = self.answer("f", "## 계획\n- `ALamp::Glow`는 아무도 호출하지 않습니다.")
@@ -2375,7 +2403,7 @@ class TestPlansAgainstTheRecord(_Game):
         claims = self.dk._m("claims")
         t0 = time.monotonic()
         for text in ("- `AHero`는 " * 20000, "a" * 200000, "참조 " * 60000, "| a.cpp " * 20000 + "수정", "if " * 40000 + "삭제", "(" * 50000 + "0건", "+" * 50000, "-" * 50000, "./" * 30000, "A::" * 20000, "- a.cpp\n" * 9000,
-                     "줄 (" * 15000 + "삭제 ", "AHero " * 10000 + "삭제 ", "`" * 50000 + "삭제 "):
+                     "줄 (" * 15000 + "삭제 ", "AHero " * 10000 + "삭제 ", "`" * 50000 + "삭제 ", "- 삭제:\n" * 9000, "삭제할 파일:\n- a.cpp\n" * 4000, "삭제할 " + "파일 " * 20000 + ":\n- a.cpp", "삭제할 파일" + " " * 50000 + ":\n- a.cpp"):
             claims.claimed(text)
             claims.to_change(text)
             claims.Opened().call("execute_code", {"code": "open(" + text}, str(self.r))

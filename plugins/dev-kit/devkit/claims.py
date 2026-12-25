@@ -80,19 +80,55 @@ MAX_NAMES = 60
 SHOWN = 4
 
 
-def blocks(text: str) -> list:
-    """[(paragraph, bullet or heading, its heading)]: a bullet that goes on over several lines is one piece, code blocks
-    are left out."""
+# The things a heading can name when all it says is that they go: "삭제할 파일", "삭제 대상", "Files to delete"
+_THINGS = r"(?:파일|소스|클래스|타입|구조체|컴포넌트|서브시스템|액터|위젯|모듈|폴더|에셋|플러그인)(?:들)?"
+_THINGS_EN = r"(?:files?|class(?:es)?|types?|structs?|components?|modules?|folders?|director(?:y|ies)|assets?|sources?|items?|things?)"
+_ONLY_REMOVAL = re.compile(
+    r"^\W*(?:(?:S?\d+|[A-Z])[.)]\W*)?(?:"
+    r"(?:최종|이번에|완전히|통째로|전부|모두|바로|즉시)?\s*(?:(?:삭제|제거)(?:할|하는|될|되는)?|지울|지우는|없앨|버릴)\s*(?:" + _THINGS + r"|대상|후보|목록|것|항목|및|와|과|\s){0,6}|"
+    r"(?:\d+\s*개\s*)?" + _THINGS + r"(?:(?:\s*(?:및|와|과|·|,)\s*)" + _THINGS + r")?(?:을|를)?\s*(?:모두|전부|통째로|완전히)?\s*(?:삭제|제거)(?:한다|합니다|함)?|"
+    r"(?:the\s+|these\s+|following\s+){0,2}(?:" + _THINGS_EN + r"|what)(?:\s+(?:and|or)\s+" + _THINGS_EN + r")?\s+(?:(?:that|which)\s+)?(?:to|(?:will|can|should|must)\s+be|(?:we|I)(?:\s+will)?)\s+(?:be\s+)?(?:delete|remove)d?|"
+    r"(?:delete|remove)(?:\s+(?:the|these|this|all|both|following|whole|entire))*(?:\s+" + _THINGS_EN + r")?|(?:to\s+be\s+)(?:deleted|removed)|"
+    r"(?:deletions?|removals?)(?:\s+(?:list|candidates?|targets?|set))?"
+    r")\s*(?:\([^()\n]{0,60}\)\s*)?(?:은|는|이|가)?\s*(?:(?:다음|아래)(?:과|와)?\s*(?:같다|같습니다|같음)?|(?:are|is)?\s*(?:as\s+follows|the\s+following|listed\s+below|below))?\W*$", re.I)
+_ENDS_OPEN = re.compile(r":[*_`\s]*$|(?:다음과|아래와)\s*같(?:다|습니다|음)[.:\s]*$|\b(?:as\s+follows|the\s+following|below)[.:\s]*$", re.I)
+_BOLD = re.compile(r"^\s*(?:\*\*|__)[^*\n]{1,60}(?:\*\*|__)\s*:?\s*$")
+_MARK = re.compile(r"^(\s*)([-*•▪]|\d{1,2}[.)])\s+(?=\S)")
+
+
+def _title(line: str) -> str:
+    """What a line says of the list below it when it is a title of that list and tells what happens to it: "삭제할 파일:",
+    "- **삭제:**", "1. **Files to keep**". Any other line ("- 파일:", "- 플러그인:") leaves the heading above in force."""
+    said = SENTENCE.split(BULLET.sub("", line).strip())[-1]
+    if len(said) > 80 or not (_ENDS_OPEN.search(said) or _MARK.match(line) and (_BOLD.match(said) or _ONLY_REMOVAL.match(said))):
+        return ""
+    return said if _ONLY_REMOVAL.match(said) or _changes(said) or _NOT.search(said) or _EVIDENCE.search(said) else ""
+
+
+def _rows(text: str) -> list:
+    """[(paragraph, bullet or heading, its title, the heading of the section)]. A bullet that goes on over several lines is
+    one piece, code blocks are left out. The title is the heading, or the closest line that is the title of a list."""
     out: list = []
     heading, block, fenced, table = "", [], False, False
+    title, own, item, gap = "", None, None, False          # the title of the list we are in, its own mark, the mark of its items
 
     def flush():
         nonlocal table
         table = False
         if block:
-            out.append((" ".join(block), heading))
+            out.append((" ".join(block), title or heading, heading))
             block.clear()
-    for line in text[:MAX_TEXT].replace("\r\n", "\n").split("\n"):
+    lines = re.sub(r"[ \t]{60,}", " " * 60, text[:MAX_TEXT].replace("\r\n", "\n")).split("\n")      # very long gaps make the patterns below slow
+    marks = [_MARK.match(x) for x in lines]
+    below, nearest = [None] * len(lines), None             # the mark on the next line that is not empty
+    for i in range(len(lines) - 1, -1, -1):
+        below[i] = nearest
+        if lines[i].strip():
+            nearest = marks[i]
+
+    def place(m):
+        return (len(m.group(1).expandtabs(4)), m.group(2)[-1] if m.group(2)[0].isdigit() else "-")
+    for i, line in enumerate(lines):
         if re.match(r"\s*(?:```|~~~)", line):
             flush()
             fenced = not fenced
@@ -101,10 +137,24 @@ def blocks(text: str) -> list:
             continue
         if not line.strip() or RULE.match(line):
             flush()
-        elif HEAD.match(line):
+            gap = True
+            continue
+        at, was_gap, gap = place(marks[i]) if marks[i] else None, gap, False
+        if title and at and item and (at[0] < item[0] or at[0] == item[0] and at[1] != item[1]) or title and not at and was_gap and not line[:1].isspace():
             flush()
-            heading = line.strip()
-            out.append((heading, heading))
+            title = ""                                     # the list is over
+        if HEAD.match(line):
+            flush()
+            title, heading = "", line.strip()
+            out.append((heading, heading, heading))
+            continue
+        said = _title(line) if below[i] and (not at or place(below[i])[0] >= at[0]) else ""
+        if said:
+            flush()
+            title, own, item = said, at, place(below[i])
+            if item == own and at and _title(lines[next(k for k in range(i + 1, len(lines)) if lines[k].strip())]):
+                item = None                                # titles in a row, nothing stands below this one
+            out.append((title, title, heading))
         elif BULLET.match(line) or line.lstrip().startswith("|"):
             flush()
             block.append(BULLET.sub("", line).strip())
@@ -116,6 +166,11 @@ def blocks(text: str) -> list:
             block.append(line.strip())
     flush()
     return out
+
+
+def blocks(text: str) -> list:
+    """[(paragraph, bullet or heading, its title)]"""
+    return [(block, title) for block, title, _ in _rows(text)]
 
 
 def sentences(text: str) -> list:
@@ -207,6 +262,14 @@ def _removes(clause: str) -> bool:
     return bool(_REMOVE.search(_IF.sub(" ", clause))) and not _NOT.search(clause) and not _KEPT.search(clause)
 
 
+_NO_NEED = re.compile(r"필요(?:하지|가|는|치)?\s*(?:않|없)|\bnot\s+(?:needed|necessary|required)\b|\bwithout\s+(?:any\s+)?(?:users?|callers?|references?)\b", re.I)
+
+
+def _spared(said: str) -> bool:
+    """An item of a list of removals says of itself that it stays; "not used" and "not needed" are reasons to go."""
+    return bool(_NOT.search(_NO_NEED.sub(" ", _ACTIVE.sub(" ", NEGATIVE.sub(" ", said)))) or _KEPT.search(said))
+
+
 def _without_parts(sentence: str) -> str:
     """The sentence without the names that only tell which line, call or redirect goes away."""
     def code(m):
@@ -237,7 +300,7 @@ def _goes(sentence: str, name: str) -> bool:
             words = [w for w in re.split(r"[\s,·/+&`'\"()\[\]*]+", gap) if w and not re.match(r"[A-Za-z_]", w)]
             if all(_DIRECT.fullmatch(w) for w in words):
                 return True
-        elif verb and not _INDIRECT.search(gap):
+        elif verb and not _INDIRECT.search(re.sub(r"\bto(?:\s+be)?\s*$", " ", gap)):      # "the files to delete"
             return True
         elif not verb:                                 # the verb came first: "to be removed: A, B", "remove A"
             first = [m for m in _REMOVE.finditer(sentence, max(0, end - 400), end)][-1:]
@@ -262,10 +325,10 @@ def claimed(text: str) -> dict:
         unused = _targets(_without_place(s), unused_claim) if unused_claim(s) else []
         rest = _without_parts(s) if _REMOVE.search(s) else ""
         remove = [n for n in _targets(rest, _removes)[:4 * MAX_NAMES] if _goes(rest, n)] if rest else []
-        if heading != s and len(heading) <= 50 and not _subjects(heading) and not _NOT.search(heading) and not _NOT.search(s):      # "## Classes to remove" over "- `AHero`: ..."
+        if heading != s and len(heading) <= 80 and not _subjects(heading) and not _NOT.search(heading) and not _spared(s):      # "## Classes to remove" over "- `AHero`: ..."
             first = _subjects(_without_parts(s))[:1]
             if first and s.lstrip("`'\"*([").startswith(first[0]):
-                remove = remove or (first if _removes(heading) else [])
+                remove = remove or (first if _removes(heading) or _ONLY_REMOVAL.match(heading) else [])
                 unused = unused or (first if unused_claim(heading) else [])
         for name in dict.fromkeys(unused + remove):
             row = out.setdefault(name, {"unused": False, "scoped": False, "remove": False})
@@ -298,31 +361,61 @@ _GLUE = re.compile(r"[`'\"*,;·|()\s]|및|(?<!\w)(?:와|과|and)(?!\w)|새\s*파
 _WHOLE = re.compile(r"파일|클래스|타입|모듈|폴더|통째|전체|전부|\bgit\s+rm\b|\b(?:files?|class(?:es)?|types?|modules?|folders?|whole|entire|both|all)\b", re.I)
 
 
+_ITEM = re.compile(r"^[\s`'\"*(\[]*(?=[\w./\\+@~-]*\.[A-Za-z])")       # an item that begins with a file
+
+
+def _takes_away(said: str, files: list) -> bool:
+    """The words say that the listed files or classes go, not a part of what is in them."""
+    if re.search(_PART, said, re.I) or re.search(r"(?:삭제|제거)(?:할|하는|될)\s*[가-힣]{1,8}(?:을|를)\s", said):      # "삭제할 파일을 찾는 방법"
+        return False
+    if len(said) <= 80 and _ONLY_REMOVAL.match(said):
+        return True
+    if re.match(r"^\W*헤더(?:\s*파일)?(?:을|를)?\s*(?:모두|전부)?\s*(?:삭제|제거)(?:한다|합니다)?\W*$|^\W*(?:delete|remove)\s+(?:the\s+|both\s+|all\s+)?headers\W*$", said, re.I):
+        return all(f.lower().endswith((".h", ".hpp", ".hh", ".hxx")) for f in files)      # in a .cpp it is an include that goes
+    return _removes(said) and any(_goes(said, w) for w in dict.fromkeys(_WHOLE.findall(said)))
+
+
 def file_lists(text: str) -> list:
     """[(files, they change, they go away)] for the lines that only list files. What happens to them stands in the
-    heading above or in the line after them: "- Files: a.h, a.cpp" / "- Change: delete both"."""
-    rows, out, only = blocks(text), [], []
-    for block, heading in rows:
+    label of the line ("- 삭제: a.h"), in the title above, or in the line after them: "- Files: a.h, a.cpp" / "- Change:
+    delete both". Under a title that lets files go, an item can also begin with its file and say why."""
+    rows, out, only = _rows(text), [], []
+    for block, title, section in rows:
+        if block == title:
+            only.append([] if title != section else None)
+            continue
         label = _LABEL.match(block)
-        rest = block[label.end():] if label and block != heading else block
-        files = _files(rest) if block != heading and not (label and _EVIDENCE.search(label.group(1))) else []
+        rest = block[label.end():] if label else block
+        files = _files(rest) if not (label and _EVIDENCE.search(label.group(1))) else []
         empty = bool(label) and not rest.strip()        # "- Files:" with the files in bullets of their own below
         only.append(files if files and not _GLUE.sub("", FILE.sub("", rest)) else None if not empty else [])
     after, follows = None, []
     for i in range(len(rows) - 1, -1, -1):              # for each line the next one that is more than a list
         follows.append(after)
         after = i if only[i] is None else after
-    for (block, heading), files, after in zip(rows, only, reversed(follows)):
+    for (block, title, section), files, after in zip(rows, only, reversed(follows)):
+        if files is None and block != title and title and _ITEM.match(block) and _takes_away(title, _files(block)[:1]):
+            m = FILE.search(block)
+            rest = block[m.end():] if m else ""
+            if m and re.match(r"[`'\"*)\]]*\s*(?:[:(—–→]|-\s|$)", rest) and not _spared(rest) and not (_CHANGE.search(rest) and not _removes(rest)) and not (_REMOVE.search(rest) and re.search(_PART, rest, re.I)):
+                out.append((_files(block[:m.end()]), True, True))
+            continue
         if not files:
             continue
+        label = _LABEL.match(block)
+        said = label.group(1) if label else ""
         does = ""
-        if after is not None and rows[after][1] == heading and rows[after][0] != heading:
+        if after is not None and rows[after][2] == section and rows[after][0] != section:
             does = SENTENCE.split(_LABEL.sub("", rows[after][0]))[0]
-        if _NONE.match(does) or _EVIDENCE.search(heading) and not _changes(heading):
+        if said and (_changes(said) or _NOT.search(said)):
+            acts = [said] if _changes(said) else []
+        elif title != section:                             # the closest title counts, not a line about something else below
+            acts = [title] if _changes(title) or _ONLY_REMOVAL.match(title) else []
+        elif _NONE.match(does) or _EVIDENCE.search(section) and not _changes(section):
             continue
-        acts = [x for x in (does, heading) if x and _changes(x)]
-        gone = bool(acts) and _removes(acts[0]) and any(_goes(acts[0], w) for w in dict.fromkeys(_WHOLE.findall(acts[0]))) and not re.search(_PART, acts[0], re.I)
-        out.append((files, bool(acts), gone))
+        else:
+            acts = [x for x in (does[:400], section[:400]) if x and (_changes(x) or len(x) <= 80 and _ONLY_REMOVAL.match(x))]
+        out.append((files, bool(acts), bool(acts) and _takes_away(acts[0], files)))
     return out
 
 
