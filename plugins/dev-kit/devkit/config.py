@@ -37,7 +37,9 @@ DEFAULTS = {
     "delete_guard": "approve",    # off | warn | approve | block: a script on the command line deletes a whole folder (python -c rmtree)
     "output_trim": "on",          # off | on: trim long build logs + compiler error and failed test summary + loop/API hints
     "output_trim_chars": 8000,    # output up to this many characters is never trimmed
+    "output_trim_text_chars": 12000,  # code/search terminal outputs stay whole up to ~this size, then head/tail trimmed
     "output_trim_lines": 120,     # the most lines that stay of a trimmed log
+    "tool_output_max_chars": 12000,   # max characters returned by dev-kit tools before head/tail trimming + saved log
     "quicklint": "on",            # off | on: fast syntax check for game-dev files (.uproject/.uplugin/C++/C#/GD/.ps1) and missing includes
     "answer_check": "on",         # off | on: file:line in the final answer compared with the files; skipped review check named
 }
@@ -162,8 +164,8 @@ def set_host(fn) -> None:
     _host = fn
 
 
-HOST_KEYS = ("gate", "edit_guard", "delete_guard", "output_trim", "output_trim_chars", "output_trim_lines", "quicklint", "answer_check", "lang",
-             "unreal_engine")
+HOST_KEYS = ("gate", "edit_guard", "delete_guard", "output_trim", "output_trim_chars", "output_trim_text_chars",
+             "output_trim_lines", "tool_output_max_chars", "quicklint", "answer_check", "lang", "unreal_engine")
 
 
 def load(repo=None, issues: list | None = None) -> dict:

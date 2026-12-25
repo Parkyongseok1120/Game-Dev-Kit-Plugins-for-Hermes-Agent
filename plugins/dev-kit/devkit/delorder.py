@@ -17,7 +17,7 @@ from pathlib import Path
 from . import claims, deltypes, fileuse, folder, impact, profiles, refs, repomap
 from .lang import Lang, code_mask
 from .msg import t
-from .util import Fail
+from .util import Fail, strip_dot
 
 BODIES = (".c", ".cc", ".cpp", ".cxx", ".m", ".mm")
 C_FAMILY = impact.HEADERS + BODIES + (".inl",)
@@ -57,7 +57,66 @@ def needs(repo: Path, data: dict, gone) -> list:
                 hit = [d for d in hit if os.path.basename(d) in texts[user]]
             if hit:
                 out.append((user, no, hit, whole))
-    return out + _unresolved(repo, data, gone) + _by_name(repo, data, gone)
+    return out + _transitive_c(repo, data, gone, out) + _unresolved(repo, data, gone) + _by_name(repo, data, gone)
+
+
+def _transitive_c(repo: Path, data: dict, gone: set, direct: list) -> list:
+    """1-2 hop transitive C++ header type dependencies: user includes H1 (or H1 -> H2) which includes a removed header H,
+    and user uses a type defined exclusively in H. Catches code that breaks when H or the intermediate include goes."""
+    gone_headers = [f for f in gone if _ext(f) in impact.HEADERS]
+    if not gone_headers:
+        return []
+    all_homes: dict[str, set[str]] = defaultdict(set)
+    for f, rows in data["defs"].items():
+        for _, kind, name in rows:
+            if kind == "type":
+                all_homes[_last(name)].add(f)
+    header_types: dict[str, list[str]] = defaultdict(list)
+    for name, files in all_homes.items():
+        if len(name) <= 2 or not (files <= gone):
+            continue
+        for f in files:
+            if _ext(f) in impact.HEADERS:
+                header_types[f].append(name)
+    if not header_types:
+        return []
+    rev_headers: dict[str, set[str]] = defaultdict(set)
+    rev_all: dict[str, set[str]] = defaultdict(set)
+    for user, outs in data["edges"].items():
+        if _ext(user) not in C_FAMILY:
+            continue
+        is_h = _ext(user) in impact.HEADERS
+        for dep, _ in outs:
+            if dep != user and _ext(dep) in impact.HEADERS:
+                rev_all[dep].add(user)
+                if is_h:
+                    rev_headers[dep].add(user)
+    direct_pairs = {(u, d) for u, _, deps, _ in direct for d in deps}
+    # candidate user -> set of removed headers reachable in 1-2 intermediate header hops
+    cand_headers: dict[str, set[str]] = defaultdict(set)
+    for h in header_types:
+        hop1 = rev_headers.get(h, set()) - {h}
+        hop2 = {m2 for m1 in hop1 for m2 in rev_headers.get(m1, set())} - {h} - hop1
+        for mid in hop1 | hop2:
+            for user in rev_all.get(mid, ()):
+                if user != h and (user, h) not in direct_pairs and (repo / user).is_file():
+                    cand_headers[user].add(h)
+    out = []
+    for user, headers in sorted(cand_headers.items()):
+        lines = impact._read(repo, user)
+        if not lines:
+            continue
+        mask = code_mask(lines, Lang(user))
+        for h in sorted(headers):
+            types = header_types[h]
+            hit_line = None
+            for no, code in enumerate(mask, 1):
+                if any(impact._word_in(code, name) for name in types):
+                    hit_line = no
+                    break
+            if hit_line is not None:
+                out.append((user, hit_line, [h], True))
+    return out
 
 
 def _unresolved(repo: Path, data: dict, gone: set) -> list:
@@ -255,7 +314,7 @@ def _edits(said: str) -> bool:
 
 
 def _is(path: str, written: str) -> bool:
-    written = written.replace("\\", "/").lstrip("./")
+    written = strip_dot(written.replace("\\", "/"))
     return path == written or path.endswith("/" + written)
 
 
@@ -350,7 +409,7 @@ def expand(repo: Path, cfg: dict, data: dict, given: list) -> tuple:
             if kind == "type":
                 homes[_last(name)].append(f)
     for g in given:
-        path = (folder.rel(repo, g) or g).replace("\\", "/").strip("/")
+        path = strip_dot((folder.rel(repo, g) or g).replace("\\", "/")).strip("/")
         got = _inside(listed, path)
         if not got:
             m = re.fullmatch(r"(.+)(\.\w+)((?:\s?/\s?\.\w+)+)", path)      # Lamp.h/.cpp
@@ -427,7 +486,7 @@ def remove_impact(repo: Path, cfg: dict, given: list, until: float) -> dict:
             "checked": checked, "skipped": skipped, "rounds": order(rows, [f for f in files if repomap.language(f) or f.lower().endswith(MODULE)], data)}
 
 
-def render(res: dict, limit: int = 60) -> str:
+def render(res: dict, limit: int = 35) -> str:
     used = {p for users in res["assets"].values() for p in users}
     L = [t("delorder.head", len(res["files"]), len(res["types"]), len(res["outside"]), len(used)), t("impact.approx")]
     for g, files in res["by_type"].items():

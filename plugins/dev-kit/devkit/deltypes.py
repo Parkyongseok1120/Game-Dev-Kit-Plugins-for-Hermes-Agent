@@ -134,15 +134,16 @@ _lock = threading.Lock()
 
 
 def warm(repo, again: float = 600.0) -> bool:
-    """Bring the index of asset names up to date in the background, at most once in `again` seconds. One reader and a
-    daemon thread: it must never hold up the program. What it has read is saved every few seconds."""
+    """Bring the index of asset names up to date in the background, at most once in `again` seconds. Daemon worker
+    threads never hold up process exit, and cooperate with foreground calls via assetindex per-repo state."""
     key = str(repo)
+    workers = min(4, max(1, (os.cpu_count() or 2) // 2))
 
     def work():
         try:
             files = [f for f in tracked(Path(repo)) if f.lower().endswith(assetindex.PACKAGE_EXTS) and refs.is_asset(f)]
             if files:
-                assetindex.Index(repo).update(files, time.time() + 300, workers=1)
+                assetindex.Index(repo).update(files, time.time() + 300, workers=workers, daemon=True)
         except Exception:                              # only a head start: the check itself reports what goes wrong
             pass
     with _lock:

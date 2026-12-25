@@ -282,7 +282,7 @@ def split_files(value: str) -> list:
     for part in re.split(r",|;|\s{2,}", value or ""):
         is_new = bool(NEW_FILE.search(part))
         path = NEW_FILE.sub("", part).strip().strip("`'\" ").replace("\\", "/")
-        path = re.sub(r"\s*\(.*?\)\s*$", "", path).strip()
+        path = re.sub(r"\s*\(.*?\)\s*$", "", path).strip().strip("`'\" ")
         if path and path not in ("-", "—", "없음", "none") and not path.startswith("<"):
             out.append((path, is_new))
     return out
@@ -462,12 +462,23 @@ def check(repo: Path, cfg: dict, path: Path, opened=None) -> dict:
     row(t("plan.i.options"), len(real) >= 2 and _filled(_body(p["sections"].get(4))), t("plan.d.options", len(real)))
 
     # what the plan calls unused or removes, next to the records and the assets; files it changes unseen
-    _claims(repo, cfg, text, opened, [f for _, f in step_files], problems, warnings, notes)
+    removed_step_files = []
+    try:
+        from . import repomap
+        data = repomap.load(repo, cfg)
+        for s in steps:
+            s_files = [f for sid, f in step_files if sid == s["id"]]
+            gone_s, _ = delorder.removed_in(s, s_files, data)
+            removed_step_files.extend(sorted(gone_s))
+    except Exception:
+        data = None
+    _claims(repo, cfg, text, opened, [f for _, f in step_files], problems, warnings, notes, removed_step_files=removed_step_files)
 
     # files tied to the plan's files that the plan never mentions; what a build between removal steps would trip over
     try:
         from . import repomap
-        data = repomap.load(repo, cfg)
+        if data is None:
+            data = repomap.load(repo, cfg)
         problems += delorder.plan_problems(repo, data, [(s, [f for sid, f in step_files if sid == s["id"]]) for s in steps], files)
         mentioned = text.replace("\\", "/")
         members = {f for _, f in step_files if f in data["files"]}
@@ -504,8 +515,12 @@ SEARCHES = re.compile(r"검색|조회|찾|훑|\bgrep\b|\brg\b|findstr|\bsearch\w
 CONTROL = re.compile(r"symbol_refs|devkit\s+refs|(?:확실|있는\s*것으로\s*아는|이미\s*쓰는|쓰이는\s*것이\s*확인된)[^.\n]{0,40}(?:먼저|이름|검색)|대조군|\b(?:known|control|sanity)\b", re.I)
 
 
-def _claims(repo: Path, cfg: dict, text: str, opened, step_files: list, problems: list, warnings: list, notes: list) -> None:
-    from . import claims, refs, repomap
+_REDIRECT_WORD = re.compile(r"(?<![A-Za-z0-9_])(?:CoreRedirects|ActiveClassRedirects|ClassRedirects|StructRedirects|EnumRedirects|PackageRedirects)(?![A-Za-z0-9_])", re.I)
+
+
+def _claims(repo: Path, cfg: dict, text: str, opened, step_files: list, problems: list, warnings: list, notes: list,
+            removed_step_files: list | None = None) -> None:
+    from . import answercheck, claims, deltypes, refs, repomap
     try:
         rest = left()
         until = time.time() + (60.0 if rest is None else max(1.0, rest - 2.0))
@@ -524,8 +539,26 @@ def _claims(repo: Path, cfg: dict, text: str, opened, step_files: list, problems
         if facts:
             used = {n: p for n, p in facts["users"].items() if not any(os.path.splitext(os.path.basename(x))[0] in text for x in p)}
             if used:                                  # the plan does not name these assets
-                warnings.append(t("claims.assets", len(facts["types"]), len(used), "; ".join(
-                    "`%s` %s" % (n, claims._some([os.path.basename(x) for x in sorted(p)], 2)) for n, p in sorted(used.items())[:12])))
+                has_redirect = bool(_REDIRECT_WORD.search(text))
+                listed = folder.files(repo) if folder.is_plain(repo) else tracked(repo)
+                rem_files = set(removed_step_files or ()) | set(claims.to_remove(repo, text, answercheck._index(listed)))
+                rem_types = set(claims.types_of_files(repo, list(rem_files)))
+                rem_names = {n for n, v in named.items() if v["remove"]}
+                rem_short = {deltypes.asset_name(n) for n in rem_names} | {deltypes.asset_name(n) for n in rem_types}
+                blocking = {}
+                advisory = {}
+                for n, p in used.items():
+                    is_removed = n in rem_names or n in rem_types or deltypes.asset_name(n) in rem_short
+                    if is_removed and not has_redirect:
+                        blocking[n] = p
+                    else:
+                        advisory[n] = p
+                if blocking:
+                    problems.append(t("claims.assets", len(facts["types"]), len(blocking), "; ".join(
+                        "`%s` %s" % (n, claims._some([os.path.basename(x) for x in sorted(p)], 2)) for n, p in sorted(blocking.items())[:12])))
+                if advisory:
+                    warnings.append(t("claims.assets", len(facts["types"]), len(advisory), "; ".join(
+                        "`%s` %s" % (n, claims._some([os.path.basename(x) for x in sorted(p)], 2)) for n, p in sorted(advisory.items())[:12])))
             if facts["late"]:
                 rows = [n for n in facts["types"] if n not in facts["users"]]
                 warnings.append(t("claims.assets.late", facts["unread"], facts["of"], len(rows), refs.call_text(("symbol_refs", {"targets": rows[:refs.MAX_TARGETS]}))))
@@ -537,6 +570,94 @@ def _claims(repo: Path, cfg: dict, text: str, opened, step_files: list, problems
         raise
     except Exception as exc:                          # help beside the check, never a reason that it fails
         notes.append(t("plan.n.noclaims", exc))
+
+
+def check_draft(repo: Path, cfg: dict, text: str, opened=None) -> dict:
+    """Lightweight check for an inline chat plan draft without requiring a saved file or all 8 sections.
+    Checks mentioned files, line quotes/citations, unused & Unreal asset deletion claims, and removal build order."""
+    from . import answercheck, claims, delorder, repomap
+    rows, problems, warnings, notes = [], [], [], []
+
+    def row(item, ok, detail):
+        rows.append((item, t("plan.ok") if ok else t("plan.bad"), detail))
+
+    files = folder.files(repo) if folder.is_plain(repo) else tracked(repo)
+    p = parse(text)
+    step_files: list[tuple[str, str]] = []
+    bad_files: list[str] = []
+    if p["steps"]:
+        for s in p["steps"]:
+            for fp, is_new in split_files(s["files"]):
+                found, why = _find_path(repo, files, fp)
+                if found:
+                    step_files.append((s["id"], found))
+                elif not is_new:
+                    bad_files.append(t("plan.p.stepfile", s["id"], why))
+                else:
+                    step_files.append((s["id"], fp))
+    else:
+        for fp in claims.to_change(text):
+            if NEW_FILE.search(text[max(0, text.find(fp)):text.find(fp) + len(fp) + 30]):
+                continue
+            found, why = _find_path(repo, files, fp)
+            if found:
+                step_files.append(("draft", found))
+            else:
+                bad_files.append(why)
+    problems += bad_files
+    row(t("plan.i.files"), not bad_files, t("plan.d.files", len(step_files), len(bad_files)))
+
+    # Quotes (`file:line >> text`) and file:line citations anywhere in the draft
+    top = WORKTREE if folder.is_plain(repo) else head(repo)
+    cites = []
+    for no, line in enumerate(text.splitlines(), 1):
+        for m in read_cites(line):
+            ok, why = check_cite(repo, {"old": None, "new": top}, m, {})
+            if not ok:
+                ok2, _ = check_cite(repo, {"old": None, "new": None}, m, {})
+                ok = ok or ok2
+            cites.append((no, ok, why))
+    bad_cites = [c for c in cites if not c[1]]
+    for no, _, why in bad_cites:
+        problems.append(t("plan.p.cite", no, why))
+    if not cites:
+        c_list = answercheck.citations(text)
+        if c_list:
+            _, bad_ac = answercheck.check(repo, answercheck._index(files), c_list)
+            for label, why in bad_ac:
+                problems.append("`%s`: %s" % (label, why))
+    row(t("plan.i.cite"), not bad_cites and not any("`: " in x for x in problems),
+        t("plan.d.cite", len(cites), len(bad_cites)))
+
+    removed_step_files: list[str] = []
+    data = None
+    try:
+        data = repomap.load(repo, cfg)
+        if p["steps"]:
+            for s in p["steps"]:
+                s_files = [f for sid, f in step_files if sid == s["id"]]
+                gone_s, _ = delorder.removed_in(s, s_files, data)
+                removed_step_files.extend(sorted(gone_s))
+            problems += delorder.plan_problems(repo, data, [(s, [f for sid, f in step_files if sid == s["id"]]) for s in p["steps"]], files)
+        else:
+            rem = claims.to_remove(repo, text, answercheck._index(files))
+            removed_step_files.extend(rem)
+            if rem:
+                need_rows = delorder.needs(repo, data, rem)
+                touched = {f for _, f in step_files} - set(rem)
+                left_users = delorder.broken(need_rows, set(rem), touched)
+                if left_users:
+                    problems.append(t("delorder.p.left", len(left_users), delorder._examples(left_users, 5)))
+    except Exception as exc:
+        notes.append(t("plan.n.nomap", exc))
+
+    _claims(repo, cfg, text, opened, [f for _, f in step_files], problems, warnings, notes, removed_step_files=removed_step_files)
+    row(t("plan.i.claims"), not [x for x in problems if x not in bad_files and "인용" not in x and "Quote" not in x],
+        t("plan.ok") if not problems else t("plan.bad"))
+    return {"path": "(draft)", "title": p["title"] or "draft", "rows": rows, "problems": problems, "warnings": warnings,
+            "notes": notes[:20], "steps": [{"id": s["id"], "title": s["title"],
+                                             "files": [f for sid, f in step_files if sid == s["id"]]} for s in p["steps"]],
+            "untouched": [], "text": text}
 
 
 def render(res: dict, label: str) -> str:

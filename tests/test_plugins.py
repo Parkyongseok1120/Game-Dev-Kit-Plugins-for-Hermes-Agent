@@ -1603,8 +1603,8 @@ class TestOutputKeepsWhatIsNeeded(_Game):
     def test_long_code_keeps_most_of_what_fits(self):
         code = "".join("    Row%04d = Read(%d);\n" % (i, i) for i in range(4000))            # 100,000 characters
         text = self.shown("cat Big.cpp", code)
-        self.assertGreater(len(text), 14000)
-        self.assertLess(len(text), 20000)
+        self.assertGreater(len(text), 10000)
+        self.assertLess(len(text), 15000)
         self.assertIn("Row0000", text)
         self.assertIn("Row3999", text)
 
@@ -2896,6 +2896,360 @@ class TestSameNameProjects(unittest.TestCase):
         for text in (self.uai._note_started(self.copy, "오래되어"), self.uai._note_running({"projectName": "JRPG", "startedAt": time.time()}), self.uai._tool_guide()):
             self.assertIn("이 대화에 없는 도구라는 오류가 나오면", text)
             self.assertNotIn("이어서 답할게요", text)
+
+
+class TestV044Improvements(_Game):
+    """Tests for v0.4.4 improvements: output caps, concurrent asset index, plan_check new/draft, hints, quicklint, delorder, claims."""
+
+    def test_repomap_hotspots_cycles_modules_respect_limits(self):
+        for i in range(35):
+            self.write(f"Source/Game/File{i:02d}.h", f"class FType{i:02d} {{ int V{i:02d}; }};\n")
+        self.save("many headers")
+        rm = self.dk._m("repomap")
+        repo = self.dk._repo_of(str(self.r))
+        cfg = self.dk._load_cfg(repo)
+        out_default = rm.view(repo, cfg, "hotspots")
+        self.assertIn("그 밖에", out_default)
+        out_small = json.loads(self.dk._repo_map({"view": "hotspots", "limit": 5, "repo": str(self.r)}))["text"]
+        big_sec = out_small.split("[큰 파일")[1].split("[이력]")[0]
+        rows = [ln for ln in big_sec.splitlines()[1:] if ln.strip() and "..." not in ln]
+        self.assertEqual(len(rows), 5, big_sec)
+        self.assertIn("그 밖에", big_sec)
+
+    def test_tool_output_max_chars_caps_and_saves_full_output(self):
+        repo = self.dk._repo_of(str(self.r))
+        big = "\n".join(f"Line {i:04d}: " + ("X" * 60) for i in range(250))
+        capped = self.dk._cap_tool_output(big, repo, {"tool_output_max_chars": 1000})
+        self.assertLess(len(capped), 1800)
+        self.assertIn("Line 0000:", capped)
+        self.assertIn("Line 0249:", capped)
+        self.assertIn("read_file", capped)
+        m = re.search(r'"path": "([^"]+)"', capped)
+        self.assertTrue(m, capped)
+        self.assertEqual(Path(m.group(1)).read_text(encoding="utf-8"), big)
+
+    def test_output_trim_text_chars_setting(self):
+        repo = self.dk._repo_of(str(self.r))
+        text = "".join(f"Source/Game/Hero.cpp:{i}: int x = {i};\n" for i in range(400))  # ~14,000 chars
+        cfg_tight = dict(self.dk._m("config").DEFAULTS, output_trim="on", output_trim_chars=2000, output_trim_text_chars=4000)
+        trimmed = self.dk._m("trim").process_output("grep -rn int Source", text, 0, repo=repo, cfg=cfg_tight)
+        self.assertIsNotNone(trimmed)
+        self.assertLess(len(trimmed), 6000)
+        cfg_wide = dict(cfg_tight, output_trim_text_chars=20000)
+        self.assertIsNone(self.dk._m("trim").process_output("grep -rn int Source", text, 0, repo=repo, cfg=cfg_wide))
+
+    def test_code_impact_default_limit_is_35(self):
+        lines = [f"void Use{i:02d}(AHero* H) {{ H->Jump(); }}" for i in range(45)]
+        self.write("Source/Game/ManyUses.cpp", '#include "Hero.h"\n' + "\n".join(lines) + "\n")
+        self.save("many uses")
+        out = json.loads(self.dk._code_impact({"target": "AHero::Jump", "repo": str(self.r)}))["text"]
+        self.assertIn("35", out)
+
+    def test_assetindex_concurrent_warmup_no_duplicate_reads(self):
+        import threading
+        ai = self.dk._m("assetindex")
+        repo = self.dk._repo_of(str(self.r))
+        paths = []
+        for i in range(20):
+            rel = f"Content/BP_Conc{i:02d}.uasset"
+            self.write(rel, _package([f"ConcType{i:02d}", "/Script/Game"]))
+            paths.append(rel)
+        self.save("concurrent assets")
+        idx_file = ai.Index(repo).dir / "index.json"
+        if idx_file.exists():
+            idx_file.unlink()
+
+        counts = {}
+        count_lock = threading.Lock()
+        orig_read = ai.read_names
+
+        def slow_read(path, size):
+            time.sleep(0.01)
+            with count_lock:
+                counts[path.name] = counts.get(path.name, 0) + 1
+            return orig_read(path, size)
+
+        ai.read_names = slow_read
+        self.addCleanup(setattr, ai, "read_names", orig_read)
+
+        idx_bg = ai.Index(repo)
+        idx_fg = ai.Index(repo)
+        t_bg = threading.Thread(target=lambda: idx_bg.update(paths, time.time() + 30.0, workers=2, daemon=True))
+        t_bg.start()
+        time.sleep(0.005)
+        idx_fg.update(paths, time.time() + 30.0, workers=2, daemon=False)
+        t_bg.join(timeout=30.0)
+
+        self.assertEqual(len(counts), 20)
+        self.assertTrue(all(v == 1 for v in counts.values()), counts)
+        self.assertEqual(idx_fg.left, [])
+        self.assertEqual(set(idx_fg.files) & set(paths), set(paths))
+
+    def test_cli_index_assets_builds_header_index(self):
+        cli = self.dk._m("__main__")
+        for out, want in zip(self.both(lambda: cli.run_captured(["index", "assets", "--repo", str(self.r)])),
+                             ("에셋 헤더 색인 완료", "Unreal asset header index ready")):
+            code, text = out
+            self.assertEqual(code, 0, text)
+            self.assertIn(want, text)
+
+    def test_plan_check_new_and_draft_and_asset_deletion_blocks(self):
+        # action="new" creates a plan without needing a terminal command
+        made = json.loads(self.dk._plan_check({"action": "new", "title": "v044-plan", "repo": str(self.r)}))
+        self.assertTrue(made["ok"], made)
+        self.assertTrue(Path(made["path"]).is_file())
+        self.assertEqual(made["label"], "v044-plan")
+
+        # Draft deleting AHero (used by BP_Hero.uasset) without mentioning BP_Hero or CoreRedirects -> ok=False
+        draft_bad = (
+            "# 삭제 초안\n"
+            "## 5. 단계\n"
+            "### S1. Hero 제거\n"
+            "- 파일: `Source/Game/Hero.h` (삭제), `Source/Game/Hero.cpp` (삭제)\n"
+            "- 바꾸는 것: `AHero` 클래스를 삭제한다.\n"
+            "- 확인: `python build.py`\n"
+        )
+        res_bad = json.loads(self.dk._plan_check({"draft": draft_bad, "repo": str(self.r)}))
+        self.assertFalse(res_bad["ok"], res_bad)
+        self.assertTrue(any("BP_Hero.uasset" in p for p in res_bad["problems"]), res_bad)
+
+        # Same draft with CoreRedirects -> not blocked by asset deletion
+        res_redir = json.loads(self.dk._plan_check({"draft": draft_bad + "\nDefaultEngine.ini의 CoreRedirects에 추가.\n", "repo": str(self.r)}))
+        self.assertFalse(any("BP_Hero.uasset" in p for p in res_redir["problems"]), res_redir)
+
+        # Draft with wrong line quote -> ok=False
+        draft_quote = "근거: `Source/Game/Hero.cpp:2 >> void AHero::WrongName() {}`\n"
+        res_q = json.loads(self.dk._plan_check({"draft": draft_quote, "repo": str(self.r)}))
+        self.assertFalse(res_q["ok"], res_q)
+
+        # Full 8-section plan deleting Hero.h (used by BP_Hero.uasset) -> ok=False in problems
+        p_path = Path(made["path"])
+        p_path.write_text(
+            "# 계획: hero-del\n"
+            "## 1. 목표와 완료 기준\n목표: 정리\n- C1. 정리 완료\n"
+            "## 2. 지금 구조\n- `Source/Game/Hero.cpp:2 >> void AHero::Jump() {}`\n"
+            "## 3. 방안\n### 방안 A. 삭제\n- 바꾸는 것: 삭제\n- 장점: 단순\n- 단점: 없음\n- 위험: 낮음\n"
+            "### 방안 B. 유지\n- 바꾸는 것: 유지\n- 장점: 안전\n- 단점: 남음\n- 위험: 없음\n"
+            "## 4. 선택과 이유\n방안 A를 고른다.\n"
+            "## 5. 단계\n### S1. Hero 제거\n"
+            "- 파일: `Source/Game/Hero.h` (삭제), `Source/Game/Hero.cpp` (삭제)\n"
+            "- 바꾸는 것: `AHero` 파일 삭제\n- 확인: `python build.py`\n- 피해 확인: 해당 없음\n- 충족하는 기준: C1\n"
+            "## 6. 건드리지 않는 것\n- `Source/Game/Lamp.h`\n"
+            "## 7. 깨질 수 있는 것과 확인 방법\n- 빌드 확인\n"
+            "## 8. 모르는 것, 물어볼 것\n- 없음\n",
+            encoding="utf-8",
+        )
+        res_full = json.loads(self.dk._plan_check({"plan": str(p_path), "repo": str(self.r)}))
+        self.assertFalse(res_full["ok"], res_full)
+        self.assertTrue(any("BP_Hero.uasset" in p for p in res_full["problems"]), res_full)
+
+    def test_dev_plan_skill_forbids_full_reprint_and_prefers_plan_check_new(self):
+        ko = (PLUGINS.parent / "skills" / "dev-plan" / "SKILL.md").read_text(encoding="utf-8")
+        en = (PLUGINS.parent / "skills" / "dev-plan" / "SKILL.en.md").read_text(encoding="utf-8")
+        self.assertIn('action="new"', ko)
+        self.assertIn('action="new"', en)
+        self.assertIn("전문을 채팅에 다시 복사·출력하지 않는다", ko)
+        self.assertIn("Do not copy or re-print the entire plan file in chat", en)
+
+    def test_refs_about_suppresses_plan_hints_on_implementation_prompts(self):
+        refs = self.dk._m("refs")
+        for msg_text in (
+            "../plan.md 계획대로 끝까지 구현해줘. 구조 정리 단계도 포함.",
+            "이 계획을 따라 코드 수정하고 테스트까지 진행해줘",
+            "Implement the plan in fix.plan.md step by step",
+            "Follow this plan and apply all code changes",
+        ):
+            self.assertEqual(refs.about(msg_text), {"plan": False, "structure": False, "remove": False}, msg_text)
+            self.assertIsNone(refs.hint(msg_text), msg_text)
+        # Planning prompt still triggers
+        self.assertTrue(refs.about("이 언리얼 프로젝트의 현재 코드 구조에서 문제를 찾고, 고치는 계획을 세워줘.")["plan"])
+
+    def test_render_many_includes_unreal_asset_header_completion_line(self):
+        for text, want in zip(
+            self.both(lambda: json.loads(self.dk._symbol_refs({"targets": ["AHero", "ALamp"], "repo": str(self.r)}))["text"]),
+            ("에셋 헤더 검사 완료", "Asset header check complete"),
+        ):
+            self.assertIn(want, text)
+
+    def test_unreal_autoindex_detects_natural_korean_code_plan_prompt_and_closest_engine(self):
+        uai = _load("uai_v044_test", PLUGINS / "unreal-autoindex" / "__init__.py")
+        with tempfile.TemporaryDirectory() as td:
+            ue_dir = Path(td) / "JRPG"
+            ue_dir.mkdir()
+            up = ue_dir / "JRPG.uproject"
+            up.write_text('{"EngineAssociation": "5.7"}', encoding="utf-8")
+            projs, sig = uai.detect_projects(
+                "이 언리얼 프로젝트의 현재 코드 구조에서 문제를 찾고, 고치는 계획을 세워줘.",
+                workspace_dir=ue_dir, workspace_uproject=up,
+            )
+            self.assertTrue(sig)
+            self.assertEqual(projs, [up])
+
+            fake58 = Path(td) / "UE_5.8"
+            (fake58 / "Engine" / "Source").mkdir(parents=True)
+            fake54 = Path(td) / "UE_5.4"
+            (fake54 / "Engine" / "Source").mkdir(parents=True)
+            old_dir, old_inst = uai._engine_dir, uai._installed_engines
+            uai._engine_dir = lambda assoc: None
+            uai._installed_engines = lambda: [("5.8", fake58), ("5.4", fake54)]
+            try:
+                self.assertEqual(uai._closest_installed_engine("5.7"), ("5.8", fake58))
+                facts = uai._facts_text(up)
+                self.assertIn("참고용 설치 엔진", facts)
+                self.assertIn("UE 5.8", facts)
+                note = uai._note_unsupported(up, {"reason": "engine_not_installed", "projectEngineVersion": "5.7"})
+                self.assertIn("unreal_symbol_lookup", note)
+                self.assertIn("5.8", note)
+                self.assertIn("이 대화에 없는 도구라는 오류가 나오면", note)
+            finally:
+                uai._engine_dir, uai._installed_engines = old_dir, old_inst
+
+    def test_trim_engine_source_grep_appends_symbol_lookup_hint(self):
+        tr = self.dk._m("trim")
+        repo = self.dk._repo_of(str(self.r))
+        cmd = 'grep -rn "EndPlay" "C:/Program Files/Epic Games/UE_5.8/Engine/Source/Runtime/Engine"'
+        for out, want in zip(self.both(lambda: tr.process_output(cmd, "Actor.h:12: virtual void EndPlay();\n", 0, repo=repo, cfg={"output_trim": "on"})),
+                             ("unreal_symbol_lookup", "unreal_symbol_lookup")):
+            self.assertIsNotNone(out)
+            self.assertIn(want, out)
+        self.assertIsNone(tr.process_output('grep -rn "EndPlay" Source/Game', "Hero.cpp:1: EndPlay();\n", 0, repo=repo, cfg={"output_trim": "on"}))
+
+    def test_quicklint_header_non_inline_and_ue_log_checks_low_false_positives(self):
+        ql = self.dk._m("quicklint")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Non-inline free function in header -> LNK2005 warning
+            bad_free = d / "BadFree.h"
+            bad_free.write_text("#pragma once\nint BadHelper(int x) {\n    return x + 1;\n}\n", encoding="utf-8")
+            w1 = ql.check_file(bad_free, {"quicklint": "on"})
+            self.assertIsNotNone(w1)
+            self.assertIn("LNK2005", w1)
+
+            # Non-inline function in named namespace -> LNK2005 warning
+            bad_ns = d / "BadNs.h"
+            bad_ns.write_text("namespace MyUtil {\nvoid BadNsFunc() {}\n}\n", encoding="utf-8")
+            w2 = ql.check_file(bad_ns, {"quicklint": "on"})
+            self.assertIsNotNone(w2)
+            self.assertIn("BadNsFunc", w2)
+
+            # Valid header patterns -> ZERO false positives
+            clean_h = d / "Clean.h"
+            clean_h.write_text(
+                "#pragma once\n"
+                "UCLASS()\n"
+                "class GAME_API AHero : public AActor {\n"
+                "public:\n"
+                "    void MemberMethod(int x) { Health = x; }\n"
+                "    int Health;\n"
+                "};\n"
+                "struct FData { int X; FData() : X(0) {} };\n"
+                "enum class EState : uint8 { Idle, Run };\n"
+                "inline int OkInline(int x) { return x; }\n"
+                "FORCEINLINE int OkForceInline(int x) { return x; }\n"
+                "static int OkStatic(int x) { return x; }\n"
+                "constexpr int OkConstexpr(int x) { return x; }\n"
+                "template<typename T>\n"
+                "T OkTemplate(T a, T b) { return a + b; }\n"
+                "namespace {\n"
+                "int OkAnonNs() { return 1; }\n"
+                "}\n"
+                "#if 0\n"
+                "int DeadCode() { return 0; }\n"
+                "#endif\n"
+                "static auto OkLambda = [](int x) { return x; };\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(ql.check_file(clean_h, {"quicklint": "on"}))
+
+            # GetName().ToString() -> C2039 warning
+            bad_gn = d / "BadGetName.cpp"
+            bad_gn.write_text("void F(AActor* A) { FString S = A->GetName().ToString(); }\n", encoding="utf-8")
+            w3 = ql.check_file(bad_gn, {"quicklint": "on"})
+            self.assertIsNotNone(w3)
+            self.assertIn("C2039", w3)
+
+            # UE_LOG / FString::Printf missing '*' on FString
+            bad_log = d / "BadLog.cpp"
+            bad_log.write_text('void F(AActor* A) { UE_LOG(LogTemp, Warning, TEXT("Actor=%s"), A->GetName()); }\n', encoding="utf-8")
+            w4 = ql.check_file(bad_log, {"quicklint": "on"})
+            self.assertIsNotNone(w4)
+            self.assertIn("*", w4)
+
+            bad_var = d / "BadVarLog.cpp"
+            bad_var.write_text('void F() { FString Msg = TEXT("hi"); FString::Printf(TEXT("v=%s"), Msg); }\n', encoding="utf-8")
+            w5 = ql.check_file(bad_var, {"quicklint": "on"})
+            self.assertIsNotNone(w5)
+            self.assertIn("*Msg", w5)
+
+            # Valid UE_LOG / FString::Printf -> ZERO false positives
+            ok_log = d / "OkLog.cpp"
+            ok_log.write_text(
+                'void F(AActor* A) {\n'
+                '    FString Msg = TEXT("hi");\n'
+                '    const TCHAR* Raw = TEXT("ok");\n'
+                '    UE_LOG(LogTemp, Warning, TEXT("A=%s M=%s R=%s T=%s N=%d"), *A->GetName(), *Msg, Raw, TEXT("x"), 1);\n'
+                '    FString::Printf(TEXT("%s"), *A->GetName());\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            self.assertIsNone(ql.check_file(ok_log, {"quicklint": "on"}))
+
+    def test_delorder_and_claims_preserve_dot_directories(self):
+        do, cl = self.dk._m("delorder"), self.dk._m("claims")
+        self.write(".github/workflows/ci.yml", "name: ci\n")
+        self.save("dot dir file")
+        self.assertTrue(do._is(".github/workflows/ci.yml", ".github/workflows/ci.yml"))
+        self.assertTrue(do._is(".github/workflows/ci.yml", "./.github/workflows/ci.yml"))
+        self.assertFalse(do._is("github/workflows/ci.yml", ".github/workflows/ci.yml"))
+        repo = self.dk._repo_of(str(self.r))
+        listed = self.dk._m("gitio").tracked(repo)
+        by = self.dk._m("answercheck")._index(listed)
+        rem = cl.to_remove(repo, "삭제할 파일:\n- `.github/workflows/ci.yml`\n", by)
+        self.assertIn(".github/workflows/ci.yml", rem)
+
+    def test_delorder_transitive_header_type_dependency(self):
+        self.write("Source/Game/Leaf.h", "struct FLeafData { int Value; };\n")
+        self.write("Source/Game/Mid.h", '#include "Leaf.h"\nstruct FMidData { int M; };\n')
+        self.write("Source/Game/Consumer.cpp", '#include "Mid.h"\nvoid UseLeaf() { FLeafData D; D.Value = 1; }\n')
+        self.save("transitive header chain")
+        repo = self.dk._repo_of(str(self.r))
+        cfg = self.dk._load_cfg(repo)
+        rm = self.dk._m("repomap")
+        do = self.dk._m("delorder")
+        data = rm.load(repo, cfg, rebuild=True)
+        rows = do.needs(repo, data, {"Source/Game/Leaf.h"})
+        users = {u for u, _, deps, _ in rows if "Source/Game/Leaf.h" in deps}
+        self.assertIn("Source/Game/Mid.h", users)
+        self.assertIn("Source/Game/Consumer.cpp", users)
+
+        # Plan edits Mid.h and deletes Leaf.h, forgetting Consumer.cpp -> plan_problems flags Consumer.cpp
+        steps = [
+            ({"id": "S1", "title": "Mid 정리", "files": "Source/Game/Mid.h", "change": "Mid.h에서 Leaf.h include 제거", "check": "python build.py"}, ["Source/Game/Mid.h"]),
+            ({"id": "S2", "title": "Leaf 삭제", "files": "Source/Game/Leaf.h (삭제)", "change": "Leaf.h 삭제", "check": "python build.py"}, ["Source/Game/Leaf.h"]),
+        ]
+        probs = do.plan_problems(repo, data, steps, list(data["files"]))
+        self.assertTrue(any("Consumer.cpp" in p for p in probs), probs)
+
+    def test_claims_prioritizes_dev_plan_section6_and_inline_markers(self):
+        cl = self.dk._m("claims")
+        repo = self.dk._repo_of(str(self.r))
+        listed = self.dk._m("gitio").tracked(repo)
+        by = self.dk._m("answercheck")._index(listed)
+        plan_text = (
+            "# 계획: 정리\n"
+            "## 5. 단계\n"
+            "### S1. 아이템 삭제\n"
+            "- 파일: `Source/Game/Item.h` (삭제), `Source/Game/Hero.cpp` (유지)\n"
+            "- 바꾸는 것: 파일 삭제\n"
+            "## 6. 건드리지 않는 것\n"
+            "- `Source/Game/Hero.h` (`AHero`는 삭제하지 않는다)\n"
+        )
+        rem = cl.to_remove(repo, plan_text, by)
+        self.assertIn("Source/Game/Item.h", rem)
+        self.assertNotIn("Source/Game/Hero.cpp", rem)
+        self.assertNotIn("Source/Game/Hero.h", rem)
+        self.assertNotIn("Source/Game/Hero.h", cl.to_change(plan_text))
+        self.assertFalse(cl.claimed(plan_text).get("AHero", {}).get("remove"))
 
 
 if __name__ == "__main__":

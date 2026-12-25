@@ -20,7 +20,7 @@ description: Plan a code change before writing it, in a fixed form that a script
 
 ## 1단계. 틀 만들기
 
-저장소 폴더 안에서 터미널로 실행한다. 저장소 밖에서 실행할 때는 끝에 `--repo <저장소 경로>`를 붙인다.
+먼저 `plan_check` 도구를 `action="new"`, `title="<과제 ID 또는 제목>"`으로 부른다(대화 작업 폴더가 저장소가 아니면 `repo=<저장소 절대 경로>` 추가). 터미널을 쓰지 않아 체크포인트 대기 없이 바로 만들어진다. `plan_check` 도구가 없는 환경일 때만 터미널에서 실행한다.
 
 ```
 python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan new <과제 ID 또는 제목>
@@ -92,9 +92,8 @@ python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan check <라벨>
 ## 5단계. 승인받기
 
 1. 사용자가 계획 파일을 볼 수 있게 한다. 미리보기 도구(`desktop_preview`)가 있으면 먼저 연다: `desktop_preview(action="open", url="<계획 파일 절대경로>", label="<과제 ID>")` (슬래시 경로). 도구 목록에 바로 보이지 않으면 `tool_search`로 찾아 부른다. 도구가 없는 환경이면 열었다고 말하지 않고 계획 파일의 절대경로를 알린다.
-2. 계획 파일의 내용과 `plan_check` 출력의 표를 사용자에게 보여 준다.
-3. 고른 방안과 이유를 한 단락으로 말하고, 8절의 물어볼 것을 묻는다.
-4. 사용자가 승인하면 등록한다. 그 뒤로 게이트가 계획 밖 파일과 남은 단계를 알린다.
+2. **계획 파일 전문을 채팅에 다시 복사·출력하지 않는다.** 채팅에는 (a) 계획 파일 경로, (b) 고른 방안과 이유 한 단락, (c) 단계 목록(번호·제목·대상 파일만 한 줄씩), (d) `plan_check` 결과 표, (e) 8절의 물어볼 것만 간결하게 적는다.
+3. 사용자가 승인하면 등록한다. 그 뒤로 게이트가 계획 밖 파일과 남은 단계를 알린다.
 
 ```
 python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan use <라벨>

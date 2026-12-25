@@ -20,7 +20,7 @@ It works with any language, engine or project, also outside a git repository. Al
 
 ## Step 1. Make the form
 
-Run this in a terminal inside the repository. From elsewhere, add `--repo <repository path>` at the end.
+First call the `plan_check` tool with `action="new"` and `title="<task ID or title>"` (add `repo=<absolute repository path>` when outside the repository). This avoids terminal checkpoint delays. Fall back to the terminal command only if the `plan_check` tool is unavailable.
 
 ```
 python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan new <task ID or title>
@@ -92,9 +92,8 @@ If you wrote the plan directly into the project's plan folder, pass that file pa
 ## Step 5. Get approval
 
 1. Let the user see the plan file. If there is a preview tool (`desktop_preview`), open it first: `desktop_preview(action="open", url="<absolute path of the plan file>", label="<task ID>")` (path with slashes). If it is not in the tool list, find it with `tool_search`. Where the tool does not exist, do not say you opened it; give the absolute path of the plan file.
-2. Show the user the content of the plan and the table of the `plan_check` output.
-3. State the chosen option and the reason in one paragraph, and ask the questions of section 8.
-4. When the user approves, register it. From then on the gate reports files outside the plan and the steps left.
+2. **Do not copy or re-print the entire plan file in chat.** In your reply, include only: (a) the plan file path, (b) the chosen option and reason in one paragraph, (c) a compact step list (ID, title, files), (d) the `plan_check` result table, and (e) the questions from section 8.
+3. When the user approves, register it. From then on the gate reports files outside the plan and the steps left.
 
 ```
 python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan use <label>

@@ -316,12 +316,24 @@ def unused_claim(sentence: str) -> bool:
     return any(_USE.search(m.group(0)) for m in NEGATIVE.finditer(sentence if _NOBODY.search(sentence) else _ACTIVE.sub(" ", sentence)))
 
 
+_UNTOUCHED_SECTION = re.compile(r"^#{1,6}\s*6\b.*(?:건드리지\s*않|not\s*touched)", re.I)
+_INLINE_DEL = re.compile(r"[`'\"*]*\s*\((?:[^()\n]{0,20}(?:삭제|제거|delete|remove)[^()\n]{0,20})\)", re.I)
+_INLINE_KEEP = re.compile(r"[`'\"*]*\s*\((?:[^()\n]{0,20}(?:유지|보존|제외|그대로|keep|kept|unchanged|stay)[^()\n]{0,20})\)", re.I)
+_INLINE_EDIT = re.compile(r"[`'\"*]*\s*\((?:[^()\n]{0,20}(?:수정|편집|변경|edit|modify|update)[^()\n]{0,20})\)", re.I)
+
+
 def claimed(text: str) -> dict:
     """{name: {"unused": the claim names no limits, "scoped": it does, "remove": it is to go}}"""
     out: dict = {}
-    rows = sentences(text)
-    stays = {n for s, _ in rows if _STAYS.search(s) for n in _targets(s, lambda c: bool(_STAYS.search(c)))}
-    for s, heading in rows:
+    raw_rows = _rows(text)
+    rows = [(s.strip(), title, section) for block, title, section in raw_rows
+            for s in ([block] if block == title else SENTENCE.split(block)) if s.strip()]
+    stays = {n for s, _, _ in rows if _STAYS.search(s) for n in _targets(s, lambda c: bool(_STAYS.search(c)))}
+    # Structured dev-plan Section 6 ("건드리지 않는 것" / "Not touched") takes priority over prose regexes
+    stays |= {n for s, _, section in rows if _UNTOUCHED_SECTION.match(section) for n in _subjects(s)}
+    for s, heading, section in rows:
+        if _UNTOUCHED_SECTION.match(section):
+            continue
         unused = _targets(_without_place(s), unused_claim) if unused_claim(s) else []
         rest = _without_parts(s) if _REMOVE.search(s) else ""
         remove = [n for n in _targets(rest, _removes)[:4 * MAX_NAMES] if _goes(rest, n)] if rest else []
@@ -394,6 +406,27 @@ def file_lists(text: str) -> list:
         follows.append(after)
         after = i if only[i] is None else after
     for (block, title, section), files, after in zip(rows, only, reversed(follows)):
+        if _UNTOUCHED_SECTION.match(section):
+            continue
+        # Structured step file lines with explicit inline (삭제)/(유지)/(수정) markers take priority
+        label = _LABEL.match(block)
+        if label and re.fullmatch(r"파일|files?", label.group(1).strip(), re.I):
+            rest_line = block[label.end():]
+            del_m, edit_m, keep_m = [], [], []
+            for m in FILE.finditer(rest_line):
+                items = _files(m.group(0))
+                if _INLINE_KEEP.match(rest_line, m.end()):
+                    keep_m.extend(items)
+                elif _INLINE_EDIT.match(rest_line, m.end()):
+                    edit_m.extend(items)
+                elif _INLINE_DEL.match(rest_line, m.end()):
+                    del_m.extend(items)
+            if del_m or edit_m or keep_m:
+                if del_m:
+                    out.append((del_m, True, True))
+                if edit_m:
+                    out.append((edit_m, True, False))
+                continue
         if files is None and block != title and title and _ITEM.match(block) and _takes_away(title, _files(block)[:1]):
             m = FILE.search(block)
             rest = block[m.end():] if m else ""
@@ -402,7 +435,6 @@ def file_lists(text: str) -> list:
             continue
         if not files:
             continue
-        label = _LABEL.match(block)
         said = label.group(1) if label else ""
         does = ""
         if after is not None and rows[after][2] == section and rows[after][0] != section:
@@ -421,9 +453,13 @@ def file_lists(text: str) -> list:
 
 def to_change(text: str) -> list:
     """The files that a text announces to change or to remove, in order."""
-    out = [f for s, _ in sentences(text) if _changes(s) for f in _files(s)]
+    raw_rows = _rows(text)
+    untouched = {f for block, _, section in raw_rows if _UNTOUCHED_SECTION.match(section) for f in _files(block)}
+    out = [f for block, title, section in raw_rows if not _UNTOUCHED_SECTION.match(section)
+           for s in ([block] if block == title else SENTENCE.split(block))
+           if s.strip() and _changes(s) for f in _files(s)]
     out += [f for files, changes, _ in file_lists(text) if changes for f in files]
-    return [p for p in dict.fromkeys(out) if p.lower().endswith(SOURCE)]
+    return [p for p in dict.fromkeys(out) if p.lower().endswith(SOURCE) and p not in untouched]
 
 
 def to_remove(repo: Path, text: str, by: dict) -> list:

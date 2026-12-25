@@ -789,8 +789,8 @@ REPO_MAP = {
         "the dependencies between them, dependency cycles, hub files, files that change often or together, top-level "
         "definitions, where the tests are, the build/test commands. view=overview (at most 120 lines) first; "
         "focus=<file|module|folder> for one part: what it uses, what uses it, what changes with it, "
-        "related tests. view=module lists every module and the links between them. view=cycles and view=hotspots "
-        "give the full lists. Read-only."
+        "related tests. view=module lists modules and the links between them (default limit 40). view=cycles (default 30) "
+        "and view=hotspots (default 25 per section) return top entries; pass limit to adjust. Read-only."
     ),
     "parameters": {
         "type": "object",
@@ -798,6 +798,7 @@ REPO_MAP = {
             "focus": {"type": "string", "description": "A file, module or folder of the repository: show that part only."},
             "view": {"type": "string", "enum": ["overview", "module", "cycles", "hotspots"],
                      "description": "Default overview (or the focus when focus is given)."},
+            "limit": {"type": "integer", "description": "Max items per section for hotspots (default 25), cycles (default 30), or module (default 40)."},
             "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
         },
     },
@@ -819,7 +820,7 @@ CODE_IMPACT = {
             "target": {"type": "string", "description": "A symbol (Name, Class::Name, Type.Name) or a tracked file path. Use this or remove."},
             "remove": {"type": "array", "items": {"type": "string"},
                        "description": "Everything that is to be removed together: file paths, folders or type names. Use this or target."},
-            "limit": {"type": "integer", "description": "Most place lines to list; past that, counts per file. Default 60."},
+            "limit": {"type": "integer", "description": "Most place lines to list; past that, counts per file. Default 35."},
             "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
         },
     },
@@ -905,15 +906,58 @@ def _ue_log_tail(params=None, task_id="", session_id="", **kwargs):
         return json.dumps({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}, ensure_ascii=False)
 
 
+def _cap_tool_output(text, repo, cfg):
+    """Keep dev-kit tool responses bounded so one large output never triggers context compaction."""
+    if not isinstance(text, str):
+        return text
+    cap = int((cfg or {}).get("tool_output_max_chars") or 12000)
+    if len(text) <= cap:
+        return text
+    lines = text.splitlines()
+    head_budget = max(200, cap * 3 // 4)
+    tail_budget = max(100, cap // 4)
+    head, used = [], 0
+    for ln in lines:
+        add = len(ln) + 1
+        if head and used + add > head_budget:
+            break
+        head.append(trim._clip(ln, head_budget) if len(ln) > head_budget else ln)
+        used += add
+    tail, used = [], 0
+    for ln in reversed(lines[len(head):]):
+        add = len(ln) + 1
+        if tail and used + add > tail_budget:
+            break
+        tail.append(trim._clip(ln, tail_budget) if len(ln) > tail_budget else ln)
+        used += add
+    tail.reverse()
+    omitted_lines = max(0, len(lines) - len(head) - len(tail))
+    omitted_chars = max(0, len(text) - sum(len(x) + 1 for x in head) - sum(len(x) + 1 for x in tail))
+    saved = trim._save_full(text, repo)
+    if saved is not None:
+        offset = len(head) + 1
+        call = '{"path": "%s", "offset": %d, "limit": %d}' % (saved.as_posix(), offset, min(300, max(1, omitted_lines)))
+        header = t("tool.trimmed", len(text), len(lines), call)
+    else:
+        header = t("tool.trimmed.unsaved", len(text), len(lines))
+    parts = [header] + head
+    if omitted_lines > 0 or omitted_chars > 0:
+        parts.append(t("tool.gap", omitted_lines, omitted_chars))
+    parts += tail
+    return "\n".join(parts)
+
+
 def _run_tool(name, params, task_id, session_id, work):
     params = params if isinstance(params, dict) else {}
     try:
         repo, folder = _tool_repo(params.get("repo"), task_id, session_id, plain=True)
         if repo is None:
             return _norepo(folder)
-        text, err = gate.run_budgeted(lambda: work(repo, _m("config").load(repo), params), 90.0)
+        cfg = _m("config").load(repo)
+        text, err = gate.run_budgeted(lambda: work(repo, cfg, params), 90.0)
         if text is None:
             return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
+        text = _cap_tool_output(text, repo, cfg)
         return json.dumps({"ok": True, "repo": str(repo), "text": text}, ensure_ascii=False)
     except util.Fail as exc:
         return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
@@ -943,26 +987,30 @@ def _repo_map(params=None, task_id="", session_id="", **kwargs):
         view = str(p.get("view") or "") or ("focus" if focus else "overview")
         if focus and view == "overview":
             view = "focus"
-        return _m("repomap").view(repo, cfg, view, focus)
+        lim = _limit(p, 25) if p.get("limit") is not None else None
+        return _m("repomap").view(repo, cfg, view, focus, limit=lim)
     return _run_tool("repo_map", params, task_id, session_id, work)
 
 
 PLAN_CHECK = {
     "name": "plan_check",
     "description": (
-        "Check a plan written in the dev-plan form against the repository: the eight sections, every step names "
-        "files, a change, a check and the criteria it meets; files exist or are marked (새 파일); identifiers in "
-        "backticks exist in the code or are marked (새로 만듦)/(외부); quotes `file:line >> text` in section 2 are on "
-        "those lines; every criterion is met by a step with a check; two options or more and a reason. Also lists "
-        "related files the plan never mentions. ok=false means the plan must be fixed and checked again. Read-only."
+        "Create or check a plan against the repository. With action='new' and title, creates a plan file in ~/.dev-kit "
+        "without running a terminal command (avoids git checkpoint delays). With action='check' (default): pass `plan` "
+        "(label or path) for the full 8-section dev-plan check, or pass `draft` (inline plan text) for a fast check of "
+        "files, line quotes, unused/asset-referenced deletions, and removal build order without needing a saved file. "
+        "ok=false means the plan must be fixed before coding or replying."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "plan": {"type": "string", "description": "The plan's label (as plan new printed it) or the path of its file."},
+            "action": {"type": "string", "enum": ["check", "new"],
+                       "description": "Default check. Use new with title to create a plan file without terminal overhead."},
+            "plan": {"type": "string", "description": "The plan's label (as plan new printed it) or the path of its file (for action=check)."},
+            "title": {"type": "string", "description": "Task ID or plan title (for action=new)."},
+            "draft": {"type": "string", "description": "Inline plan text to verify without saving a file or filling all 8 sections (for action=check)."},
             "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
         },
-        "required": ["plan"],
     },
 }
 
@@ -975,19 +1023,35 @@ def _plan_check(params=None, task_id="", session_id="", **kwargs):
             return _norepo(folder)
         pl = _m("plan")
         cfg = _m("config").load(repo)
-
-        def work():
-            path = pl.locate(repo, str(params.get("plan") or "").strip() or "?")
+        action = str(params.get("action") or "check").strip().lower()
+        if action == "new":
+            title = str(params.get("title") or params.get("plan") or "").strip() or None
+            path, err = gate.run_budgeted(lambda: pl.new(repo, cfg, title), 30.0)
+            if path is None:
+                return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
             label = path.name[:-len(".plan.md")] if path.name.endswith(".plan.md") else path.stem
-            with _lock:
-                opened = _opened.get(session_id or "")
-            return pl.check(repo, cfg, path, opened), label
-        out, err = gate.run_budgeted(work, 90.0)
+            return json.dumps({"ok": True, "path": str(path), "label": label, "text": t("plan.made", path)}, ensure_ascii=False)
+
+        draft = params.get("draft")
+        if isinstance(draft, str) and draft.strip():
+            def work_draft():
+                with _lock:
+                    opened = _opened.get(session_id or "")
+                return pl.check_draft(repo, cfg, draft, opened), "draft"
+            out, err = gate.run_budgeted(work_draft, 90.0)
+        else:
+            def work():
+                path = pl.locate(repo, str(params.get("plan") or "").strip() or "?")
+                label = path.name[:-len(".plan.md")] if path.name.endswith(".plan.md") else path.stem
+                with _lock:
+                    opened = _opened.get(session_id or "")
+                return pl.check(repo, cfg, path, opened), label
+            out, err = gate.run_budgeted(work, 90.0)
         if out is None:
             return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
         res, label = out
         return json.dumps({"ok": not res["problems"], "problems": res["problems"], "warnings": res["warnings"],
-                           "notes": res["notes"], "path": res["path"], "text": pl.render(res, label)}, ensure_ascii=False)
+                           "notes": res["notes"], "path": res["path"], "text": _cap_tool_output(pl.render(res, label), repo, cfg)}, ensure_ascii=False)
     except util.Fail as exc:
         return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
     except Exception as exc:
@@ -1001,8 +1065,8 @@ def _code_impact(params=None, task_id="", session_id="", **kwargs):
         gone = _m("refs").targets_of(repo, p.get("remove"))
         if gone:
             d = _m("delorder")
-            return d.render(d.remove_impact(repo, cfg, gone, time.time() + 60.0), _limit(p, 60))
-        return imp.render(imp.impact(repo, cfg, _need(p, "target", "AMyWeapon::Fire")), _limit(p, 60))
+            return d.render(d.remove_impact(repo, cfg, gone, time.time() + 60.0), _limit(p, 35))
+        return imp.render(imp.impact(repo, cfg, _need(p, "target", "AMyWeapon::Fire")), _limit(p, 35))
     return _run_tool("code_impact", params, task_id, session_id, work)
 
 def _symbol_refs(params=None, task_id="", session_id="", **kwargs):
@@ -1028,7 +1092,7 @@ def _shared_state(params=None, task_id="", session_id="", **kwargs):
 # ------------------------------------------------------------------ /dev in the chat
 SHORT = {"done": ["task", "done"], "clear": ["task", "clear"]}
 NO_REPO_ARG = ("verdict", "crash")
-PLAIN_OK = ("map", "impact", "refs", "state", "review", "plan")      # these also work on a project folder without git
+PLAIN_OK = ("map", "impact", "refs", "state", "review", "plan", "index")      # these also work on a project folder without git
 
 
 def _dev_argv(raw):

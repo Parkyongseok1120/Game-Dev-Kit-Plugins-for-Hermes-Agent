@@ -534,6 +534,7 @@ def render_many(res: dict) -> str:
     """One line per name and which of them nothing refers to."""
     used, free, unsure, bad, alike = [], [], [], [], []
     body, notes = [], []
+    max_packages, max_skipped, any_bodies, any_unread = 0, 0, False, False
     for name, r in res["rows"]:
         if r["mode"] == "error":
             bad.append(name)
@@ -541,6 +542,10 @@ def render_many(res: dict) -> str:
             continue
         given, name = r.get("given"), r["symbol"] if r.get("given") else name
         a = r["assets"]
+        max_packages = max(max_packages, int(a.get("packages") or 0))
+        max_skipped = max(max_skipped, int(a.get("skipped") or 0))
+        any_bodies = any_bodies or bool(a.get("bodies"))
+        any_unread = any_unread or bool(a.get("unread"))
         hits, settings = _split(r)
         data = "; " + t("refs.settings", len(settings), _some(settings, 2)) if settings else ""
         partial = r["none"] and _unsure(r)
@@ -570,6 +575,8 @@ def render_many(res: dict) -> str:
         if a.get("unread") and not any(n.startswith(t("refs.assets.unread", a["bodies"], a["unread"])) for n in notes):
             notes.append(t("refs.assets.unread", a["bodies"], a["unread"]))
     L = [t("refs.many.head", len(res["rows"]), len(used), len(free) + len(alike) + len(unsure)), t("impact.approx")] + body + ["  " + x for x in notes]
+    if max_packages > 0 and max_skipped == 0 and not any_bodies and not any_unread:
+        L.append("  " + t("refs.many.assets.done", max_packages))
     if res["left"]:
         L.append(t("refs.many.left", MAX_TARGETS, _some(res["left"], 10)))
     if free:
@@ -614,6 +621,18 @@ ASKS_REMOVE = re.compile(r"(?:코드|소스|클래스|구조체|함수|메서드
 
 
 PROJECT_WORD = re.compile(r"프로젝트|\bproject\b", re.I)            # enough beside a structural problem, too little beside a plan
+_EXECUTES_PLAN = re.compile(
+    r"(?:계획(?:서)?|플랜|설계서?|plan\.md)(?:을|를|대로|에\s*따라|의\s*단계)?[^.!?\n]{0,45}"
+    r"(?:구현|실행|적용|반영|수행|처리|진행|끝까지\s*(?:해|진행|구현|적용|마무리|완료))|"
+    r"(?:\.plan\.md|plan\.md)\b[^.!?\n]{0,60}(?:구현|실행|적용|반영|고쳐|수정|진행|끝까지|\b(?:implement|execute|apply|follow|carry\s+out|fix)\b)|"
+    r"\b(?:implement|execute|apply|carry\s+out|follow)\b[^.!?\n]{0,40}\b(?:the\s+|this\s+|that\s+)?(?:plan|steps)\b",
+    re.I,
+)
+_CREATES_PLAN = re.compile(
+    r"(?:계획|설계안?|방안)(?:을|를|도|부터|만)?\s*(?:먼저\s*|좀\s*|한번\s*)?(?:세우|세워|짜|만들|작성|수립|제안|제시)|"
+    r"\b(?:make|write|create|draft|propose|outline)\b[^.?!\n]{0,30}\b(?:a\s+|new\s+)?plan\b",
+    re.I,
+)
 NAME_REMOVED = re.compile(r"(?<![\w:])([A-Za-z_][\w:]{0,99})\s?(?:을|를)?\s?(?:(?:다|모두|전부|좀|이제|완전히)\s)?" + _REMOVE + r"|"
                           r"\b(?:delete|remove|get\s+rid\s+of|drop)\s+(?:the\s+)?([A-Za-z_][\w:]{0,99})", re.I | re.A)
 
@@ -629,11 +648,14 @@ def call_text(*calls) -> str:
 def about(message: str) -> dict:
     """What a message asks for: {"plan", "structure", "remove"}, all False when it is not about code."""
     message = message or ""
+    if _EXECUTES_PLAN.search(message) and not _CREATES_PLAN.search(message):
+        return {"plan": False, "structure": False, "remove": False}
+    asks_plan = bool(ASKS_PLAN.search(message))
     names = _names_in(message, 12)
     structure = bool(ASKS_STRUCTURE.search(message))
     if not (names or CODE_WORD.search(message) or PROJECT_WORD.search(message) and structure):
         return {"plan": False, "structure": False, "remove": False}
-    return {"plan": bool(ASKS_PLAN.search(message)), "structure": structure,
+    return {"plan": asks_plan, "structure": structure,
             "remove": bool(ASKS_REMOVE.search(message) or any(a in names or b in names for a, b in NAME_REMOVED.findall(message)))}
 
 

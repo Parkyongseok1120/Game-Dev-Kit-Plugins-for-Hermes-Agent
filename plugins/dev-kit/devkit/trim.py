@@ -8,8 +8,8 @@ repeat detector). What is cut depends on what the output is:
 - a log of a build, a test run or an installer: the first lines, the lines around the first error and the last lines,
   at most `output_trim_lines` lines
 - everything else (file contents, search results, a script that prints code): the model asked for this text, so it
-  passes whole up to twice `output_trim_chars`; above that the first three quarters and the last quarter of that size.
-  When one command line printed several things with marks between them, the short ones stay whole
+  passes whole up to `output_trim_text_chars` (+10% grace); above that the first three quarters and the last quarter
+  of that size. When one command line printed several things with marks between them, the short ones stay whole
 
 The text says which lines are missing and how to read them; the whole output is kept outside the repository.
 """
@@ -199,6 +199,8 @@ _LOG_TOOL = re.compile(
 # Commands that only pass on or prepare: they say nothing about what the output is.
 _NEUTRAL = re.compile(r"(?i)^(?:cd|pushd|popd|set|export|echo|printf|tail|head|tee|sort|uniq|true|exit|sleep|time|mkdir|source|\.)(?=\s|$)")
 _SEARCH = re.compile(r"(?i)^(?:\S*[\\/])?(?:git grep|grep|egrep|fgrep|rg|ag|findstr|select-string|sls)(?:\.exe)?(?=\s|$)")
+_ENGINE_SOURCE_RE = re.compile(r"Engine[/\\]Source(?:[/\\]|$|[\s\"'])", re.I)
+_FIND_OR_SEARCH = re.compile(r"(?i)^(?:\S*[\\/])?(?:git grep|grep|egrep|fgrep|rg|ag|findstr|select-string|sls|find)(?:\.exe)?(?=\s|$)")
 _LOG_LINE = re.compile(
     r"^\s*(?:"
     r"\[\s*\d+/\d+\]|\[\s*\d+%\]|\d{1,3}%[ |]"                                             # [12/340] Compile, [ 45%], 45%|###
@@ -393,13 +395,17 @@ def process_output(
         notes.append(t("trim.loop", streak, short(err_line.strip(), 140)))
     if returncode and _API_HALLUCINATION.search(cleaned):
         notes.append(t("trim.api_hint"))
+    if _ENGINE_SOURCE_RE.search(command or "") and any(_FIND_OR_SEARCH.search(p) for p in _programs(command or "")):
+        notes.append(t("trim.engine_grep_hint"))
 
     trim_on = str(cfg.get("output_trim") or "on").strip().lower() != "off"
     max_chars = int(cfg.get("output_trim_chars") or 8000)
+    raw_text_limit = cfg.get("output_trim_text_chars")
+    text_limit = max(max_chars, int(raw_text_limit) if raw_text_limit is not None else 12000)
     max_lines = int(cfg.get("output_trim_lines") or 120)
     kind = output_kind(command, lines, comp_total) if trim_on and len(cleaned) > max_chars else ""
     # a tenth more passes too: cutting a few lines saves nothing and costs the model another call
-    should_trim = kind == "log" or (kind == "text" and len(cleaned) > 2.2 * max_chars)
+    should_trim = kind == "log" or (kind == "text" and len(cleaned) > int(text_limit * 1.1))
 
     blocks: list[str] = []
     if len(lines) >= 25 or should_trim:
@@ -418,7 +424,7 @@ def process_output(
         if kind == "log":
             body, missing = _log_body(items, len(lines), err_no, max_chars, max_lines)
         else:
-            body, missing = _text_body(items, len(lines), err_no, 2 * max_chars, _parts(command, lines) if len(items) == len(lines) else None)
+            body, missing = _text_body(items, len(lines), err_no, text_limit, _parts(command, lines) if len(items) == len(lines) else None)
         parts = [_head(kind, len(lines), kb, missing, saved)] + blocks
         if err_idx is not None and not blocks:
             parts.append(t("verify.annotate", err_idx + 1, len(lines), short(lines[err_idx].strip(), 160)))

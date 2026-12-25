@@ -24,8 +24,26 @@ from .util import decode, native_path
 MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
 _JSON_GAME_EXTS = frozenset({".uproject", ".uplugin"})
 _C_LIKE_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx", ".inl", ".cpp", ".cc", ".cxx", ".c", ".cs"})
+_CPP_HEADER_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx"})
+_CPP_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx", ".inl", ".cpp", ".cc", ".cxx", ".c"})
 _GD_EXTS = frozenset({".gd"})
 _UE_MACRO_RE = re.compile(r"\b(UCLASS|USTRUCT|UENUM|UPROPERTY|UFUNCTION|UINTERFACE)\s*\(")
+_CPP_SPECIFIERS = re.compile(
+    r"\b(?:template|inline|FORCEINLINE|UE_FORCEINLINE_HINT|__forceinline|__inline|static|constexpr|consteval|friend|extern|typedef|using|requires)\b"
+)
+_CPP_CONTROL = frozenset({
+    "if", "for", "while", "switch", "catch", "return", "sizeof", "decltype",
+    "alignas", "static_assert", "noexcept", "co_return", "co_await", "co_yield",
+})
+_LEADING_ATTR = re.compile(
+    r"^(?:\s*(?:\[\[[^\]]*\]\]|(?:UCLASS|USTRUCT|UENUM|UINTERFACE|UFUNCTION|UPROPERTY|UE_DEPRECATED|alignas|__declspec)\s*\())"
+)
+_GETNAME_TOSTRING = re.compile(r"(?:\.|->)\s*GetName\s*\(\s*\)\s*\.\s*ToString\s*\(\s*\)")
+_UE_FMT_CALL = re.compile(r"\b(UE_LOG|FString::Printf)\s*\(")
+_FSTRING_EXPR = re.compile(
+    r"(?:(?:\.|->)\s*(?:GetName|ToString|GetPathName|GetFullName)\s*\(\s*\)|"
+    r"(?:^|[^\w*])(?:GetNameSafe|FString::Printf|LexToString)\s*\([^()]*\))$"
+)
 
 
 def _check_json_file(p: Path) -> str | None:
@@ -267,6 +285,304 @@ def _check_c_like(p: Path) -> str | None:
     return None
 
 
+def _scan_cpp_clean(src: str, *, mask_strings: bool, mask_preproc: bool) -> str:
+    """Replace C++ comments (and optionally strings and preprocessor directives) with spaces, keeping newlines intact."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    fresh = True
+    while i < n:
+        ch = src[i]
+        if ch == "\n":
+            out.append("\n")
+            i += 1
+            fresh = True
+            continue
+        if mask_preproc and ch == "#" and fresh:
+            word = _DIRECTIVE.match(src, i).group(1)
+            end = _end_of_directive(src, i)
+            if word == "if" and re.match(r"#[ \t]*if[ \t]+(?:0|false)[ \t]*(?:/[/*].*)?$", src[i:end]):
+                end = max(end, _skip_branch(src, end + 1) - 1)
+            out.append("\n" * src.count("\n", i, end) + " ")
+            i = end
+            fresh = False
+            continue
+        if ch not in " \t\r":
+            fresh = False
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            if nl < 0:
+                break
+            out.append(" ")
+            i = nl
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            end = src.find("*/", i + 2)
+            if end < 0:
+                out.append("\n" * src.count("\n", i))
+                break
+            out.append("\n" * src.count("\n", i, end + 2) + " ")
+            i = end + 2
+            continue
+        if ch == "R" and i + 1 < n and src[i + 1] == '"':
+            open_p = src.find("(", i + 2)
+            if open_p > 0 and open_p - (i + 2) <= 16:
+                delim = src[i + 2:open_p]
+                if not any(c in delim for c in " \t\r\n()\\"):
+                    close_seq = f"){delim}\""
+                    end = src.find(close_seq, open_p + 1)
+                    if end >= 0:
+                        seg = src[i:end + len(close_seq)]
+                        out.append(("\n" * seg.count("\n") + " ") if mask_strings else seg)
+                        i = end + len(close_seq)
+                        continue
+        if ch in ('"', "'"):
+            quote = ch
+            j = i + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == "\n":
+                    break
+                if src[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            seg = src[i:min(j, n)]
+            out.append(("\n" * seg.count("\n") + " ") if mask_strings else seg)
+            i = min(j, n)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_leading_attrs(decl: str) -> str:
+    """Strip leading [[...]] attributes and UE reflection/deprecation macro invocations from a declaration header."""
+    s = decl.lstrip()
+    while True:
+        m = _LEADING_ATTR.match(s)
+        if not m:
+            return s
+        if s.startswith("[["):
+            s = s[m.end():].lstrip()
+            continue
+        depth, i = 1, m.end()
+        while i < len(s) and depth:
+            if s[i] == "(":
+                depth += 1
+            elif s[i] == ")":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            return s
+        s = s[i:].lstrip()
+
+
+def _find_func_params(decl: str) -> tuple[int, int] | None:
+    """If decl ends in a C++ function parameter list (...) + optional trailing qualifiers, return (lparen, rparen)."""
+    s = decl.rstrip()
+    # Strip trailing qualifiers after the closing ')' of parameter list: const, volatile, noexcept(...), -> ret, override, final, &, &&
+    s = re.sub(r"\s*->\s*[^;{]+$", "", s).rstrip()
+    while True:
+        prev = s
+        s = re.sub(r"\s*\bnoexcept\s*(?:\([^()]*\))?\s*$", "", s).rstrip()
+        s = re.sub(r"\s*(?:\b(?:const|volatile|override|final)\b|&&?|__attribute__\s*\([^()]*\))\s*$", "", s).rstrip()
+        if s == prev:
+            break
+    if not s.endswith(")"):
+        return None
+    rparen = len(s) - 1
+    depth = 1
+    i = rparen - 1
+    while i >= 0 and depth:
+        if s[i] == ")":
+            depth += 1
+        elif s[i] == "(":
+            depth -= 1
+        i -= 1
+    if depth != 0:
+        return None
+    return i + 1, rparen
+
+
+def _has_top_level_char(text: str, target: str) -> bool:
+    depth = 0
+    for ch in text:
+        if ch in "([<":
+            depth += 1
+        elif ch in ")]>" and depth:
+            depth -= 1
+        elif ch == target and depth == 0:
+            return True
+    return False
+
+
+def _check_header_non_inline(p: Path, masked: str) -> str | None:
+    """Warn on non-inline free or namespace function bodies defined in a C++ header (causes LNK2005)."""
+    scope_stack: list[str] = []
+    paren_depth = 0
+    stmt_start = 0
+    n = len(masked)
+    i = 0
+    while i < n:
+        ch = masked[i]
+        if ch in "([":
+            paren_depth += 1
+        elif ch in ")]" and paren_depth:
+            paren_depth -= 1
+        elif paren_depth == 0 and ch == ";":
+            stmt_start = i + 1
+        elif paren_depth == 0 and ch == "}":
+            if scope_stack:
+                scope_stack.pop()
+            stmt_start = i + 1
+        elif paren_depth == 0 and ch == "{":
+            raw_decl = masked[stmt_start:i]
+            decl = _strip_leading_attrs(raw_decl)
+            if re.match(r"^(?:inline\s+)?namespace\s*$", decl):
+                scope_stack.append("anon_ns")
+            elif re.match(r"^(?:inline\s+)?namespace\b", decl) or re.match(r"^extern\s*$", decl):
+                scope_stack.append("ns")
+            else:
+                params = _find_func_params(decl)
+                is_type = bool(
+                    re.match(r"^(?:template\s*<[\s\S]*>\s*)?(?:class|struct|union|enum(?:\s+(?:class|struct))?)\b", decl)
+                    and params is None
+                )
+                if is_type:
+                    scope_stack.append("type")
+                else:
+                    if all(s == "ns" for s in scope_stack) and params is not None:
+                        lparen, _ = params
+                        prefix = decl[:lparen].strip()
+                        if (
+                            prefix
+                            and not _has_top_level_char(prefix, "=")
+                            and not _CPP_SPECIFIERS.search(prefix)
+                            and not ("::" in prefix and "<" in prefix)
+                        ):
+                            m = re.search(r"((?:[A-Za-z_]\w*::)*~?[A-Za-z_]\w*)\s*$", prefix)
+                            if m:
+                                fname = m.group(1)
+                                base = fname.split("::")[-1].lstrip("~")
+                                ret_type = prefix[:m.start()].strip()
+                                if (
+                                    ret_type
+                                    and base not in _CPP_CONTROL
+                                    and not re.fullmatch(r"[A-Z][A-Z0-9_]{2,}", base)
+                                ):
+                                    offset = raw_decl.rfind(fname)
+                                    pos = stmt_start + (offset if offset >= 0 else 0)
+                                    line_no = masked.count("\n", 0, pos) + 1
+                                    return (
+                                        f"{p.name}:{line_no}: non-inline function '{fname}' defined in header "
+                                        "(add inline/static or move to .cpp to avoid LNK2005)"
+                                    )
+                    scope_stack.append("block")
+            stmt_start = i + 1
+        i += 1
+    return None
+
+
+def _split_call_args(text: str, open_paren: int) -> tuple[list[str], int] | None:
+    """Split balanced call arguments starting at open_paren ('('). Returns (args, close_paren) or None."""
+    args: list[str] = []
+    depth = 1
+    cur_start = open_paren + 1
+    i = open_paren + 1
+    n = len(text)
+    while i < n and depth:
+        ch = text[i]
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                args.append(text[cur_start:i].strip())
+                return args, i
+        elif ch == "," and depth == 1:
+            args.append(text[cur_start:i].strip())
+            cur_start = i + 1
+        i += 1
+    return None
+
+
+def _extract_fmt_string(arg: str) -> str | None:
+    """Extract concatenated string literal content from TEXT("...") or "..." format argument."""
+    parts = re.findall(r'"((?:\\.|[^"\\])*)"', arg)
+    return "".join(parts) if parts else None
+
+
+def _check_ue_log_printf(p: Path, no_comments: str, masked: str) -> str | None:
+    """Warn on GetName().ToString() (C2039) and un-dereferenced FString passed to %s in UE_LOG / FString::Printf."""
+    m_gn = _GETNAME_TOSTRING.search(masked)
+    if m_gn:
+        line_no = masked.count("\n", 0, m_gn.start()) + 1
+        return f"{p.name}:{line_no}: GetName() already returns FString; remove '.ToString()' (C2039)"
+    if "UE_LOG" not in no_comments and "FString::Printf" not in no_comments:
+        return None
+    for m in _UE_FMT_CALL.finditer(no_comments):
+        parsed = _split_call_args(no_comments, m.end() - 1)
+        if not parsed:
+            continue
+        args, _ = parsed
+        is_log = m.group(1) == "UE_LOG"
+        fmt_idx = 2 if is_log else 0
+        if len(args) <= fmt_idx + 1:
+            continue
+        fmt = _extract_fmt_string(args[fmt_idx])
+        if not fmt or "%s" not in fmt or re.search(r"%[-+ #0-9.]*\*", fmt):
+            continue
+        specs = [sm.group(1) for sm in re.finditer(r"%(?:%|[-+ #0-9.]*[hlLzjt]*([a-zA-Z]))", fmt) if sm.group(1)]
+        for spec, val_arg in zip(specs, args[fmt_idx + 1:]):
+            if spec != "s":
+                continue
+            a = val_arg.strip()
+            if not a or a.startswith(("*", 'TEXT(', '"', 'L"', 'u"')) or "?" in a or "GetData(" in a or ".c_str(" in a:
+                continue
+            bad_expr = bool(_FSTRING_EXPR.search(a))
+            if not bad_expr and re.fullmatch(r"[A-Za-z_]\w*", a):
+                bad_expr = bool(
+                    re.search(r"(?<![\w*&])FString(?:\s+const)?\s+" + re.escape(a) + r"\b", masked)
+                    and not re.search(r"\b(?:TCHAR|char|ANSICHAR|WIDECHAR)\s*\*\s*" + re.escape(a) + r"\b", masked)
+                )
+            if bad_expr:
+                line_no = no_comments.count("\n", 0, m.start()) + 1
+                return f"{p.name}:{line_no}: %s expects TCHAR* — dereference FString with '*' (e.g. *{a})"
+    return None
+
+
+def _check_cpp_pitfalls(p: Path) -> str | None:
+    """Low-false-positive C++/Unreal checks after bracket balance passes."""
+    if p.suffix.lower() not in _CPP_EXTS:
+        return None
+    try:
+        src = decode(p.read_bytes()).replace("\r\n", "\n")
+    except OSError:
+        return None
+    masked = _scan_cpp_clean(src, mask_strings=True, mask_preproc=True)
+    if p.suffix.lower() in _CPP_HEADER_EXTS:
+        warn = _check_header_non_inline(p, masked)
+        if warn:
+            return warn
+    no_comments = _scan_cpp_clean(src, mask_strings=False, mask_preproc=False)
+    return _check_ue_log_printf(p, no_comments, masked)
+
+
 def _check_gdscript(p: Path) -> str | None:
     """Fast bracket balance check for GDScript (.gd), skipping # comments and quoted strings."""
     try:
@@ -377,6 +693,10 @@ def check_file(path: str | Path, cfg: dict | None = None) -> str | None:
         err = _check_json_file(p)
     elif ext in _C_LIKE_EXTS:
         err = _check_c_like(p)
+        if not err and ext in _CPP_EXTS:
+            cpp_warn = _check_cpp_pitfalls(p)
+            if cpp_warn:
+                return t("quicklint.ue", cpp_warn)
     elif ext in _GD_EXTS:
         err = _check_gdscript(p)
     elif ext == ".ps1":

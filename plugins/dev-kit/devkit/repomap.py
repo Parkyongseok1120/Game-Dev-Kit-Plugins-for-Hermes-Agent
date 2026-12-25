@@ -697,82 +697,108 @@ def _inside_one(data: dict, cycle: list) -> str | None:
     return tops.pop() if len(tops) == 1 and tops <= units else None
 
 
-def cycles_view(data: dict, repo: Path) -> str:
+def cycles_view(data: dict, repo: Path, limit: int = 30) -> str:
+    n = max(1, min(100, int(limit or 30)))
     L = _header(data, repo)
     L.append(t("map.cycles", len(data["cycles"]), len(data["module_cycles"])))
-    for i, c in enumerate(data["cycles"], 1):
+    for i, c in enumerate(data["cycles"][:n], 1):
         L.append(t("map.cycle.n", i, len(c)))
         members = set(c)
         for p in c:
             for dep, no in data["edges"].get(p, ()):
                 if dep in members:
                     L.append("    %s:%d → %s" % (p, no, dep))
-    for c in data["module_cycles"]:
+    if len(data["cycles"]) > n:
+        L.append("  " + t("map.more", len(data["cycles"]) - n))
+    for c in data["module_cycles"][:n]:
         L.append(t("map.modcycle") + " " + " ↔ ".join(c))
         if _inside_one(data, c):
             L.append("  " + t("map.modcycle.inside", _inside_one(data, c)))
         members = set(c)
-        for a, b, n in data["module_edges"]:
+        for a, b, cnt in data["module_edges"]:
             if a in members and b in members:
-                L.append("    %s → %s (%d)" % (a, b, n))
+                L.append("    %s → %s (%d)" % (a, b, cnt))
+    if len(data["module_cycles"]) > n:
+        L.append("  " + t("map.more", len(data["module_cycles"]) - n))
     return names("\n".join(L))
 
 
-def modules_view(data: dict, repo: Path) -> str:
-    """Every module and every link between modules."""
+def modules_view(data: dict, repo: Path, limit: int = 40) -> str:
+    """Modules and links between modules, capped for context safety."""
+    n = max(1, min(200, int(limit or 40)))
     L = _header(data, repo)
     outs: Counter = Counter()
     ins: Counter = Counter()
-    for a, b, n in data["module_edges"]:
-        outs[a] += n
-        ins[b] += n
+    for a, b, cnt in data["module_edges"]:
+        outs[a] += cnt
+        ins[b] += cnt
     mods = sorted(data["modules"].items(), key=lambda kv: -kv[1]["lines"])
     L.append(t("map.modules", len(mods), data["depth"]))
     L.append("    " + t("map.cols"))
-    for name, m in mods:
+    for name, m in mods[:n]:
         L.append("    %5d %8s %5d %5d %5d  %s" % (m["files"], _n(m["lines"]), m["tests"], outs[name], ins[name], name))
+    if len(mods) > n:
+        L.append("    " + t("map.more", len(mods) - n))
     L.append(t("map.modlinks", ""))
-    for a, b, n in data["module_edges"]:
-        L.append("    %s → %s (%d)" % (a, b, n))
+    edge_cap = n * 2
+    for a, b, cnt in data["module_edges"][:edge_cap]:
+        L.append("    %s → %s (%d)" % (a, b, cnt))
+    if len(data["module_edges"]) > edge_cap:
+        L.append("    " + t("map.more", len(data["module_edges"]) - edge_cap))
     return names("\n".join(L))
 
 
-def hotspots_view(data: dict, repo: Path) -> str:
+def hotspots_view(data: dict, repo: Path, limit: int = 25) -> str:
+    n = max(1, min(100, int(limit or 25)))
     L = _header(data, repo)
     files = data["files"]
     L.append(t("map.hot.in"))
-    for p, n in sorted(data["incoming"].items(), key=lambda kv: (-kv[1], kv[0]))[:200]:
-        L.append("    %4d  %s" % (n, p))
+    inc = sorted(data["incoming"].items(), key=lambda kv: (-kv[1], kv[0]))
+    for p, cnt in inc[:n]:
+        L.append("    %4d  %s" % (cnt, p))
+    if len(inc) > n:
+        L.append("    " + t("map.more", len(inc) - n))
     L.append(t("map.hot.out"))
-    for p, outs in sorted(data["edges"].items(), key=lambda kv: (-len(kv[1]), kv[0]))[:200]:
+    out_rows = sorted(data["edges"].items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    for p, outs in out_rows[:n]:
         L.append("    %4d  %s" % (len(outs), p))
+    if len(out_rows) > n:
+        L.append("    " + t("map.more", len(out_rows) - n))
     L.append(t("map.hot.big"))
     big = sorted(((p, f["lines"]) for p, f in files.items() if f["lang"] and f["lines"] and not f["skipped"]),
-                 key=lambda kv: (-kv[1], kv[0]))[:200]
-    for p, n in big:
-        L.append("    %6s  %s" % (_n(n), p))
+                 key=lambda kv: (-kv[1], kv[0]))
+    for p, cnt in big[:n]:
+        L.append("    %6s  %s" % (_n(cnt), p))
+    if len(big) > n:
+        L.append("    " + t("map.more", len(big) - n))
     hist = data["history"]
     L.append(t("map.hist", hist["commits"], hist["skipped"]))
-    for p, n in sorted(hist["changes"].items(), key=lambda kv: (-kv[1], kv[0]))[:200]:
-        L.append("    %4d  %s" % (n, p))
+    changes = sorted(hist["changes"].items(), key=lambda kv: (-kv[1], kv[0]))
+    for p, cnt in changes[:n]:
+        L.append("    %4d  %s" % (cnt, p))
+    if len(changes) > n:
+        L.append("    " + t("map.more", len(changes) - n))
     L.append(t("map.together", len(hist["together"])))
-    for a, b, n, ca, cb in hist["together"][:200]:
-        L.append("    %s + %s (%d번, 각각 %d·%d번 바뀜)" % (a, b, n, ca, cb))
+    for a, b, cnt, ca, cb in hist["together"][:n]:
+        L.append("    %s + %s (%d번, 각각 %d·%d번 바뀜)" % (a, b, cnt, ca, cb))
+    if len(hist["together"]) > n:
+        L.append("    " + t("map.more", len(hist["together"]) - n))
     return names("\n".join(L))
 
 
-def view(repo: Path, cfg: dict, what: str = "overview", path: str | None = None, rebuild: bool = False) -> str:
+def view(repo: Path, cfg: dict, what: str = "overview", path: str | None = None, rebuild: bool = False,
+         limit: int | None = None) -> str:
     data = load(repo, cfg, rebuild=rebuild)
     if what == "focus":
         if not path:
             raise Fail(t("map.focus.need"))
         return focus(data, repo, path)
     if what == "cycles":
-        return cycles_view(data, repo)
+        return cycles_view(data, repo, limit if limit is not None else 30)
     if what == "hotspots":
-        return hotspots_view(data, repo)
+        return hotspots_view(data, repo, limit if limit is not None else 25)
     if what in ("module", "modules"):
-        return focus(data, repo, path) if path else modules_view(data, repo)
+        return focus(data, repo, path) if path else modules_view(data, repo, limit if limit is not None else 40)
     return overview(data, repo, cfg)
 
 
@@ -810,6 +836,7 @@ def add_parser(sub) -> None:
     p.add_argument("view", nargs="?", default="overview", help="overview | focus <path> | focus=<path> | module [name] | cycles | hotspots")
     p.add_argument("path", nargs="?", help="focus: a file, a module or a folder")
     p.add_argument("--rebuild", action="store_true", help="ignore the cache")
+    p.add_argument("--limit", type=int, default=None, help="max items per section for hotspots, cycles or modules")
     p.add_argument("--json", action="store_true", help="the whole map as JSON")
     p.add_argument("--repo", default=".")
 
@@ -826,6 +853,6 @@ def run(args) -> int:
         data = load(repo, cfg, rebuild=args.rebuild)
         say(json.dumps(data, ensure_ascii=False, indent=1))
         return 0
-    say(view(repo, cfg, what, path, args.rebuild))
+    say(view(repo, cfg, what, path, args.rebuild, limit=args.limit))
     return 0
 

@@ -1,5 +1,5 @@
 name: dev-kit
-version: "0.4.1"
+version: "0.4.4"
 requires_hermes: ">=1.0.0"
 description: >-
   Non-overlapping mechanical checks and game-dev safety rails for local-LLM coding: commit gate,
@@ -48,10 +48,18 @@ config_schema:
     type: integer
     default: 8000
     description: "Terminal output up to this many characters is never trimmed."
+  output_trim_text_chars:
+    type: integer
+    default: 12000
+    description: "Max characters kept for non-log terminal outputs (code and search results) before head/tail trimming."
   output_trim_lines:
     type: integer
     default: 120
     description: "The most lines that stay of a trimmed build or test log."
+  tool_output_max_chars:
+    type: integer
+    default: 12000
+    description: "Max characters returned by dev-kit tools (repo_map, code_impact, symbol_refs, shared_state) before trimming and saving full output."
   quicklint:
     type: string
     default: "on"

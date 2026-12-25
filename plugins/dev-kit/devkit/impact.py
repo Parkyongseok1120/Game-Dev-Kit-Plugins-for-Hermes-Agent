@@ -269,7 +269,7 @@ def impact(repo: Path, cfg: dict, target: str) -> dict:
 
 
 # ------------------------------------------------------------------ text
-def render(res: dict, limit: int = 60) -> str:
+def render(res: dict, limit: int = 35) -> str:
     L = []
     if res["mode"] == "file":
         L.append(t("impact.head.file", res["file"], len(res["includers"]), len(res["together"]), len(res["tests"])))
@@ -354,7 +354,7 @@ def add_parser(sub) -> None:
     p = sub.add_parser("impact", help="what else to look at when changing a file or symbol, or when removing several files (E)")
     p.add_argument("target", nargs="?", default="", help="a symbol or a tracked file")
     p.add_argument("--remove", nargs="+", default=[], metavar="FILE", help="files, folders or types to remove: who uses them, and in which order they can go")
-    p.add_argument("--limit", type=int, default=60, help="lines of places at most; past that, counts per file")
+    p.add_argument("--limit", type=int, default=35, help="lines of places at most; past that, counts per file")
     p.add_argument("--json", action="store_true")
     p.add_argument("--repo", default=".")
 

@@ -11,6 +11,7 @@
     report                         a report skeleton made from facts
     handoff [show|clear|<note>]    save or view a session handoff note
     crash [path]                   extract Unreal Saved/Logs & Saved/Crashes errors
+    index [assets]                 build or refresh the Unreal asset header index
     config show|set|unset          settings of this repository on this PC
 """
 from __future__ import annotations
@@ -32,7 +33,7 @@ from . import config, msg
 from .util import Fail, capture, say
 
 COMMANDS = ("gate", "anchor", "status", "verify", "repomap", "impact", "refs", "plan", "report", "review", "handoff", "uecrash",
-            "settings")
+            "assetindex", "settings")
 
 
 class _Exit(Exception):

@@ -733,13 +733,14 @@ _UE_WEAK_SIGNAL = re.compile(
 )
 _UE_SIGNAL = re.compile(f"(?:{_UE_CODE_SIGNAL.pattern})|(?:{_UE_WEAK_SIGNAL.pattern})", re.IGNORECASE)
 _PROJECT_CODE_INTENT = re.compile(
-    r"내\s*프로젝트|우리\s*프로젝트|현재\s*프로젝트|활성\s*프로젝트|이\s*프로젝트|"
-    r"프로젝트\s*(?:코드|소스|구조|파일|분석|인덱스|인덱싱|검색|확인|클래스|컴포넌트|설정|플러그인)|"
-    r"(?:소스|코드|헤더|심볼|클래스|함수|컴포넌트|서브시스템|모듈|구현|선언|정의|로직)[^\r\n]{0,24}(?:찾아|검색|(?<![가-힣])봐|살펴봐|읽어|확인|분석|어디|알려|보여)|"
-    r"(?:찾아|검색|(?<![가-힣])봐|살펴봐|읽어|확인|분석|어디)[^\r\n]{0,24}(?:소스|코드|헤더|심볼|클래스|함수|컴포넌트|서브시스템|모듈|구현|선언|정의|로직)|"
+    r"(?:내|우리|현재|활성|이)\s*(?:(?:언리얼|UE\s?[45](?:\.\d+)?|게임)\s*)?프로젝트|"
+    r"프로젝트(?:의|에서|에|내|안의?)?\s*(?:현재\s*|전체\s*|기존\s*)?(?:코드|소스|구조|파일|문제|버그|계획|리팩[터토]링|분석|인덱스|인덱싱|검색|확인|클래스|컴포넌트|설정|플러그인)|"
+    r"(?:소스|코드|헤더|심볼|클래스|함수|컴포넌트|서브시스템|모듈|구현|선언|정의|로직|구조)[^\r\n]{0,28}(?:찾(?:아|고|기|는)|고치|수정|개선|정리|리팩[터토]링|계획|검색|(?<![가-힣])봐|살펴봐|읽어|확인|분석|어디|알려|보여)|"
+    r"(?:찾(?:아|고|기|는)|고치|수정|개선|검색|(?<![가-힣])봐|살펴봐|읽어|확인|분석|어디)[^\r\n]{0,28}(?:소스|코드|헤더|심볼|클래스|함수|컴포넌트|서브시스템|모듈|구현|선언|정의|로직|구조)|"
     r"\.(?:cpp|h|hpp|inl)\b|"
     r"(?:언리얼|프로젝트|RAG)\s*인덱스|인덱스\s*(?:상태|갱신|업데이트|확인|재생성|만들)|인덱싱|"
-    r"\b(?:rag|symbol|lookup|source\s*code|header)\b",
+    r"\b(?:this|current|my|our)\s+(?:unreal\s+|ue\s?[45]?\s+)?project\b|"
+    r"\b(?:rag|symbol|lookup|source\s*code|codebase|header|project\s+structure|refactor\w*)\b",
     re.IGNORECASE,
 )
 _OTHER_LANG_PROMPT = re.compile(
@@ -1220,6 +1221,70 @@ def _engine_dir(association: str) -> Path | None:
     return None
 
 
+def _installed_engines() -> list[tuple[str, Path]]:
+    """Installed Unreal engines with Engine/Source on this PC as [(version, path)], newest first."""
+    found: dict[str, Path] = {}
+    program_data = os.environ.get("PROGRAMDATA") or os.environ.get("ALLUSERSPROFILE")
+    if program_data:
+        dat = Path(program_data) / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat"
+        data = _read_json_cached(dat)
+        for e in (data or {}).get("InstallationList") or []:
+            if not isinstance(e, dict):
+                continue
+            app = str(e.get("AppName") or "")
+            loc = str(e.get("InstallLocation") or "")
+            m = re.fullmatch(r"UE_(\d+\.\d+)", app)
+            if m and loc and (Path(loc) / "Engine" / "Source").is_dir():
+                found.setdefault(m.group(1), Path(loc))
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\EpicGames\Unreal Engine") as root:
+                i = 0
+                while True:
+                    try:
+                        ver = winreg.EnumKey(root, i)
+                        i += 1
+                    except OSError:
+                        break
+                    if not re.fullmatch(r"\d+\.\d+", ver) or ver in found:
+                        continue
+                    try:
+                        with winreg.OpenKey(root, ver) as k:
+                            loc = str(winreg.QueryValueEx(k, "InstalledDirectory")[0])
+                        if loc and (Path(loc) / "Engine" / "Source").is_dir():
+                            found[ver] = Path(loc)
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    def ver_key(v: str) -> tuple[int, int]:
+        parts = v.split(".")
+        return int(parts[0]), int(parts[1])
+
+    return sorted(found.items(), key=lambda kv: ver_key(kv[0]), reverse=True)
+
+
+def _closest_installed_engine(association: str) -> tuple[str, Path] | None:
+    """When the project's exact EngineAssociation is not installed, return the closest installed UE (version, path)."""
+    engines = _installed_engines()
+    if not engines:
+        return None
+    m = re.fullmatch(r"(\d+)\.(\d+)", (association or "").strip())
+    if not m:
+        return engines[0]
+    want = int(m.group(1)) * 100 + int(m.group(2))
+
+    def dist(item: tuple[str, Path]) -> tuple[int, int, int]:
+        maj, minor = (int(x) for x in item[0].split("."))
+        val = maj * 100 + minor
+        # Prefer same major version, smallest distance, newer over older on ties
+        return (0 if maj == int(m.group(1)) else 1, abs(val - want), -val)
+
+    return min(engines, key=dist)
+
+
 def project_facts(project: Path) -> dict:
     folder = project.parent
     try:
@@ -1246,9 +1311,12 @@ def project_facts(project: Path) -> dict:
     enabled = [str(p.get("Name")) for p in data.get("Plugins") or []
                if isinstance(p, dict) and p.get("Enabled") and p.get("Name")]
     engine = _engine_dir(assoc)
+    fallback_engine = None if engine else _closest_installed_engine(assoc)
     return {
         "name": project.stem, "uproject": str(project), "folder": str(folder),
         "engineAssociation": assoc, "engineDir": str(engine) if engine else None,
+        "fallbackEngineVersion": fallback_engine[0] if fallback_engine else None,
+        "fallbackEngineDir": str(fallback_engine[1]) if fallback_engine else None,
         "source": str(source) if source.is_dir() else None, "modules": modules[:10],
         "config": str(folder / "Config") if (folder / "Config").is_dir() else None,
         "projectPlugins": uplugins[:10], "enabledPlugins": enabled[:10],
@@ -1264,6 +1332,11 @@ def _facts_text(project: Path) -> str:
     lines = [f"- .uproject: {f['uproject']} ({engine})"]
     if f["engineDir"]:
         lines.append(f"- 설치된 엔진: {Path(f['engineDir']) / 'Engine' / 'Source'} (엔진 헤더, 읽기만)")
+    elif f.get("fallbackEngineDir"):
+        lines.append(
+            f"- 참고용 설치 엔진: {Path(f['fallbackEngineDir']) / 'Engine' / 'Source'} "
+            f"(UE {f['fallbackEngineVersion']} — 프로젝트의 UE {assoc or '?'} 미설치로 가장 가까운 설치본, 버전 차이를 밝혀 참고)"
+        )
     lines.append(f"- 코드: {f['source']} (모듈: {', '.join(f['modules']) or '?'})" if f["source"] else
                  "- 코드: Source 폴더 없음(블루프린트 전용 프로젝트일 수 있다)")
     if f["config"]:
@@ -1678,13 +1751,22 @@ def _note_finished(job: dict) -> str:
 
 def _note_unsupported(project: Path, info: dict) -> str:
     ver = info.get("projectEngineVersion") or info.get("engineAssociation") or "?"
+    near = _closest_installed_engine(str(ver)) if info.get("reason") == "engine_not_installed" else None
     if info.get("reason") == "engine_not_installed":
         why = (f"이 PC에 UE {ver} 엔진(Engine\\Source가 있는 설치본)이 없어서 이 프로젝트용 언리얼 검색 자료를 만들 수 "
                f"없다(엔진을 설치하면 다음부터 자동으로 만든다)")
     else:
         why = f"이 프로젝트는 언리얼 검색 자료로 다룰 수 없다({info.get('reason') or '?'})"
-    return (f"[unreal-autoindex] '{project.stem}'(UE {ver}): {why}. 언리얼 검색 도구는 이 프로젝트에 쓰지 말고, "
-            f"필요하면 사용자에게 한 줄로 알린 뒤 아래 폴더의 파일을 직접 읽어 답하라:\n{_facts_text(project)}")
+    engine_fallback = ""
+    if near:
+        near_ver, _ = near
+        engine_fallback = (
+            f" 단, 엔진 클래스·함수 확인이 필요하면 설치된 UE {near_ver} 헤더 기준으로 "
+            f"unreal_symbol_lookup(sourceMode=\"engine_local\")을 참고하되 버전 차이(프로젝트 UE {ver} vs 참고 UE {near_ver})를 "
+            f"함께 밝혀라({NO_TOOL})."
+        )
+    return (f"[unreal-autoindex] '{project.stem}'(UE {ver}): {why}. 프로젝트 코드는 아래 폴더의 파일을 직접 읽어 답하라.{engine_fallback}\n"
+            f"{_facts_text(project)}")
 
 
 _WHY = {
