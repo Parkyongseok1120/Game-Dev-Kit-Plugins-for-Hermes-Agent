@@ -2621,6 +2621,19 @@ class TestNamesOfFiles(_Game):
             self.assertRegex(out.splitlines()[0], "에셋 2개|2 assets")
         self.assertRegex(json.loads(self.dk._code_impact({"remove": ["AHero"], "repo": str(self.r)}))["text"], r"지울 타입을 쓰는 에셋 2개[\s\S]*설정·데이터·문서 파일 1개.*DefaultGame\.ini")
 
+    def test_a_file_that_is_no_code_is_looked_for_by_its_name(self):
+        self.write("Config/DefaultGame.ini", "[/Script/Game.Hero]\nSpeed=3\n")
+        self.write("Data/Prices.json", "{}\n")
+        self.write("Source/Game/Shop.cpp", 'const TCHAR* Path = TEXT("Data/Prices.json");\n')
+        self.write("Content/BP_Shop.uasset", _package(["/Script/Engine", "/Game/BP_Hero", "BP_Hero_C"]))
+        self.save("data")
+        for out in self.both(lambda: self.ask("Config/DefaultGame.ini", "Data/Prices.json", "Content/BP_Hero.uasset", "AHero")["text"]):
+            self.assertEqual([self.said(n, out)[1] for n in ("Config/DefaultGame.ini", "Data/Prices.json", "Content/BP_Hero.uasset")], ["unsure", "used", "used"])
+            self.assertIn("Source/Game/Shop.cpp", self.said("Data/Prices.json", out)[0])
+            self.assertIn("Content/BP_Shop.uasset", self.said("Content/BP_Hero.uasset", out)[0])
+        self.assertIn("Shop.cpp:1 [text] Prices", self.ask("Data/Prices.json")["text"])
+        self.assertRegex(self.ask("Config/DefaultGame.ini")["text"], "단정하지 않는다")
+
     def test_code_impact_takes_the_name_of_a_file(self):
         self.headers()
         for out in self.both(lambda: json.loads(self.dk._code_impact({"target": "Tags", "repo": str(self.r)}))["text"]):
