@@ -770,9 +770,9 @@ M = {
                             "(2) Every use of several names at once, in code, tests and assets (the evidence for \"unused\" and \"duplicate\"; much faster than a script of your own over the assets): %s. "
                             "(3) What changing one name touches: %s. These tools only say where to look. Open every file you are going to call a problem and check its code before you write about it. If a tool is not there in this conversation, search as usual."),
     "refs.hint.plan": ("[dev-kit] 계획에는 문제마다 고친 뒤 그 피해가 사라졌는지 확인하는 방법을 적는다(로그만 늘리면 피해는 남는다). \"검색해서 0건이면 진행\" 같은 단계를 넣으면, "
-                       "있는 게 확실한 이름 하나로 그 검색이 되는지 먼저 보게 한다.",
+                       "있는 게 확실한 이름 하나로 그 검색이 되는지 먼저 보게 한다. 엔진이나 라이브러리 함수의 동작이 근거인 버그는 설치된 소스에서 그 함수를 열어 확인하고, 그 파일의 절대 경로와 줄을 함께 적는다. 확인하지 못했으면 그렇게 적는다.",
                        "[dev-kit] For every problem in the plan, say how to see that its harm is gone after the fix (more logging alone leaves the harm). A step like \"search, and go on when there are 0 hits\" "
-                       "must first show that the same search finds a name that is surely there."),
+                       "must first show that the same search finds a name that is surely there. When a bug rests on how an engine or library function behaves, open that function in the installed source and give the absolute path and line with it. If you could not check it, say so."),
     "refs.hint.remove": ("[dev-kit] 코드를 지우기 전에 쓰는 곳을 확인한다. 여러 이름을 한 번에, 코드·테스트·에셋까지: %s. 폴더째 지울 때는 그 안의 정의를 밖에서 쓰는 곳: %s. "
                          "에셋이 쓰는 타입을 지우면 빌드는 통과해도 에셋이 깨진다. 지울 것이 정해지면 계획을 쓰기 전에 모두 한 번에 넘겨 목록 밖에서 쓰는 곳과 지우는 순서를 받는다: %s.",
                          "[dev-kit] Before removing code, check what uses it. Several names at once, in code, tests and assets: %s. For a whole folder, what outside uses the definitions inside: %s. "

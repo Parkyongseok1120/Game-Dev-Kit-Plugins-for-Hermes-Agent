@@ -2397,6 +2397,20 @@ class TestPlansAgainstTheRecord(_Game):
             cite.cites(text)
         self.assertLess(time.monotonic() - t0, 3)
 
+    def test_a_bug_that_rests_on_the_engine_is_checked_in_its_source(self):
+        for text, say in zip(self.both(lambda: (self.dk.on_pre_llm_call(session_id="e" + self.ctx.cfg["lang"], turn_id="e", user_message=self.ASK) or {}).get("context") or ""),
+                             ("설치된 소스에서 그 함수를 열어", "open that function in the installed source")):
+            self.assertIn(say, text)
+        for name, say in (("SKILL.md", "설치된 소스에서 그 함수를 열어"), ("SKILL.en.md", "open that function in the installed source")):
+            self.assertIn(say, (PLUGINS.parent / "skills" / "dev-plan" / name).read_text(encoding="utf-8"))
+        engine = self.box / "Epic Games" / "UE_5.8" / "Engine" / "Source" / "Runtime" / "AssetManager.cpp"      # and such a quote is accepted
+        engine.parent.mkdir(parents=True)
+        engine.write_text("// engine\nUAssetManager* UAssetManager::GetIfValid()\n{\n    return nullptr;\n}\n", encoding="utf-8")
+        for path in (str(engine), engine.as_posix()):
+            self.assertNotIn("인용", self.told(facts="- 없으면 null이다: `%s:2 >> UAssetManager* UAssetManager::GetIfValid()`" % path)["problems"])
+            self.assertIn("인용", self.told(facts="- 없으면 null이다: `%s:2 >> UAssetManager* UAssetManager::GetIfGone()`" % path)["problems"])
+        self.assertNotIn("AssetManager", self.answer("eng", "- 버그: `UAssetManager::GetIfValid`는 null을 돌려준다 (%s:4)." % engine.as_posix()))
+
     def test_several_names_in_one_call_leave_a_record_each(self):
         self.dk._symbol_refs({"targets": ["AHero", "ALamp"], "repo": str(self.r)}, session_id="m")
         refs, repo = self.dk._m("refs"), self.dk._repo_of(str(self.r))

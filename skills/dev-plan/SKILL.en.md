@@ -38,6 +38,7 @@ python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan new <task ID or title>
 3. For every function, type or variable to change, call `code_impact` with `target=<name>`. It gives definitions, uses and public surface (replication, RPC, serialization, exports) as `file:line`.
 4. Open the file itself for every line you will use in the plan. After the conversation was summarized or compacted, do not use names, values or line numbers from memory; read them again.
 5. When you build on claims from a review or an older plan, check those lines in the original again too. If one is wrong, tell the user instead of quietly leaving it out.
+6. When a problem rests on how an engine or library function behaves, open that function in the installed source and write it in section 2 as `<absolute path>:line >> text`. If there is no source, or you could not check it, say so in section 8.
 
 ## Step 3. Fill in the form
 
