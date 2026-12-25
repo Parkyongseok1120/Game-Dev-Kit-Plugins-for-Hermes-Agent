@@ -2123,6 +2123,23 @@ class TestPlansAgainstTheRecord(_Game):
             self.turn("p%d" % i)
             self.assertNotIn("BP_Hero", self.answer("p%d" % i, "## 계획\n" + claim), claim)
 
+    def test_only_what_a_removal_takes_away_is_removed(self):
+        """The thing right before "remove" goes, not every name of the sentence, and in English not what follows "from" or "on"."""
+        for i, claim in enumerate(("- `ALamp`에서 `AHero` 관련 헤더 및 변수 제거.", "- `AHero` 클래스 내의 모든 UI 의존성 제거 및 이벤트 구현.", "- `AHero` 클래스 안의 위젯 생성 로직을 삭제한다.",
+                                   "- `AHero`를 이벤트 호출로 변경하여 화면 의존성 제거.", "- `AHero()`에서 위젯 조작 로직을 제거하고 이벤트로 대체한다.", "- `AHero`를 참조하는 로직을 제거한다.", "- `AHero` 전용 위젯 생성 단계를 없앤다.",
+                                   "- 제거: `AHero` 관련 위젯 생성 단계", "- Remove the widget logic from the `AHero` class.", "- Remove the hard dependency on `AHero`.", "- Remove the code that uses `AHero`.", "- Remove the lines that reference `AHero`.",
+                                   "- Delete the widget handling inside the AHero class.", "- `AHero`: the widget dependency is removed.",
+                                   "### S1. 영웅\n- 파일: `Source/Game/Hero.h`, `Source/Game/Hero.cpp`\n- 바꾸는 것: 클래스 내의 위젯 조작 로직을 제거한다",
+                                   "### S1. Hero\n- Files: `Source/Game/Hero.h`, `Source/Game/Hero.cpp`\n- Change: remove the widget logic in both files")):
+            self.turn("o%d" % i)
+            with self.subTest(claim): self.assertNotIn("BP_Hero", self.answer("o%d" % i, "## 계획\n" + claim))
+        for i, claim in enumerate(("- `AHero`를 완전히 제거한다.", "- `AHero` 클래스를 통째로 삭제한다.", "- `AHero` 등 6개 클래스를 삭제한다.", "- `AHero`(중복)와 `UOther`를 지운다.", "- `AHero`는 쓰는 곳이 없어 제거한다.",
+                                   "- `AHero` — 코드 기준 삭제 가능해 보임", "| `AHero` | 중복된 구현 | 삭제 |", "- 삭제 대상: `UOther`, `AHero` (중복)", "- 먼저 `UOther`를 옮기고 `AHero` 컴포넌트와 `ULast`를 함께 삭제한다.",
+                                   "- Remove the unused `AHero` class from the module.", "- `AHero` is removed.", "- Get rid of `AHero`.", "- The `AHero` class will be deleted.", "- Delete `UOther`, `ULast` and `AHero`.",
+                                   "### S1\n- 파일: `Source/Game/Hero.h`, `Source/Game/Hero.cpp`\n- 바꾸는 것: 파일 삭제.", "### S1\n- Files: `Source/Game/Hero.h`, `Source/Game/Hero.cpp`\n- Change: delete both files from the module")):
+            self.turn("g%d" % i)
+            with self.subTest(claim): self.assertIn("BP_Hero.uasset", self.answer("g%d" % i, "## 계획\n" + claim))
+
     def test_names_that_only_stand_near_a_claim_are_not_claimed(self):
         table = ("  레이어              대표 클래스                역할\n  Game 모듈           ALamp, AHero\n                                       라이브에서 실제로 사용됨 (유지)\n"
                  "  Game 모듈           %s 등 6개\n                                       라이브에서 호출 0건인데 자동 생성됨\n")

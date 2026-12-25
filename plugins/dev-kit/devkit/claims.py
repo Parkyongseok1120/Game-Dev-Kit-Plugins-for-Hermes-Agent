@@ -62,8 +62,8 @@ _QUOTED = re.compile(r"`([^`\n]*)`")                    # `A -> B`, `grep A Cont
 _IF = re.compile(r"\w{0,12}(?:하면|되면|고치면|바꾸면|지우면|옮기면|없애면)|\b(?:if|when|once|unless)\b[^,.]*", re.I)
 _SCOPE = re.compile(r"(?:에서|에는|내부|안에|안의|외부|바깥|밖)|\bC\+\+|Source|소스|코드(?:에|상|만)|말고|외에|\b(?:in|inside|within|outside|besides|except|from)\b", re.I)
 # the place of a use, not the thing that is not used: "FooB에서", "in FooB"
-_PLACE_AFTER = re.compile(r"[`'\")\]]*\s?(?:에서|에는|에게|의|와|과|로|으로|처럼|보다|대신|쪽|안(?=에|의|\s)|내부|속(?=에|의|\s))(?![A-Za-z])")
-_PLACE_BEFORE = re.compile(r"(?<!references )(?<!reference )(?<!callers )(?<!calls )(?<!uses )(?<!users )(?<!consumers )(?<!usages )\b(?:in|inside|within|by|from|of|with|into|to|vs\.?|like|than)\s+[`'\"(]*$", re.I)
+_PLACE_AFTER = re.compile(r"(?:\(\))?[`'\")\]]*\s?(?:에서|에는|에게|의|와|과|로|으로|처럼|보다|대신|쪽|안(?=에|의|\s)|내부|속(?=에|의|\s))(?![A-Za-z])")
+_PLACE_BEFORE = re.compile(r"(?<!rid )(?<!references )(?<!reference )(?<!callers )(?<!calls )(?<!uses )(?<!users )(?<!consumers )(?<!usages )\b(?:in|inside|within|by|from|of|with|into|to|vs\.?|like|than)\s+[`'\"(]*$", re.I)
 
 HEAD = re.compile(r"^\s*(?:#{1,6}\s|\[[^\]\n]{1,40}\]\s*\S|\*\*[^*\n]+\*\*\s*:?\s*$)")
 BULLET = re.compile(r"^\s*(?:[-*•▪]|\d{1,2}[.)])\s+")
@@ -215,6 +215,39 @@ def _without_parts(sentence: str) -> str:
     return _PART_AFTER.sub(" ", _PART_BEFORE.sub(" ", out))
 
 
+# What stands between a name and "remove" when the name itself goes: other names, what kind of thing it is, how many, how.
+# Any other word there is what really goes: "`AHero` 관련 헤더 및 변수 제거", "`AHero` 클래스 내의 UI 의존성 제거".
+_KIND = r"(?:클래스|타입|구조체|컴포넌트|서브시스템|시스템|액터|위젯|함수|메서드|파일|헤더|소스|모듈|폴더|플러그인|에셋|코드|구현|사본|복사본|중복본?|구버전|계열)"
+_HOW = (r"(?:등|외|및|또는|그리고|각각|각|둘|셋|다|모두|전부|전체|나머지|완전히|통째로|함께|같이|먼저|우선|바로|즉시|아예|한꺼번에|한번에|일괄|단계적으로|안전하게|추가로|실제로|최종|이제|나중에|마지막에|직접|물리적으로|"
+        r"미사용|죽은|고아|불필요한|중복된|기존|기준|\d+\s?(?:개|종|곳|건)?|[두세네]\s?개?)")
+_DIRECT = re.compile(r"(?:(?:" + _KIND + "|" + _HOW + r")?(?:을|를|은|는|이|가|도|만|와|과|까지|들|들을|들은|들도)?)")
+_BREAK = re.compile(r"[|→:;—–=]|\s-\s|(?:없어|않아|아니라|이라|라서|므로|때문에|으니|니까?|어서|아서|해서|하여|[가-힣]고|뒤|후|지만|[가-힣]면)(?=[,\s])")
+_INDIRECT = re.compile(r"\b(?:in|on|of|to|from|for|with|that|which|where|inside|within|using|uses|by|via|between|into|about|related|around)\b|" + _PART, re.I)
+_AROUND = re.compile(r"[`'\")\]*]*\s?(?:" + _KIND + r"\s?)?(?:관련|내(?=의|에|부|\s)|안(?=의|에|\s)|전용|용\s|기반|의\s|에\s?(?:대한|의존|연결|걸린|딸린)|[을를]\s?(?:쓰는|사용하는|참조하는|호출하는|부르는|가리키는|포함하는|다루는))")
+
+
+def _goes(sentence: str, name: str) -> bool:
+    """The name is what a removal takes away, not only a word of its description."""
+    at = [m.end() for m in re.finditer(r"(?<![\w:])" + re.escape(name) + r"(?!\w)", sentence)][:6]
+    for end in at:
+        verb = _REMOVE.search(sentence, end, end + 400)
+        gap = sentence[end:verb.start()] if verb else ""
+        if verb and re.search("[가-힣]", verb.group(0)):
+            gap = _BREAK.split(re.sub(r"\([^()]{0,300}\)", " ", gap))[-1]
+            words = [w for w in re.split(r"[\s,·/+&`'\"()\[\]*]+", gap) if w and not re.match(r"[A-Za-z_]", w)]
+            if all(_DIRECT.fullmatch(w) for w in words):
+                return True
+        elif verb and not _INDIRECT.search(gap):
+            return True
+        elif not verb:                                 # the verb came first: "to be removed: A, B", "remove A"
+            first = [m for m in _REMOVE.finditer(sentence, max(0, end - 400), end)][-1:]
+            before = sentence[first[0].end():end - len(name)] if first else ""
+            if not _AROUND.match(sentence, end) and not (first and first[0].group(0).isascii() and re.search(
+                    r"\b(?<!rid )(?:in|on|of|to|from|for|with|that|which|where|inside|within|by|via|between|into|about|around|us(?:es?|ing)|call(?:s|ing)?|read(?:s|ing)?|referenc(?:es?|ing))\b", before, re.I)):
+                return True
+    return not at
+
+
 def unused_claim(sentence: str) -> bool:
     sentence = _OPEN.sub(" ", sentence)
     return any(_USE.search(m.group(0)) for m in NEGATIVE.finditer(sentence if _NOBODY.search(sentence) else _ACTIVE.sub(" ", sentence)))
@@ -227,7 +260,8 @@ def claimed(text: str) -> dict:
     stays = {n for s, _ in rows if _STAYS.search(s) for n in _targets(s, lambda c: bool(_STAYS.search(c)))}
     for s, heading in rows:
         unused = _targets(_without_place(s), unused_claim) if unused_claim(s) else []
-        remove = _targets(_without_parts(s), _removes) if _REMOVE.search(s) else []
+        rest = _without_parts(s) if _REMOVE.search(s) else ""
+        remove = [n for n in _targets(rest, _removes)[:4 * MAX_NAMES] if _goes(rest, n)] if rest else []
         if heading != s and len(heading) <= 50 and not _subjects(heading) and not _NOT.search(heading) and not _NOT.search(s):      # "## Classes to remove" over "- `AHero`: ..."
             first = _subjects(_without_parts(s))[:1]
             if first and s.lstrip("`'\"*([").startswith(first[0]):
@@ -287,7 +321,7 @@ def file_lists(text: str) -> list:
         if _NONE.match(does) or _EVIDENCE.search(heading) and not _changes(heading):
             continue
         acts = [x for x in (does, heading) if x and _changes(x)]
-        gone = bool(acts) and _removes(acts[0]) and bool(_WHOLE.search(acts[0])) and not re.search(_PART, acts[0], re.I)
+        gone = bool(acts) and _removes(acts[0]) and any(_goes(acts[0], w) for w in dict.fromkeys(_WHOLE.findall(acts[0]))) and not re.search(_PART, acts[0], re.I)
         out.append((files, bool(acts), gone))
     return out
 
