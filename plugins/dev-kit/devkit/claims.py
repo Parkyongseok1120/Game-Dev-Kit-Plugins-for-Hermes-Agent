@@ -544,7 +544,10 @@ def note(text: str, repo: Path, cfg: dict, opened: Opened | None, whole: bool, s
             parts.append(t("claims.unopened", len(rows), _some(rows)))
         top = biggest(repo, listed) if whole else []
         rest = [f for f in top if not opened.has(repo, f)]
-        if len(rest) * 2 > len(top):
+        code = [f for f in listed if repomap.language(f) and not f.lower().endswith((".ini", ".json", ".md"))] if whole and len(rest) == len(top) else []
+        if code and not any(opened.has(repo, f) for f in code):
+            parts.append(t("claims.noneopened", len(code)))
+        elif len(rest) * 2 > len(top):
             parts.append(t("claims.biggest", len(top), len(rest), _some(rest)))
     facts = asset_facts(repo, text, until - 0.4)
     if facts:

@@ -101,6 +101,12 @@ def _word_in(code: str, word: str) -> bool:
     return bool(re.search(r"(?<![\w$])%s(?![\w$])" % re.escape(word), code))
 
 
+def module_instead(name: str) -> Fail:
+    """A module or folder was given where a file or a symbol is needed: the call that takes one."""
+    from .refs import call_text
+    return Fail(t("impact.notfile", name, call_text(("repo_map", {"focus": name})), name))
+
+
 def words_of(cfg: dict, files: list, symbol: str) -> list:
     """The word to search for a symbol, and the names the engine derives from it."""
     word = re.split(r"::|\.", symbol)[-1]
@@ -217,7 +223,7 @@ def impact(repo: Path, cfg: dict, target: str) -> dict:
         if kind == "file":
             return dict(file_impact(repo, cfg, data, key), mode="file", rev=data["rev"])
         if kind is not None:
-            raise Fail(t("impact.notfile", target))
+            raise module_instead(target)
     return dict(symbol_impact(repo, cfg, data, target), mode="symbol", rev=data["rev"])
 
 

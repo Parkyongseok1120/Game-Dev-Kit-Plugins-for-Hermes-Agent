@@ -156,6 +156,8 @@ M = {
     "map.cycles": ("[순환] 파일 순환 %d개, 모듈 순환 %d개", "[Cycles] %d among files, %d among modules"),
     "map.cycle.n": ("- 순환 %d (파일 %d개):", "- Cycle %d (%d files):"),
     "map.modcycle": ("모듈 순환:", "module cycle:"),
+    "map.modcycle.inside": ("모두 빌드 모듈 %s 하나 안의 폴더 사이 순환이다. 빌드 모듈끼리의 순환이 아니라서 이것 때문에 빌드가 실패하지는 않는다.",
+                            "All of these are folders inside the one build module %s. It is not a cycle between build modules, so it does not make the build fail."),
     "map.hubs": ("[허브] 여러 파일이 include·import하는 파일", "[Hubs] files many others include or import"),
     "map.hist": ("[이력] 최근 커밋 %d개에서 자주 바뀐 파일 (파일 50개 이상을 건드린 커밋 %d개는 뺌)",
                  "[History] often changed files in the last %d commits (%d commits touching 50 files or more left out)"),
@@ -391,7 +393,8 @@ M = {
                       "Log: %s (the working folder is untouched; the temporary worktree is removed)"),
     # ---- impact
     "impact.badsym": ("심볼 이름이 아니다: %s", "Not a symbol name: %s"),
-    "impact.notfile": ("%s는 파일이 아니라 모듈이나 폴더다. map focus로 본다.", "%s is a module or folder, not a file: use map focus."),
+    "impact.notfile": ("파일이나 심볼이 아니라 모듈이나 폴더다: %s. 이 호출로 본다: %s (명령줄에서는 map focus %s)",
+                       "A module or folder, not a file or a symbol: %s. Use this call: %s (on the command line: map focus %s)"),
     "impact.head.sym": ("[dev-kit impact] %s: 정의 %d곳, 코드에서 쓰는 곳 %d곳 (파일 %d개), 테스트에서 %d곳. 주석·문자열 안의 %d곳은 뺐다.",
                         "[dev-kit impact] %s: %d definitions, %d uses in code (%d files), %d in tests. %d hits in comments or strings left out."),
     "impact.head.file": ("[dev-kit impact] %s: 이 파일을 include·import하는 곳 %d곳, 같이 바뀌던 파일 %d개, 관련 테스트 %d개.",
@@ -628,6 +631,8 @@ M = {
                     "**[dev-kit plan facts]** The answer next to the files and to the tool calls of this conversation."),
     "claims.unopened": ("고치거나 지우겠다고 한 파일 중 이 대화에서 열어 보지 않은 것 %d개: %s",
                         "Files to be changed or removed that were not opened in this conversation, %d: %s"),
+    "claims.noneopened": ("이 대화에서 소스 파일을 하나도 열지 않았다(소스 파일 %d개). 코드의 동작을 말한 부분은 파일을 열어 확인해야 한다.",
+                         "No source file was opened in this conversation (the project has %d). What the answer says about how the code works still has to be checked in the files."),
     "claims.biggest": ("가장 큰 소스 파일 %d개 중 %d개는 이 대화에서 열어 보지 않았다: %s", "Of the %d largest source files %d were never opened in this conversation: %s"),
     "claims.assets": ("안 쓰인다고 했거나 지우겠다고 한 타입 %d개 중 %d개를 에셋이 쓴다: %s. 지우면 빌드는 통과해도 이 에셋이 깨진다.",
                       "Of %d types called unused or to be removed, assets use %d: %s. Removing them breaks these assets even when the build passes."),
@@ -724,10 +729,10 @@ M = {
     "refs.hint.folder": ("폴더/경로", "path/to/folder"),
     "refs.hint.structure": ("[dev-kit] 구조를 볼 때는 파일을 하나씩 훑기 전에 이 도구들을 쓴다. (1) 전체 구조(모듈, 의존, 순환, 허브, 함께 바뀌는 파일, 테스트, 빌드 명령): %s. "
                             "(2) 여러 이름을 쓰는 곳을 한 번에, 코드·테스트·에셋까지(\"안 쓴다\", \"중복이다\"의 근거. 에셋을 직접 만든 스크립트로 훑는 것보다 훨씬 빠르다): %s. "
-                            "(3) 바꿀 이름 하나의 영향 범위: %s. 이 대화에 없는 도구라는 오류가 나오면 평소처럼 검색한다.",
+                            "(3) 바꿀 이름 하나의 영향 범위: %s. 이 도구들은 어디를 볼지만 알려 준다. 문제로 적을 파일은 직접 열어 그 코드를 확인한 뒤에 쓴다. 이 대화에 없는 도구라는 오류가 나오면 평소처럼 검색한다.",
                             "[dev-kit] Before reading files one by one, use these tools. (1) The whole structure (modules, dependencies, cycles, hubs, files that change together, tests, build commands): %s. "
                             "(2) Every use of several names at once, in code, tests and assets (the evidence for \"unused\" and \"duplicate\"; much faster than a script of your own over the assets): %s. "
-                            "(3) What changing one name touches: %s. If a tool is not there in this conversation, search as usual."),
+                            "(3) What changing one name touches: %s. These tools only say where to look. Open every file you are going to call a problem and check its code before you write about it. If a tool is not there in this conversation, search as usual."),
     "refs.hint.plan": ("[dev-kit] 계획에는 문제마다 고친 뒤 그 피해가 사라졌는지 확인하는 방법을 적는다(로그만 늘리면 피해는 남는다). \"검색해서 0건이면 진행\" 같은 단계를 넣으면, "
                        "있는 게 확실한 이름 하나로 그 검색이 되는지 먼저 보게 한다.",
                        "[dev-kit] For every problem in the plan, say how to see that its harm is gone after the fix (more logging alone leaves the harm). A step like \"search, and go on when there are 0 hits\" "

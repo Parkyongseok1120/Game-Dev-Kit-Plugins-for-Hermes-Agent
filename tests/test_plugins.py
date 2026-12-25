@@ -1757,6 +1757,38 @@ class TestHintsForPlansAndCleanups(_Game):
                 self.assertRegex(text, r'tool_call \{"calls": \[\{"name": "(?:repo_map|symbol_refs)"', message)
         self.assertIn('"targets": ["AHero", "FItemRow"]', self.hint("AHero와 FItemRow를 삭제하고 싶어", "b"))
 
+    def test_the_tools_do_not_replace_reading_the_code(self):
+        for text, say in zip(self.both(lambda: self.hint("이 프로젝트의 구조적인 문제점을 찾아서 개선 계획을 세워줘", "r" + self.ctx.cfg["lang"])), ("직접 열어", "Open every file")):
+            self.assertIn(say, text)
+
+    def test_folders_of_one_build_module_are_not_a_build_cycle(self):
+        self.write("Source/Game/A/One.h", '#include "../B/Two.h"\n')
+        self.write("Source/Game/B/Two.h", "class T;\n")
+        self.write("Source/Game/B/Three.h", '#include "../A/Four.h"\n')
+        self.write("Source/Game/A/Four.h", "class F;\n")
+        self.save("two folders that use each other")
+        for view in ({}, {"view": "cycles"}):
+            for text, say in zip(self.both(lambda: json.loads(self.dk._repo_map(dict(view, repo=str(self.r))))["text"]), ("빌드 모듈 Game 하나", "one build module Game")):
+                self.assertIn("Game/A ↔ Game/B", text)
+                self.assertIn(say, text)
+        self.write("Source/Core/Core.Build.cs", "public class Core : ModuleRules {}\n")      # a real cycle of build modules
+        self.write("Source/Core/C/Five.h", '#include "../../Game/A/One.h"\n')
+        self.write("Source/Game/A/Four.h", '#include "../../Core/C/Five.h"\n')
+        self.save("and another module in the ring")
+        for text in self.both(lambda: json.loads(self.dk._repo_map({"repo": str(self.r)}))["text"]):
+            self.assertIn("Core/C", text)
+            self.assertNotRegex(text, "빌드 모듈 Game 하나|one build module")
+
+    def test_a_folder_name_from_the_map_gets_the_call_that_takes_it(self):
+        self.write("Source/Game/Public/Items/Sword.h", "class ASword;\n")
+        self.save("a folder")
+        for text in self.both(lambda: self.dk._code_impact({"target": "Game/Items", "repo": str(self.r)}) + self.dk._symbol_refs({"targets": ["Game/Items", "AHero"], "repo": str(self.r)})):
+            self.assertEqual(text.replace("\\", "").count('"name": "repo_map", "arguments": {"focus": "Game/Items"}'), 2, text)
+            self.assertIn("AHero", text)
+        shown = json.loads(self.dk._repo_map({"focus": "Game/Items", "repo": str(self.r)}))
+        self.assertTrue(shown["ok"])                                 # and that call works
+        self.assertIn("] Game/Items: ", shown["text"])
+
     def test_other_requests_stay_quiet_and_nothing_is_said_twice(self):
         for i, message in enumerate(("안녕", "여행 계획 세워줘", "이 함수에 주석 달아줘", "Hero.cpp 빌드 오류 고쳐줘", "plan a birthday party", "write a haiku about structure",
                                      "이 파일에서 마지막 줄 지워줘", "로그 파일 지워줘")):
@@ -2075,6 +2107,7 @@ class TestPlansAgainstTheRecord(_Game):
         for i, plan in enumerate(("### S1. 검색 먼저 (파일 변경 없음)\n- 파일: %s\n- 바꾸는 것: 없음. 파일을 읽기만 하고, 삭제 대상이 에셋에 나오면 멈춘다.\n- 확인: 검색" % both,
                                   "### S9. 램프 제거\n- 파일: %s\n- 바꾸는 것: 없음" % both, "### 램프 수정\n- 근거 파일: %s\n- 작업: 램프를 고친다" % both, "### 읽은 파일\n- %s\n" % both)):
             self.turn("q%d" % i)
+            self.use("q%d" % i, "read_file", path=str(self.r / "Source/Game/Lamp.cpp"))
             self.assertEqual(self.answer("q%d" % i, "## 단계\n" + plan), "", plan)
 
     def test_a_function_called_unused_that_code_calls_is_named(self):
@@ -2130,6 +2163,28 @@ class TestPlansAgainstTheRecord(_Game):
             self.assertIn("Part38.cpp", text)
             self.assertNotIn("Part39.cpp", text)
             self.assertNotIn("Big.cpp", text)
+
+    def test_an_answer_about_the_structure_without_any_code_read_says_so(self):
+        for i in range(12):
+            self.write("Source/Game/Part%02d.cpp" % i, "// %d\n" % i + "int x;\n" * (50 + i))
+        self.save("parts")
+        plan = "## 문제\n- 모듈 경계가 흐리다."
+
+        def ask(sid, *calls):
+            self.turn(sid)
+            for tool, args in calls:
+                self.use(sid, tool, **args)
+            return self.answer(sid, plan)
+
+        say = {"ko": "하나도 열지 않았다", "en": "No source file was opened"}
+        for lang in say:
+            self.ctx.cfg = {"lang": lang}
+            looked = (("repo_map", {}), ("search_files", {"pattern": "Tick", "path": str(self.r)}), ("read_file", {"path": str(self.r / "README.md")}))
+            text = ask("n1" + lang, *looked)
+            self.assertIn(say[lang], text)
+            self.assertNotIn("Part11.cpp", text)                     # one line about it, not two
+            self.assertNotIn(say[lang], ask("n2" + lang, *looked, ("read_file", {"path": str(self.r / "Source/Game/Part01.cpp")})))
+            self.assertNotIn(say[lang], ask("n3" + lang, ("delegate_task", {"goal": "read the code"})))
 
     def test_ordinary_answers_get_nothing(self):
         claim = "- `AHero`는 참조 0건입니다.\n- `Source/Game/Hero.cpp`를 수정한다."

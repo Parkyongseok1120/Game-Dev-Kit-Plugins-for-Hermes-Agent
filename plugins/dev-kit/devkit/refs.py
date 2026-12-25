@@ -311,11 +311,19 @@ def _as_path(repo: Path, target: str) -> str | None:
     return None
 
 
+def _not_a_module(data: dict, target: str) -> None:
+    """"Game/Items" is what the map calls a folder: no path and no symbol. Say which call takes it."""
+    if "/" in target and target.strip("/") in data["modules"]:
+        raise impact.module_instead(target.strip("/"))
+
+
 def refs(repo: Path, cfg: dict, target: str, assets: bool = True, full: bool = False) -> dict:
     target = target.strip()
     path = _as_path(repo, target)
     if path is not None:
         return path_refs(repo, cfg, path, assets, full)
+    if "/" in target:
+        _not_a_module(repomap.load(repo, cfg), target)
     return symbol_refs(repo, cfg, target, assets, full)
 
 
@@ -358,6 +366,7 @@ def many(repo: Path, cfg: dict, targets: list, assets: bool = True, full: bool =
             if prof_files is None:
                 data = repomap.load(repo, cfg)
                 prof_files = list(data["files"])
+            _not_a_module(data, target)
             words[target] = impact.words_of(cfg, prof_files, target)
             symbols.append(target)
         except Fail as exc:

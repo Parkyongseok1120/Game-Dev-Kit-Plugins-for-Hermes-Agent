@@ -558,6 +558,8 @@ def overview(data: dict, repo: Path, cfg: dict) -> str:
         L.append("    " + " ↔ ".join(c[:6]) + (" ..." if len(c) > 6 else ""))
     for c in data["module_cycles"][:3]:
         L.append("    " + t("map.modcycle") + " " + " ↔ ".join(c[:6]))
+        if _inside_one(data, c):
+            L.append("      " + t("map.modcycle.inside", _inside_one(data, c)))
     hubs = sorted(data["incoming"].items(), key=lambda kv: (-kv[1], kv[0]))[:10]
     if hubs:
         L.append(t("map.hubs"))
@@ -688,6 +690,13 @@ def focus(data: dict, repo: Path, target: str) -> str:
     return names("\n".join(L))
 
 
+def _inside_one(data: dict, cycle: list) -> str | None:
+    """The build module (Unreal *.Build.cs, Unity *.asmdef) that holds every folder of a cycle, else None."""
+    units = {os.path.basename(os.path.dirname(f)) for f in data["files"] if f.endswith((".Build.cs", ".asmdef"))}
+    tops = {name.split("/")[0] for name in cycle}
+    return tops.pop() if len(tops) == 1 and tops <= units else None
+
+
 def cycles_view(data: dict, repo: Path) -> str:
     L = _header(data, repo)
     L.append(t("map.cycles", len(data["cycles"]), len(data["module_cycles"])))
@@ -700,6 +709,8 @@ def cycles_view(data: dict, repo: Path) -> str:
                     L.append("    %s:%d → %s" % (p, no, dep))
     for c in data["module_cycles"]:
         L.append(t("map.modcycle") + " " + " ↔ ".join(c))
+        if _inside_one(data, c):
+            L.append("  " + t("map.modcycle.inside", _inside_one(data, c)))
         members = set(c)
         for a, b, n in data["module_edges"]:
             if a in members and b in members:
