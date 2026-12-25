@@ -46,9 +46,9 @@ _NOT = re.compile(r"않|안\s*됩|안\s*된|말고|말\s*것|금지|없이|유�
 # said of a removal: what is taken off the list, or only searched for
 _KEPT = re.compile(r"빼고|뺀다|뺍니다|뺐|빠진|빠졌|(?:없|있)는지|(?:대상|후보|목록)\S*\s*(?:이름|검색|확인)|(?:삭제|제거)(?:보다|\s*전)")
 # a part of the code around a type, not the type: "the `AHero` include", "3 references to `AHero`"
-_PART = (r"(?:줄|행|라인|참조|호출|사용처|include|인클루드|포함문|의존성?|리다이렉트|리디렉션|항목|등록|바인딩|구독|캐스트|형변환|전방\s*선언|멤버|필드|변수|주석|로그|인자|매개변수|파라미터|"
+_PART = (r"(?:줄|행|라인|참조|호출|사용처|include|인클루드|포함문|의존성?|리다이렉트|리디렉션|항목|등록|바인딩|구독|캐스트|형변환|전방\s*선언|멤버|필드|변수|주석|로그|인자|매개변수|파라미터|조건문?|검사|체크|가드|분기|"
          r"(?:lines?|references?|calls?|uses?|usages?|includes?|imports?|dependenc(?:y|ies)|redirects?|entr(?:y|ies)|registrations?|bindings?|casts?|forward\s+declarations?|"
-         r"members?|fields?|variables?|comments?|logs?|arguments?|param(?:eter)?s?)\b)")
+         r"members?|fields?|variables?|comments?|logs?|arguments?|param(?:eter)?s?|conditions?|checks?|guards?|branch(?:es)?)\b)")
 _PART_LIST = re.compile(_PART + r"\s{0,2}(?:\d{1,4}\s?(?:개|곳|줄|건)\s{0,2})?\([^()\n]{0,600}\)", re.I)
 _PART_AFTER = re.compile(r"(?:(?<=[^\w])|^)[`'\"(]{0,3}[A-Za-z_][\w:]{2,80}[`'\")\]]*\s{1,2}(?:\d{1,4}\s?(?:개|곳|줄|건)\S?\s{1,2})?(?=" + _PART + ")", re.I)
 _PART_BEFORE = re.compile(_PART + r"\s{1,2}(?:to|of|for)\s{1,2}(?:the\s)?[`'\"]*[A-Za-z_][\w:]{2,80}[`'\"]*", re.I)
@@ -56,12 +56,13 @@ _QUOTED = re.compile(r"`([^`\n]*)`")                    # `A -> B`, `grep A Cont
 _IF = re.compile(r"\w{0,12}(?:하면|되면|고치면|바꾸면|지우면|옮기면|없애면)|\b(?:if|when|once|unless)\b[^,.]*", re.I)
 _SCOPE = re.compile(r"(?:에서|에는|내부|안에|안의|외부|바깥|밖)|\bC\+\+|Source|소스|코드(?:에|상|만)|말고|외에|\b(?:in|inside|within|outside|besides|except|from)\b", re.I)
 # the place of a use, not the thing that is not used: "FooB에서", "in FooB"
-_PLACE_AFTER = re.compile(r"[`'\")\]]*\s?(?:에서|에는|에게|의|와|과|로|으로|처럼|보다|대신|쪽)(?![A-Za-z])")
+_PLACE_AFTER = re.compile(r"[`'\")\]]*\s?(?:에서|에는|에게|의|와|과|로|으로|처럼|보다|대신|쪽|안(?=에|의|\s)|내부|속(?=에|의|\s))(?![A-Za-z])")
 _PLACE_BEFORE = re.compile(r"(?<!references )(?<!reference )(?<!callers )(?<!calls )(?<!uses )(?<!users )(?<!consumers )(?<!usages )\b(?:in|inside|within|by|from|of|with|into|to|vs\.?|like|than)\s+[`'\"(]*$", re.I)
 
 HEAD = re.compile(r"^\s*(?:#{1,6}\s|\[[^\]\n]{1,40}\]\s*\S|\*\*[^*\n]+\*\*\s*:?\s*$)")
 BULLET = re.compile(r"^\s*(?:[-*•▪]|\d{1,2}[.)])\s+")
 RULE = re.compile(r"^\s*(?:[=\-*_]{3,}|```.*|~~~.*)\s*$")
+COLUMNS = re.compile(r"[^\s.!?。:]\s{2,40}(?=\S)")
 SENTENCE = re.compile(r"(?<=[.!?。])\s+(?=\S)")
 NAME = re.compile(r"(?<![\w.\\:$<>-])([A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)(?![\w/\\]|\.[A-Za-z]|::|-\w)", re.A)
 FILE = re.compile(r"(?<![\w./\\+@-])((?:[A-Za-z]:[\\/])?[\w./\\+@-]*[\w+-]\.(?:Build\.cs|Target\.cs|[A-Za-z]\w{0,9}))((?:\s?/\s?\.(?:h|hpp|cpp|cc|cs))*)(?![\w])", re.A)
@@ -77,9 +78,11 @@ def blocks(text: str) -> list:
     """[(paragraph, bullet or heading, its heading)]: a bullet that goes on over several lines is one piece, code blocks
     are left out."""
     out: list = []
-    heading, block, fenced = "", [], False
+    heading, block, fenced, table = "", [], False, False
 
     def flush():
+        nonlocal table
+        table = False
         if block:
             out.append((" ".join(block), heading))
             block.clear()
@@ -100,6 +103,10 @@ def blocks(text: str) -> list:
             flush()
             block.append(BULLET.sub("", line).strip())
         else:
+            row = bool(COLUMNS.search(line))
+            if row and table:                          # the next row of a table laid out with spaces; what is indented below belongs to it
+                flush()
+            table = table or row
             block.append(line.strip())
     flush()
     return out
@@ -131,6 +138,35 @@ _BARE = re.compile(r"[`'\"(\[*]*([\w./\\:-]+|및|와|과)[`'\")\]*]*(?:와|과|�
 _TOPIC = re.compile(r"[`'\")\]*]*(?:은|는|도)(?=\s)|[`'\")\]*]*\s+(?:is|are|has|was)\b")
 
 
+_AMONG = re.compile(r"(?:(?<=\s)|(?<=\)))중(?:에는|에서|에|엔)?\s")
+_OBJECT = re.compile(r"[A-Za-z_]\w{2,80}[`'\"\])]{0,3}\s?(?:을|를)\s")
+_PLACED = re.compile(r"^(?:[^:,]{0,20}:\s+)?(?:\S{1,60}(?:에서|에서는|에는)\s+)?")
+# what is still to be found out: "if there are 0 uses", "see that nothing calls it"
+_OPEN = re.compile(r"(?:0\s*(?:건|곳|개|회)|없)(?:인지|는지|이면|으면|다면|일\s*때|을\s*때)|(?:0\s*(?:건|곳|개|회)\s*임|없음)을\s*(?:다시\s*)?확인(?!\s*(?:했|하였|함|됨|됐|된|되었))")
+
+
+# "A, B, C (the latter two are unused)"
+_SOME = re.compile(r"(?:(?P<last>후자|뒤의?|마지막|끝의?|\b(?:the\s+)?(?:last|latter))|(?P<first>전자|앞의?|처음|\b(?:the\s+)?(?:first|former)))\s*(?P<n>\d{1,2}|두|세|네|two|three|four)?(?:\s*(?:개|곳))?(?=\W|은|는|이|만|$)", re.I)
+_COUNT = {"두": 2, "세": 3, "네": 4, "two": 2, "three": 3, "four": 4}
+
+
+def _those(part: str, names: list) -> list:
+    m = _SOME.search(part) if len(names) > 1 else None
+    if not m:
+        return names
+    n = m.group("n") or "1"
+    n = int(n) if n.isdigit() else _COUNT[n.lower()]
+    return names[-n:] if m.group("last") else names[:n]
+
+
+def _without_place(sentence: str) -> str:
+    """"Of the listeners (A, B) none calls X" is about X; A and B only say where that was looked for."""
+    for m in list(_AMONG.finditer(sentence))[:5]:
+        if _OBJECT.search(sentence, m.end()):
+            return sentence[m.end():]
+    return sentence
+
+
 def _only_names(clause: str) -> bool:
     got = [_BARE.fullmatch(w) for w in clause.split()]
     return all(m and (m.group(1) in ("and", "or", "및", "와", "과") or re.search(r"[A-Z_]", m.group(1))) for m in got)
@@ -147,11 +183,11 @@ def _targets(sentence: str, says) -> list:
             continue
         names = _subjects(part)
         if says(part):
-            out += waiting + names or ([] if names else topic)
+            out += _those(part, waiting + names) or ([] if names else topic)
             first = min((part.find(n) for n in names), default=len(part))
             open_ = says(part[:first])                 # the verb came first, so names that follow belong to it
             waiting = []
-        elif names and _only_names(part):
+        elif names and _only_names(part if out or waiting else _PLACED.sub("", part)):
             out, waiting = (out + names, waiting) if open_ else (out, waiting + names)
         else:
             waiting, open_ = [], False
@@ -174,6 +210,7 @@ def _without_parts(sentence: str) -> str:
 
 
 def unused_claim(sentence: str) -> bool:
+    sentence = _OPEN.sub(" ", sentence)
     return any(_USE.search(m.group(0)) for m in NEGATIVE.finditer(sentence if _NOBODY.search(sentence) else _ACTIVE.sub(" ", sentence)))
 
 
@@ -181,7 +218,7 @@ def claimed(text: str) -> dict:
     """{name: {"unused": the claim names no limits, "scoped": it does, "remove": it is to go}}"""
     out: dict = {}
     for s, heading in sentences(text):
-        unused = _targets(s, unused_claim) if unused_claim(s) else []
+        unused = _targets(_without_place(s), unused_claim) if unused_claim(s) else []
         remove = _targets(_without_parts(s), _removes) if _REMOVE.search(s) else []
         if heading != s and len(heading) <= 50 and not _subjects(heading) and not _NOT.search(heading) and not _NOT.search(s):      # "## Classes to remove" over "- `AHero`: ..."
             first = _subjects(_without_parts(s))[:1]
@@ -192,7 +229,7 @@ def claimed(text: str) -> dict:
             row = out.setdefault(name, {"unused": False, "scoped": False, "remove": False})
             row["remove"] |= name in remove
             if name in unused:                         # in a list it is not sure whom "the latter two" means
-                row["scoped" if _SCOPE.search(s) or len(unused) > 2 else "unused"] = True
+                row["scoped" if _SCOPE.search(s) or len(unused) > 2 or _without_place(s) != s else "unused"] = True
     return out
 
 
@@ -372,7 +409,7 @@ class Opened:
             files = [w for w in words[1:] if not w.startswith("-") and re.search(r"[\w*]\.[A-Za-z*]\w*$|\*$", w)]
             for w in files:
                 self._add(w, folder_, not lost)
-            shell = [w for w in words[1:] if _SHELL_NAME.match(w) and (not re.search(r"\.[A-Za-z]\w*$", w) or w.lower().endswith(SOURCE) and "/" not in w)]
+            shell = [w for w in words[1:] if "$" in w and _SHELL_NAME.match(w) and (not re.search(r"\.[A-Za-z]\w*$", w) or w.lower().endswith(SOURCE) and "/" not in w)]
             if shell:                                  # cat "$f": the names stand in the loop, or only the shell knows them
                 loops = re.findall(r"[\w./\\+@:~-]*\*[\w./\\+@:*~{},-]*", command)
                 for g in loops:

@@ -322,9 +322,10 @@ def refs(repo: Path, cfg: dict, target: str, assets: bool = True, full: bool = F
     path = _as_path(repo, target)
     if path is not None:
         return path_refs(repo, cfg, path, assets, full)
-    if "/" in target:
-        _not_a_module(repomap.load(repo, cfg), target)
-    return symbol_refs(repo, cfg, target, assets, full)
+    data = repomap.load(repo, cfg)
+    _not_a_module(data, target)
+    real = impact.real_names(repo, cfg, data, [target]).get(target)
+    return dict(symbol_refs(repo, cfg, real or target, assets, full), given=target if real else "")
 
 
 # ------------------------------------------------------------------ refs: several names at once
@@ -371,6 +372,9 @@ def many(repo: Path, cfg: dict, targets: list, assets: bool = True, full: bool =
             symbols.append(target)
         except Fail as exc:
             rows[target] = {"mode": "error", "error": str(exc)}
+    real = impact.real_names(repo, cfg, data, symbols) if symbols else {}
+    for s, name in real.items():
+        words[s] = impact.words_of(cfg, prof_files, name)
     files = _files(repo) if symbols or paths else []
     groups = {s: asset_words(words[s]) for s in symbols}
     groups.update({p: asset_words(probe) for p, (_, probe) in paths.items() if probe})
@@ -381,7 +385,8 @@ def many(repo: Path, cfg: dict, targets: list, assets: bool = True, full: bool =
         shared = {"data": data, "files": files, "masks": {}, "assets": found,
                   "grep": impact._grep(repo, *dict.fromkeys(w for s in symbols for w in words[s]))}
         for s in symbols:
-            rows[s] = symbol_refs(repo, cfg, s, assets, full, shared)
+            rows[s] = symbol_refs(repo, cfg, real.get(s, s), assets, full, dict(shared, assets={real.get(s, s): found.get(s)}) if found else shared)
+            rows[s]["given"] = s if s in real else ""
     return {"mode": "many", "rows": [[x, rows[x]] for x in targets[:MAX_TARGETS]], "left": left}
 
 
@@ -409,6 +414,7 @@ def render_many(res: dict) -> str:
             bad.append(name)
             body.append("- %s: %s" % (name, r["error"]))
             continue
+        given, name = r.get("given"), r["symbol"] if r.get("given") else name
         a = r["assets"]
         hits = [p for p, _ in sorted(a["hits"].items(), key=lambda kv: -kv[1])]
         partial = r["none"] and (a["skipped"] or r.get("missed"))
@@ -419,7 +425,7 @@ def render_many(res: dict) -> str:
         else:
             where = _defined(r)
             uses = ["%s:%d" % (p["path"], p["line"]) for p in r["code"]]
-            row = t("refs.row", name, where, len(uses), len({p["path"] for p in r["code"]}), len(r["tests"]), len(hits))
+            row = t("refs.row", "%s (%s)" % (name, t("refs.row.given", given)) if given else name, where, len(uses), len({p["path"] for p in r["code"]}), len(r["tests"]), len(hits))
             more = [_some(uses, 3)] if uses else []
             if hits:
                 more.append(_some(hits, 2))
@@ -535,6 +541,8 @@ def render_refs(res: dict, limit: int = 40) -> str:
         L.append(t("refs.head.sym", res["symbol"], len(res["defs"]), len(res["code"]), len({p["path"] for p in res["code"]}),
                    len(res["tests"]), len(res["named"]), len(a["hits"])))
         L.append(t("impact.approx"))
+        if res.get("given"):
+            L.append(t("impact.given", res["given"], res["symbol"]))
         if res.get("inside") or res.get("members"):
             L.append("  " + t("refs.inside", len(res.get("inside") or []), res.get("members") or 0, ", ".join(res.get("def_files") or [])[:160]))
         for title, group in ((t("impact.role.def"), res["defs"]), (t("refs.role.outside"), res["code"]), (t("impact.role.test"), res["tests"])):

@@ -1779,6 +1779,35 @@ class TestHintsForPlansAndCleanups(_Game):
             self.assertIn("Core/C", text)
             self.assertNotRegex(text, "빌드 모듈 Game 하나|one build module")
 
+    def test_the_map_ends_with_what_it_does_not_show(self):
+        for text, say in zip(self.both(lambda: json.loads(self.dk._repo_map({"repo": str(self.r)}))["text"]), ("열어서 그 코드를 확인", "Open the files")):
+            self.assertIn(say, text.splitlines()[-1])
+
+    def test_an_unreal_name_without_its_letter_is_found(self):
+        self.write("Source/Game/Use.cpp", '#include "Hero.h"\nvoid F(AHero* H) { int32 ItemRow = 0; ItemRow++; }\n')
+        self.save("a use")
+        call = lambda tool, **a: json.loads(getattr(self.dk, tool)(dict(a, repo=str(self.r))))["text"]
+        for text in self.both(lambda: call("_symbol_refs", targets=["Hero", "ItemRow"])):
+            hero, row = (next(x for x in text.splitlines() if x.startswith("- " + n)) for n in ("AHero", "ItemRow"))
+            self.assertIn("Use.cpp:2", hero)
+            self.assertIn("BP_Hero.uasset", hero)
+            self.assertRegex(hero, r"\((?:Hero로 물음|asked as Hero)\)")    # and it says what was asked
+            self.assertIn("Use.cpp:2", row)                          # a variable of that name: taken as it is
+        for tool in ("_symbol_refs", "_code_impact"):
+            for text in self.both(lambda: call(tool, target="Hero")):
+                self.assertIn("Use.cpp:2", text)
+                self.assertRegex(text, r"Hero라는 이름은 코드에 없어 AHero|no name Hero; this is about AHero")
+            self.assertNotRegex(call(tool, target="AHero"), "이름은 코드에 없어")
+
+    def test_a_count_by_word_says_when_the_word_is_not_one_function(self):
+        for n in ("One", "Two"):
+            self.write("Source/Game/%s.cpp" % n, "void U%s::Initialize()\n{\n}\nvoid U%s::Only%s()\n{\n}\n" % (n, n, n))
+        self.write("Source/Game/Three.cpp", "void G() { A->Initialize(); B->OnlyOne(); }\n")
+        self.save("two of a name")
+        for text, say in zip(self.both(lambda: json.loads(self.dk._code_impact({"target": "Source/Game/One.cpp", "repo": str(self.r)}))["text"]), ("같은 이름의 다른 정의가 1개", "1 other definitions")):
+            self.assertIn(say, next(x for x in text.splitlines() if "UOne::Initialize:" in x))
+            self.assertNotIn(say, next(x for x in text.splitlines() if "UOne::OnlyOne:" in x))
+
     def test_a_folder_name_from_the_map_gets_the_call_that_takes_it(self):
         self.write("Source/Game/Public/Items/Sword.h", "class ASword;\n")
         self.save("a folder")
@@ -2090,6 +2119,23 @@ class TestPlansAgainstTheRecord(_Game):
                                    "- `grep -a -l AHero Content`가 0건이면 램프를 삭제한다.", "- 항목 2개(`AHero`, `ALamp`)를 설정에서 제거한다.")):
             self.turn("p%d" % i)
             self.assertNotIn("BP_Hero", self.answer("p%d" % i, "## 계획\n" + claim), claim)
+
+    def test_names_that_only_stand_near_a_claim_are_not_claimed(self):
+        table = ("  레이어              대표 클래스                역할\n  Game 모듈           ALamp, AHero\n                                       라이브에서 실제로 사용됨 (유지)\n"
+                 "  Game 모듈           %s 등 6개\n                                       라이브에서 호출 0건인데 자동 생성됨\n")
+        quiet = (table % "UOther", "- OnEnded 리스너 3곳(ALamp, AHero, UOther) 중 동기적으로 Light를 부르는 곳은 현재 없음.",
+                 "- ALamp, AHero 중에서 `Light`를 호출하는 곳은 없다.", "- 확인: AHero 호출이 0건인지 본다.", "- grep으로 AHero 참조가 없음을 확인한다.",
+                 "- AHero 안에 Glow 호출이 없다.", "- 회복 블록에서 AHero 조건을 제거한다.", "- Remove the AHero check.",
+                 "- 데이터: AHero, ALamp, UOther, ULast (후자 2개는 참조 0건, 고아 상태)", "- AHero, UOther (the latter is unused)")
+        for i, text in enumerate(quiet):
+            sid = "near%d" % i
+            self.turn(sid)
+            self.use(sid, "read_file", path=str(self.r / "Source/Game/Lamp.cpp"))
+            self.assertEqual(self.answer(sid, "## 문제\n" + text), "", text)
+        for i, text in enumerate((table % "AHero", "- 근거: Source에서 AHero, ALamp2 등 상위 클래스 사용은 0건이다.", "- ALamp, AHero 중 쓰이는 것은 없다. AHero는 참조 0건이다.",
+                                  "- AHero 참조가 0건임을 확인했다.", "- 데이터: UOther, ULast, AHero (후자 1개는 참조 0건)", "- AHero, UOther (the first is unused)")):
+            self.turn("said%d" % i)
+            self.assertIn("BP_Hero.uasset", self.answer("said%d" % i, "## 문제\n" + text), text)
 
     def test_steps_that_list_their_files_on_a_line_of_their_own(self):
         both = "`Source/Game/Hero.h`, `Source/Game/Hero.cpp`"

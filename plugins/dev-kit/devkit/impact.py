@@ -175,6 +175,25 @@ def symbol_impact(repo: Path, cfg: dict, data: dict, symbol: str, *, hits: dict 
             "def_files": def_files, **(_around(data, set(def_files)) if around else {})}
 
 
+def real_names(repo: Path, cfg: dict, data: dict, names: list) -> dict:
+    """{name: the name the code has} for Unreal types that were given without their letter: BattleSession for
+    UBattleSession. Only when the code has no such word itself, for it may be a variable too."""
+    if getattr(profiles.active(cfg, list(data["files"])), "NAME", "") != "Unreal":
+        return {}
+    known = {name for rows in data["defs"].values() for _, kind, name in rows if kind == "type"}
+    maybe = {}
+    for n in names:
+        if re.fullmatch(r"[A-Z]\w*", n) and n not in known:
+            found = [p + n for p in "UAFEIST" if p + n in known]
+            if found and not (len(found) > 1 and set(found) != {"U" + n, "I" + n}):      # an interface has both
+                maybe[n] = found[0] if len(found) == 1 else "I" + n
+    if not maybe:
+        return {}
+    hits, masks = _grep(repo, *maybe), {}
+    return {n: real for n, real in maybe.items()
+            if not symbol_impact(repo, cfg, data, n, hits=hits, masks=masks, around=False)["places"]}
+
+
 def _around(data: dict, members: set) -> dict:
     includers = []
     for p, outs in sorted(data["edges"].items()):
@@ -202,12 +221,16 @@ def file_impact(repo: Path, cfg: dict, data: dict, path: str) -> dict:
     uses = []
     named = [(d["name"], re.split(r"::|\.", d["name"])[-1]) for d in defs if d["kind"] in ("type", "function")][:12]
     named = [(name, word) for name, word in named if len(word) >= 3]
+    same: dict = {}                                     # word -> the full names of all definitions with it
+    for rows in data["defs"].values():
+        for _, _, name in rows:
+            same.setdefault(re.split(r"::|\.", name)[-1], set()).add(name)
     found = _grep(repo, *sorted({w for _, w in named})) if named else {}     # one pass over the repository for all
     hits = [(p, text) for p in found if p != path and repomap.language(p) and not repomap._skipped(p) for _, text in found[p]]
     for name, word in named:
         pat = re.compile(r"(?<![\w])%s(?![\w])" % re.escape(word))
         mine = [p for p, text in hits if pat.search(text)]
-        uses.append([name, len(mine), len(set(mine))])
+        uses.append([name, len(mine), len(set(mine)), len(same.get(word, set()) - {name, word})])
     return {"file": path, "defs": defs, "uses": uses, **_around(data, {path})}
 
 
@@ -224,7 +247,8 @@ def impact(repo: Path, cfg: dict, target: str) -> dict:
             return dict(file_impact(repo, cfg, data, key), mode="file", rev=data["rev"])
         if kind is not None:
             raise module_instead(target)
-    return dict(symbol_impact(repo, cfg, data, target), mode="symbol", rev=data["rev"])
+    real = real_names(repo, cfg, data, [target]).get(target)
+    return dict(symbol_impact(repo, cfg, data, real or target), mode="symbol", rev=data["rev"], given=target if real else "")
 
 
 # ------------------------------------------------------------------ text
@@ -244,8 +268,8 @@ def render(res: dict, limit: int = 60) -> str:
             L.append(t("impact.surface.n", len(marked)))
         if res["uses"]:
             L.append(t("impact.uses.summary"))
-            for name, n, files in res["uses"]:
-                L.append("    " + t("impact.count", name, n, files))
+            for name, n, files, *others in res["uses"]:
+                L.append("    " + (t("impact.count.same", name, others[0], n, files) if others and others[0] else t("impact.count", name, n, files)))
     else:
         code = [p for p in res["places"] if p["role"] == "code"]
         tests = [p for p in res["places"] if p["role"] == "test"]
@@ -253,6 +277,8 @@ def render(res: dict, limit: int = 60) -> str:
         L.append(t("impact.head.sym", res["symbol"], len(res["defs"]), len(code), len({p["path"] for p in code}), len(tests),
                    res["dropped"]))
         L.append(t("impact.approx"))
+        if res.get("given"):
+            L.append(t("impact.given", res["given"], res["symbol"]))
         if not res["defs"] and not res["places"]:
             L.append(t("impact.none", res["word"]))
         marks = [p for p in res["places"] if p["marks"]]

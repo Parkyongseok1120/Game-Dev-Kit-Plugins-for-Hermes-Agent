@@ -589,7 +589,7 @@ def overview(data: dict, repo: Path, cfg: dict) -> str:
     if other:
         L.append(t("map.unres.other", ", ".join("%s %d" % (k, v["unresolved"]) for k, v in other.items())))
     L.append(t("map.next"))
-    return names("\n".join(L[:120]))
+    return names("\n".join(L[:119] + [t("map.read")]))
 
 
 def _resolve_path(data: dict, path: str) -> tuple:
