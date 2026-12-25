@@ -42,9 +42,15 @@ _CHANGE = re.compile(r"수정|변경|추가|삭제|제거|교체|고친다|고�
                      r"renam(?:e|es|ing)|mov(?:e|es|ing)|split(?:s|ting)?|merg(?:e|es|ing)|add(?:s|ing)?|fix(?:es|ing)?|rewrit(?:e|es|ing)|extract(?:s|ing)?|refactor(?:s|ing)?)\b", re.I)
 _BEFORE = re.compile(r"(?:수정|변경|추가|삭제|제거|교체|이동|분리|통합)\s*(?:전|후|시|이력|여부|없)(?![가-힣])|\b(?:before|after)\s+\w+ing\b", re.I)
 _FROM = re.compile(r"[`'\")]*(?::\d[\d,:~-]*)?[`'\")]*\s?에서(?:만(?!\s*(?:수정|변경|추가|삭제|제거))|[^,.\n]{0,20}?(?:호출|불리|불린|쓰이|쓰인|참조|사용|읽|확인))")
-_NOT = re.compile(r"않|안\s*됩|안\s*된|말고|말\s*것|금지|없이|유지|제외|그대로|남긴|남겨|\bnot\b|n't\b|\bnever\b|\bwithout\b|\bkeep(?:s|ing)?\b|\bleave\b|\bexclud\w+|\bexcept\b|\buntouched\b", re.I)
+_NOT = re.compile(r"않|안\s*됩|안\s*된|말고|말\s*것|금지|없이|유지|제외|그대로|남긴|남겨|아니다|아닙|아님|아니며|\bnot\b|n't\b|\bnever\b|\bwithout\b|\bkeep(?:s|ing)?\b|\bleave\b|\bexclud\w+|\bexcept\b|\buntouched\b", re.I)
 # said of a removal: what is taken off the list, or only searched for
 _KEPT = re.compile(r"빼고|뺀다|뺍니다|뺐|빠진|빠졌|(?:없|있)는지|(?:대상|후보|목록)\S*\s*(?:이름|검색|확인)|(?:삭제|제거)(?:보다|\s*전)")
+# "trust the 0 hits of the removal candidates": it tells of the list, it removes nothing
+_LISTED = re.compile(r"(?<=[가-힣]\s)(?<![은는도등을를]\s)(?:삭제|제거)\s?(?:대상|후보)(?=(?:의|을|를|이|가|은|는|에|에서|로|으로|마다|과|와)\s)|"
+                     r"\b(?:the|for|each|every|any|all)\s(?:removal|deletion)\s(?:list|candidates?|targets?|set)\b(?!\s?[:(`'\"])", re.I)
+# said of a name that stays, wherever in the text
+_STAYS = re.compile(r"건드리지\s*(?:않|말)|유지(?!\s*(?:보수|비용|관리))|남긴|남겨|남는다|남깁|그대로\s*(?:둔|둡|두)|(?:삭제|제거)하지\s*(?:않|말)|(?:지우|없애)지\s*(?:않|말)|(?:삭제|제거)\s*대상이?\s*아니|"
+                    r"\b(?:keep(?:s|ing)?|kept|untouched|stays?|leave\s[^,.\n]{0,60}\salone|(?:not|never|n't)\s(?:be\s)?(?:removed?|deleted?|touch(?:ed)?))\b", re.I)
 # a part of the code around a type, not the type: "the `AHero` include", "3 references to `AHero`"
 _PART = (r"(?:줄|행|라인|참조|호출|사용처|include|인클루드|포함문|의존성?|리다이렉트|리디렉션|항목|등록|바인딩|구독|캐스트|형변환|전방\s*선언|멤버|필드|변수|주석|로그|인자|매개변수|파라미터|조건문?|검사|체크|가드|분기|"
          r"(?:lines?|references?|calls?|uses?|usages?|includes?|imports?|dependenc(?:y|ies)|redirects?|entr(?:y|ies)|registrations?|bindings?|casts?|forward\s+declarations?|"
@@ -205,7 +211,7 @@ def _without_parts(sentence: str) -> str:
     """The sentence without the names that only tell which line, call or redirect goes away."""
     def code(m):
         return m.group(0) if not re.search(r"\s", m.group(1)) or _only_names(re.sub(r"\b(?:class|struct|enum|interface)\s", "", m.group(1))) else " "
-    out = _PART_LIST.sub(" ", _QUOTED.sub(code, sentence))
+    out = _PART_LIST.sub(" ", _QUOTED.sub(code, _LISTED.sub(" ", sentence)))
     return _PART_AFTER.sub(" ", _PART_BEFORE.sub(" ", out))
 
 
@@ -217,7 +223,9 @@ def unused_claim(sentence: str) -> bool:
 def claimed(text: str) -> dict:
     """{name: {"unused": the claim names no limits, "scoped": it does, "remove": it is to go}}"""
     out: dict = {}
-    for s, heading in sentences(text):
+    rows = sentences(text)
+    stays = {n for s, _ in rows if _STAYS.search(s) for n in _targets(s, lambda c: bool(_STAYS.search(c)))}
+    for s, heading in rows:
         unused = _targets(_without_place(s), unused_claim) if unused_claim(s) else []
         remove = _targets(_without_parts(s), _removes) if _REMOVE.search(s) else []
         if heading != s and len(heading) <= 50 and not _subjects(heading) and not _NOT.search(heading) and not _NOT.search(s):      # "## Classes to remove" over "- `AHero`: ..."
@@ -230,7 +238,7 @@ def claimed(text: str) -> dict:
             row["remove"] |= name in remove
             if name in unused:                         # in a list it is not sure whom "the latter two" means
                 row["scoped" if _SCOPE.search(s) or len(unused) > 2 or _without_place(s) != s else "unused"] = True
-    return out
+    return {n: v for n, v in out.items() if n not in stays or v["unused"]}
 
 
 def _files(text: str) -> list:

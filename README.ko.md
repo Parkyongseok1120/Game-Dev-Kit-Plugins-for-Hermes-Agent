@@ -93,7 +93,7 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
 
 ### 에셋 검색의 범위
 
-`symbol_refs`는 `.uasset`/`.umap`의 헤더에서 클래스·속성·함수 이름을 찾습니다. 데이터 안의 글자(문자열 값, HLSL 코드)는 찾지 않습니다. `full_assets: true`를 넘기면 파일 전체도 읽지만 훨씬 오래 걸립니다. 클래스를 쓰는 에셋을 찾는 데는 필요 없습니다.
+`symbol_refs`는 `.uasset`/`.umap`의 헤더에서 클래스·속성·함수 이름을 찾습니다. 데이터 안의 글자(문자열 값, HLSL 코드)는 찾지 않습니다. `full_assets: true`를 넘기면 파일 전체도 읽지만 훨씬 오래 걸립니다. 클래스를 쓰는 에셋을 찾는 데는 필요 없습니다. 언리얼 타입은 `U`, `A` 같은 앞 글자를 빼고 물어도 찾고, 어떤 이름으로 찾았는지 적습니다.
 
 ### 스킬 잠그기 (선택)
 

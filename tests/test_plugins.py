@@ -2126,14 +2126,18 @@ class TestPlansAgainstTheRecord(_Game):
         quiet = (table % "UOther", "- OnEnded 리스너 3곳(ALamp, AHero, UOther) 중 동기적으로 Light를 부르는 곳은 현재 없음.",
                  "- ALamp, AHero 중에서 `Light`를 호출하는 곳은 없다.", "- 확인: AHero 호출이 0건인지 본다.", "- grep으로 AHero 참조가 없음을 확인한다.",
                  "- AHero 안에 Glow 호출이 없다.", "- 회복 블록에서 AHero 조건을 제거한다.", "- Remove the AHero check.",
-                 "- 데이터: AHero, ALamp, UOther, ULast (후자 2개는 참조 0건, 고아 상태)", "- AHero, UOther (the latter is unused)")
+                 "- 데이터: AHero, ALamp, UOther, ULast (후자 2개는 참조 0건, 고아 상태)", "- AHero, UOther (the latter is unused)",
+                 "- 먼저 `AHero` 같은 실제 사용 클래스에 검색을 돌려 에셋이 잡히는지 확인한 뒤에만 삭제 대상의 0건 판정을 신뢰한다.",
+                 "- Search for `AHero` first, then trust the 0 hits of the removal list.", "- AHero 헤더는 삭제 대상이 아니다.",
+                 "- 삭제 후보: UOther, AHero\n- `AHero`는 에셋이 참조하므로 건드리지 않는다.", "- Remove UOther, AHero.\n- AHero is used by assets, so keep it.")
         for i, text in enumerate(quiet):
             sid = "near%d" % i
             self.turn(sid)
             self.use(sid, "read_file", path=str(self.r / "Source/Game/Lamp.cpp"))
             self.assertEqual(self.answer(sid, "## 문제\n" + text), "", text)
-        for i, text in enumerate((table % "AHero", "- 근거: Source에서 AHero, ALamp2 등 상위 클래스 사용은 0건이다.", "- ALamp, AHero 중 쓰이는 것은 없다. AHero는 참조 0건이다.",
-                                  "- AHero 참조가 0건임을 확인했다.", "- 데이터: UOther, ULast, AHero (후자 1개는 참조 0건)", "- AHero, UOther (the first is unused)")):
+        for i, text in enumerate((table.replace("ALamp, AHero", "ALamp, UOther") % "AHero", "- 근거: Source에서 AHero, ALamp2 등 상위 클래스 사용은 0건이다.", "- ALamp, AHero 중 쓰이는 것은 없다. AHero는 참조 0건이다.",
+                                  "- AHero 참조가 0건임을 확인했다.", "- 데이터: UOther, ULast, AHero (후자 1개는 참조 0건)", "- AHero, UOther (the first is unused)", "- `AHero` 등 삭제 대상을 에셋이 들고 있을 수 있다.",
+                                  "- 확인: 검색으로 `UOther`, 그리고 삭제 후보 `AHero`, `ULast`를 조회", "- `AHero`는 삭제 대상으로 본다. ALamp는 유지한다.", "- `AHero` is unused, but keep it for now.")):
             self.turn("said%d" % i)
             self.assertIn("BP_Hero.uasset", self.answer("said%d" % i, "## 문제\n" + text), text)
 
