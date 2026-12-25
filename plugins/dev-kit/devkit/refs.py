@@ -455,8 +455,8 @@ ASKS_REMOVE = re.compile(r"(?:코드|소스|클래스|구조체|함수|메서드
 
 
 PROJECT_WORD = re.compile(r"프로젝트|\bproject\b", re.I)            # enough beside a structural problem, too little beside a plan
-NAME_REMOVED = re.compile(r"([A-Za-z_][\w:]*)\s*(?:을|를)?\s*(?:다|모두|전부|좀|이제|완전히)?\s*" + _REMOVE + r"|"
-                          r"\b(?:delete|remove|get\s+rid\s+of|drop)\s+(?:the\s+)?([A-Za-z_][\w:]*)", re.I | re.A)
+NAME_REMOVED = re.compile(r"(?<![\w:])([A-Za-z_][\w:]{0,99})\s?(?:을|를)?\s?(?:(?:다|모두|전부|좀|이제|완전히)\s)?" + _REMOVE + r"|"
+                          r"\b(?:delete|remove|get\s+rid\s+of|drop)\s+(?:the\s+)?([A-Za-z_][\w:]{0,99})", re.I | re.A)
 
 
 def _names_in(message: str, most: int) -> list:

@@ -39,7 +39,12 @@ _lock = threading.Lock()
 def included(text: str) -> list:
     """[(line number, path)] of the quoted includes, without those in comments."""
     clean = _COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)) if m.group(0).startswith("/*") else "", text)
-    return [(clean.count("\n", 0, m.start()) + 1, m.group(1).strip().replace("\\", "/")) for m in _INCLUDE.finditer(clean)]
+    out, at, line = [], 0, 1
+    for m in _INCLUDE.finditer(clean):
+        line += clean.count("\n", at, m.start())
+        at = m.start()
+        out.append((line, m.group(1).strip().replace("\\", "/")))
+    return out
 
 
 def _walk(root: str, deadline: float) -> list | None:

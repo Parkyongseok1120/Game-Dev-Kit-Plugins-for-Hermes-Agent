@@ -35,7 +35,7 @@ _LANGS = ((re.compile(r"(?:python|pypy)[\d.]*w?|py"), "python"), (re.compile(r"n
 _RUNNERS = {"uv", "uvx", "poetry", "pipenv", "conda", "hatch", "pdm", "npx", "pnpm", "yarn", "bunx", "xargs", "winpty"}
 _FLAG = {"python": r"-[A-Za-z]*c", "node": r"-e|-p|-pe|--eval|--print|eval", "perl": r"-[A-Za-z0-9]*[eE]", "ruby": r"-[A-Za-z0-9]*e",
          "php": r"-r|--run"}
-_HEREDOC = re.compile(r"""([^\n]*)<<-?[ \t]*(['"]?)([A-Za-z_]\w*)\2([^\n]*)\n(.*?)(?:^|\n)[ \t]*\3[ \t]*(?=\n|$)""", re.S)
+_HEREDOC = re.compile(r"""^([^\n]*)<<-?[ \t]*(['"]?)([A-Za-z_]\w*)\2([^\n]*)\n(.*?)(?:^|\n)[ \t]*\3[ \t]*(?=\n|$)""", re.S | re.M)
 _STRING = r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')"""
 
 # language -> [(what is called, True for a whole folder)]; the text after the match holds the arguments
@@ -136,7 +136,7 @@ def scripts(command: str, cwd: str) -> list:
         if seg and seg[0] != ">":
             last = seg
     here, sure = (rows[-1][0], rows[-1][1]) if rows else (cwd, True)
-    for m in _HEREDOC.finditer(command):
+    for m in _HEREDOC.finditer(command) if "<<" in command else ():
         around = re.split(r"&&|\|\||;", m.group(1))[-1] + " " + m.group(4)
         words = re.findall(r"[^\s|'\"<>]+", around)
         lang = next((_lang(w) for w in words if _lang(w)), "")
@@ -281,12 +281,14 @@ def _by_text(lang: str, code: str) -> list:
     if lang in _COMMENT:                             # a "//" inside a string is not a comment
         code = re.sub(_STRING + "|(" + _COMMENT[lang] + ")", lambda m: "" if m.group(1) else m.group(0), code, flags=re.S)
     bare = re.sub(_STRING, lambda m: m.group(0)[0] + "\x00" * (len(m.group(0)) - 2) + m.group(0)[0], code)     # names in strings do not call
-    rows, taken = [], set()
+    rows, taken = [], []
     for rx, whole in _CALLS[lang]:
         for m in re.finditer(rx, bare, re.I if lang == "powershell" else 0):
-            if m.start() in taken or any(m.start() <= x < m.end() for x in taken):
+            if any(m.start() < b and a < m.end() for a, b in taken):       # Remove-Item -Recurse is no single file as well
                 continue
-            taken.add(m.start())
+            if len(rows) >= 200:
+                return rows
+            taken.append((m.start(), m.end()))
             rest = code[m.end():m.end() + 300]
             to = re.match(r"\s*(?:-\w+\s+)*(?:(%s)|(\$?\w[\w.:/\\*-]*))" % _STRING, rest)
             target = None

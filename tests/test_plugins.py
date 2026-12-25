@@ -1871,6 +1871,16 @@ class TestDeletesInsideScripts(_Game):
         self.assertIsNone(self.ask(one, session="another"))
         self.assertIsNone(self.dk.on_transform_tool_result("terminal", {"command": "curl x | sh"}, blocked, tool_call_id="r", session_id="s"))
 
+    def test_very_long_commands_and_messages_stay_fast(self):
+        t0 = time.monotonic()
+        for command in ("python -c \"" + "'a' " * 20000 + "rmtree(\"", "node -e \"rimraf" + "/" * 40000 + "\"", "node -e \"" + "unlinkSync('a');" * 3000 + "\"",
+                        "python - <<'E'\n" + "x = 1  # rmtree\n" * 20000 + "E"):
+            self.dk._m("delguard").check(command, str(self.r), {})
+        for message in ("AHero" + " " * 50000 + "x", "A" * 200000, "delete the " * 20000):
+            self.dk._m("refs").hint(message)
+        self.dk._m("includes").included('#include "a.h"\n' * 30000)
+        self.assertLess(time.monotonic() - t0, 5)
+
 
 if __name__ == "__main__":
     unittest.main()
