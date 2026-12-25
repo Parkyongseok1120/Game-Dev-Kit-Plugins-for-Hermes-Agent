@@ -653,6 +653,9 @@ class TestAnswerCheck(unittest.TestCase):
                      "`Foo.cpp`: 139 (`GiveItem`)", "Foo.cpp(139) `GiveItem`"):
             self.assertEqual([c["label"] for c in cites(text)], ["Foo.cpp:139"], text)
         self.assertEqual([c["label"] for c in cites("`A/Foo.cpp`: 10-12, 20, 30-32 그리고 Bar.h (5~7줄)")], ["A/Foo.cpp:10-12,20,30-32", "Bar.h:5-7"])
+        self.assertEqual([c["ranges"] for c in cites("근거: `A/Foo.cpp` (14, 15, 17행)")], [[(14, 14), (15, 15), (17, 17)]])
+        for text in ("Foo.cpp (1,200줄)", "Foo.cpp (14, 15개)", "`Foo.h`, `Foo.cpp` (120, 340줄)", "Foo.cpp (340, 120줄)", "Foo.cpp (10, 20줄 정도)"):
+            self.assertEqual(cites(text), [], text)
         self.assertEqual(cites("Foo.cpp (139-156줄, `GiveItem`)")[0]["names"], ["GiveItem"])
         self.assertEqual(cites("`GiveItem`은 `Foo.cpp`: 139-156에 있다")[0]["names"], ["GiveItem"])
 

@@ -34,6 +34,9 @@ SPELLED = re.compile(
     r"(?P<mark>(?:at[ \t]|on[ \t])?lines?[ \t]{1,2}|(?:줄|라인|행)[ \t]{1,2}|(?=[Ll]\d))?"
     r"(?P<nums>" + _LNUM + r"(?:[ \t]?,[ \t]?:?" + _LNUM + r"(?!" + _COUNT + r"))*)"
     r"(?![.:/]\d|-|[A-Za-z_])(?:(?P<nth>[ \t]?번째?[ \t]?(?:줄|라인|행))|(?P<unit>[ \t]?(?:줄|라인|행))|(?!" + _COUNT + r"))", re.I)
+# "a.cpp (14, 15, 17줄)" names lines. "1,200줄" is one number, and "a.h, a.cpp (120, 340줄)" gives the size of each file.
+LISTED = re.compile(r"(?<![\w/\\:.@+-])(?P<path>(?:[A-Za-z]:[\\/])?[\w./\\+@-]*[\w+-]\." + _EXT + r")[`*\"']{0,3}[ \t]{0,2}[,:(\[]?[ \t]{0,2}"
+                    r"(?P<nums>\d{1,6}(?:,[ \t]{1,2}\d{1,6})+)[ \t]?(?:줄|라인|행)", re.I)
 _SIZE = re.compile(r"[ \t]?(?:정도|쯤|가량|미만|이하|이상|이내|남짓|짜리|분량|규모|내외|추가|으?로[ \t])")          # "10~20줄 정도"
 _PLACE = re.compile(r"(?:에(?:서)?(?![가-힣]|[ \t]*(?:달|이르|이른|육박|가까|불과|\d))|부터|[ \t]?(?:부근|근처))")    # "42줄에서", not "42줄에 달한다"
 _OTHER = re.compile(r"\d[ \t]?(?:번째?[ \t]?)?(?:줄|행|라인)|\blines?[ \t]\d|\bL\d", re.I)      # "..., and in 223행 X": X belongs to that line
@@ -76,6 +79,10 @@ def _spelled(line: str) -> list:
                 continue
             lone = True
         out.append((m.start(), m.end(), m.group("path"), re.sub(r"[Ll]", "", nums).replace("~", "-").replace("–", "-"), lone))
+    for m in LISTED.finditer(line):
+        n = [int(x) for x in m.group("nums").split(",")]
+        if all(a < b for a, b in zip(n, n[1:])) and not _SIZE.match(line[m.end():m.end() + 12]) and not FILE.search(line[max(0, m.start() - REACH):m.start()]):
+            out = [r for r in out if r[1] <= m.start() or r[0] >= m.end()] + [(m.start(), m.end(), m.group("path"), m.group("nums"), False)]
     return out
 
 
