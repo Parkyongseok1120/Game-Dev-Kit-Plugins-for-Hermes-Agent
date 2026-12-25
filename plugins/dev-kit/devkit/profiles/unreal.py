@@ -132,17 +132,9 @@ def _registry_engines() -> dict[str, Path]:
     return found
 
 
-def find_engine(repo: Path | None, proj_rel: str, cfg: dict | None = None) -> str | None:
-    """Resolve the matching Unreal Engine install directory automatically when cfg['unreal_engine'] is unset."""
-    cfg = cfg or {}
-    if cfg.get("unreal_engine"):
-        return str(cfg["unreal_engine"])
-
-    assoc = _read_uproject_association(repo, proj_rel)
-    reg = _registry_engines()
-    if assoc and assoc in reg:
-        return str(reg[assoc])
-
+def installed_engines(reg: dict[str, Path] | None = None) -> list[Path]:
+    """Every Unreal Engine folder of this computer that can be found, each once."""
+    reg = _registry_engines() if reg is None else reg
     candidates: list[Path] = list(reg.values())
     for root in _settings_engine_roots():
         if _is_engine_dir(root):
@@ -187,7 +179,21 @@ def find_engine(repo: Path | None, proj_rel: str, cfg: dict | None = None) -> st
         if key not in seen:
             seen.add(key)
             uniq.append(c)
+    return uniq
 
+
+def find_engine(repo: Path | None, proj_rel: str, cfg: dict | None = None) -> str | None:
+    """Resolve the matching Unreal Engine install directory automatically when cfg['unreal_engine'] is unset."""
+    cfg = cfg or {}
+    if cfg.get("unreal_engine"):
+        return str(cfg["unreal_engine"])
+
+    assoc = _read_uproject_association(repo, proj_rel)
+    reg = _registry_engines()
+    if assoc and assoc in reg:
+        return str(reg[assoc])
+
+    uniq = installed_engines(reg)
     if not uniq:
         return None
     if assoc:

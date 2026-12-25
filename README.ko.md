@@ -16,7 +16,7 @@ Hermes 코어가 이미 제공하는 기능(파일 체크포인트 `/rollback`·
 
 | 플러그인 | 역할 | 지원 환경 |
 |---|---|---|
-| **`dev-kit`** (`0.4.1`) | 커밋 전 게이트, **`write_file` 생략·잘림 및 게임 에셋(`.uasset`/`.umap`/`.prefab`/`.meta`/`*.generated.h`) 보호 가드**, **게임 개발용 초경량 구문 검사(`quicklint`: `.uproject`/`.uplugin`, C++/C#/GDScript 괄호·`UPROPERTY` 매크로, `.ps1`)**, **긴 터미널 출력 8K 압축 + C++/UBT/MSVC/C# 컴파일 에러 요약 + API 환각·반복 에러 힌트**, **언리얼 크래시·로그 핵심 추출(`ue_log_tail` / `/dev crash`)**, **세션 인계 노트(`/dev handoff`)**, 언리얼 엔진 경로 자동 탐색, OS 로케일 자동 언어 선택, 과제 고정, `repo_map`, `code_impact`, `plan_check`, **증거 기반 코드 검토(`symbol_refs`: 이름을 쓰는 모든 곳을 코드·테스트·파일 이름·바이너리 에셋에서 찾고 주석·문자열 안의 것은 걸러냄, `shared_state`: 변수를 읽는 함수와 바꾸는 함수 표, `review new/check`: 인용·확신도·"안 쓰인다" 주장을 스크립트가 다시 확인하는 검토문 틀)** + 스킬 4종(`bug-verdict`, `code-review`, `dev-plan`, `plan-preview`) | Windows, macOS, Linux |
+| **`dev-kit`** (`0.4.1`) | 커밋 전 게이트(에셋이 아직 쓰는 언리얼 타입의 삭제 포함), **`write_file` 생략·잘림 및 게임 에셋(`.uasset`/`.umap`/`.prefab`/`.meta`/`*.generated.h`) 보호 가드**, **게임 개발용 초경량 구문 검사(`quicklint`: `.uproject`/`.uplugin`, C++/C#/GDScript 괄호·`UPROPERTY` 매크로, `.ps1`)**, **프로젝트에도 설치된 엔진에도 없는 언리얼 `#include` 경고**, **명령줄 스크립트가 폴더를 통째로 지우기 전 확인**, **긴 빌드 로그 압축(코드와 검색 결과는 남김) + C++/UBT/MSVC/C# 컴파일 에러 요약 + 실패한 언리얼 자동화 테스트와 이유 + API 환각·반복 에러 힌트**, **언리얼 크래시·로그 핵심 추출(`ue_log_tail` / `/dev crash`)**, **세션 인계 노트(`/dev handoff`)**, 언리얼 엔진 경로 자동 탐색, OS 로케일 자동 언어 선택, 과제 고정, `repo_map`, `code_impact`, `plan_check`, **증거 기반 코드 검토(`symbol_refs`: 이름을 쓰는 모든 곳을 코드·테스트·파일 이름·바이너리 에셋에서 찾고(언리얼 패키지는 헤더만 한 번 읽어 색인에 둠, 이름 여러 개를 한 번에) 주석·문자열 안의 것은 걸러냄, `shared_state`: 변수를 읽는 함수와 바꾸는 함수 표, `review new/check`: 인용·확신도·"안 쓰인다" 주장을 스크립트가 다시 확인하는 검토문 틀)** + 스킬 4종(`bug-verdict`, `code-review`, `dev-plan`, `plan-preview`) | Windows, macOS, Linux |
 | **`calculator`** (`1.0`) | 오프라인 공학용 계산기 도구(삼각함수 도/라디안, 로그, 복소수, 통계, 공학 표기). 로컬 모델의 암산 실수 방지. | Windows, macOS, Linux |
 | **`fresh-facts`** (`1.0`) | 매 턴 오늘 날짜·웹 검색 우선·계산/수식 포맷 리마인더 주입. 첨부 문서 본문은 제외해 무관한 오발동을 막습니다. | Windows, macOS, Linux |
 | **`unreal-autoindex`** (`2.1`) | 언리얼 프로젝트 자동 감지·다중 엔진(예: UE 5.3 / UE 5.8)별 독립 인덱싱·`unreal-rag` 인자 보정. Hermes 프로젝트 폴더(`session_cwd`)를 2단계로 확인해 언리얼 폴더 안에서 잡담해도 인덱싱이 튀지 않고, 비-언리얼 폴더에서는 전역 프로젝트로 폴백하지 않습니다. | Windows(전체 모드) / 전 OS(lite 모드) |
@@ -81,14 +81,19 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
 - `/dev config <키> <값>` — 저장소별 동작 설정
   - `gate`: `off | warn | block` (기본 `warn` — git 별칭, 같은 명령 안의 변수, `cd`로 옮겨 간 다른 저장소의 커밋도 검사)
   - `edit_guard`: `off | warn | approve | block` (기본 `block` — `write_file` 생략·잘림 덮어쓰기 및 `.uasset`/`.umap`/`.prefab`/`.meta`/`*.generated.h` 보호. 터미널에서 `>`, `tee`, `sed -i`, `Set-Content`로 이 파일에 쓰는 명령도 막습니다. `python -c`처럼 스크립트 안에서 쓰는 것은 알 수 없습니다)
-  - `output_trim`: `on | off` (기본 `on`, `output_trim_chars: 8000`, `output_trim_lines: 120` — C++/UBT/MSVC/C# 컴파일 에러 요약 포함. 전체 출력은 키와 비밀번호를 가린 채 `~/.dev-kit`에 저장하고 14일 뒤 지웁니다)
-  - `quicklint`: `on | off` (기본 `on` — `.uproject`/`.uplugin`, C++/C#/GDScript 괄호·매크로, `.ps1` 검사)
+  - `delete_guard`: `off | warn | approve | block` (기본 `approve` — 명령줄의 스크립트가 폴더를 통째로 지우려 할 때. `python -c "shutil.rmtree(...)"`, here-document, `fs.rm`을 쓰는 `node -e`, `rimraf`, 인코딩된 PowerShell 명령, `execute_code`. Hermes가 `rm -rf`처럼 사용자에게 묻습니다. 임시 폴더와 빌드 산출물은 그냥 두고, 파일 하나를 지우는 것은 메모만 붙입니다. **모든 우회를 막지는 못합니다.** 경로로 실행한 스크립트 파일, 실행 중에 만들어지는 이름, 컴파일된 프로그램은 알 수 없습니다)
+  - `output_trim`: `on | off` (기본 `on` — `output_trim_chars`(8,000자)까지는 자르지 않습니다. 더 긴 빌드·테스트 로그는 앞부분, 첫 오류 부근, 끝부분만 남기고(최대 `output_trim_lines` 120줄), 파일 내용·검색 결과·diff는 그 두 배쯤까지 남깁니다. 첫 줄에 빠진 줄 번호와 읽는 방법이 나옵니다. 전체 출력은 키와 비밀번호를 가린 채 `~/.dev-kit`에 저장하고 14일 뒤 지웁니다)
+  - `quicklint`: `on | off` (기본 `on` — `.uproject`/`.uplugin`, C++/C#/GDScript 괄호·매크로, `.ps1`, 언리얼 C++의 없는 include 검사)
   - `answer_check`: `on | off` (기본 `on` — 답에 적힌 `파일:줄`을 지금 파일과 대조해 맞지 않는 위치를 답 밑에 적고, code-review 검사를 건너뛴 답이면 그렇게 표시. 답 내용은 바꾸지 않음)
   - `lang`: `auto | ko | en` (기본 `auto` — 설치할 때 고른 언어, 없으면 OS 언어)
 
 ### git이 없는 프로젝트
 
 코드 검토, 계획 작성·검사, `repo_map`·`code_impact`·`symbol_refs`·`shared_state`는 git 저장소가 아니거나 `.git`이 깨진 프로젝트에서도 폴더를 직접 읽어 동작합니다. 커밋 게이트, 커밋 판정, 변경 이력은 git이 있어야 합니다.
+
+### 에셋 검색의 범위
+
+`symbol_refs`는 `.uasset`/`.umap`의 헤더에서 클래스·속성·함수 이름을 찾습니다. 데이터 안의 글자(문자열 값, HLSL 코드)는 찾지 않습니다. `full_assets: true`를 넘기면 파일 전체를 읽지만 훨씬 오래 걸립니다.
 
 ### 스킬 잠그기 (선택)
 

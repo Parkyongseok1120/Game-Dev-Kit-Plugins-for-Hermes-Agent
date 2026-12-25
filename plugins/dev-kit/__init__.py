@@ -4,16 +4,18 @@ the /dev chat command and `hermes dev-kit`.
 Non-overlapping by design with Hermes core (which already provides /rollback checkpoints, dangerous
 terminal command approval, and built-in linters for .py/.json/.yaml/.toml/.js/.ts/.go/.rs):
 
-    pre_tool_call              edit_guard (write_file truncation/placeholder & game-engine asset guard),
-                               and commit gate on `git commit`
-    transform_tool_result      game-dev quicklint (.uproject/.uplugin/C++/C#/GD/.ps1), edit_guard warn,
-                               commit gate findings & task completion; code-review opened / saved log read: a reminder
+    pre_tool_call              edit_guard (write_file truncation/placeholder & game-engine asset guard), delete_guard
+                               (a script on the command line deletes a folder), and commit gate on `git commit`
+    transform_tool_result      game-dev quicklint (.uproject/.uplugin/C++/C#/GD/.ps1), missing Unreal includes, edit_guard
+                               warn, commit gate findings & task completion; code-review opened / saved log read / a delete
+                               refused: a reminder
     transform_llm_output       the final answer's file:line compared with the files, and a skipped review check named
     pre_verify                 a turn that edited files is about to end: the gate on current changes, once
-    pre_llm_call               task anchor + one-shot /dev handoff note on new sessions
+    pre_llm_call               task anchor + one-shot /dev handoff note on new sessions + ready tool calls for questions
+                               about uses, plans, structure and cleanups
     on_session_start           marks a new conversation so its first turn hears about handoff/unfinished task
-    transform_terminal_output  local-LLM 8K/120-line output trim, C++/UBT/MSVC/C# error summary,
-                               cross-edit recurring-error & API-mismatch hints
+    transform_terminal_output  long build logs cut down (code and search results stay), C++/UBT/MSVC/C# error and failed
+                               Unreal test summary, cross-edit recurring-error & API-mismatch hints
 
 Every hook keeps its own time budget and never fails the user's work.
 """
@@ -60,7 +62,7 @@ config = _m("config")
 gitio = _m("gitio")
 msg = _m("msg")
 status = _m("status")
-editguard = _m("editguard")
+editguard, delguard = _m("editguard"), _m("delguard")
 trim = _m("trim")
 rootfinder = _m("folder")
 answercheck = _m("answercheck")
@@ -68,6 +70,7 @@ quicklint = _m("quicklint")
 handoff = _m("handoff")
 refs = _m("refs")
 uecrash = _m("uecrash")
+includes = _m("includes")
 cli = _m("__main__")
 util = _m("util")
 t = msg.t
@@ -77,6 +80,8 @@ _lock = threading.Lock()
 _pending = {}            # tool_call_id -> [(repo, gate result, decision)]: read back by transform_tool_result
 _edit_paths = {}         # tool_call_id -> (repo, path, optional warn text): post-edit quicklint/warn
 _fresh = set()           # conversations that just started
+_refused = {}            # session id -> True: Hermes refused a delete in it
+_hinted = {}             # session id -> the kinds of hints it has had
 _errors = []             # the kit's own recent errors: (time, hook, text)
 _cwd_of = {}             # session_id -> workspace seen during a turn: /dev commands get no cwd scope from Hermes
 _turns = {}              # turn_id (or session_id) -> what this turn did: {"review": bool, "checked": str, "folders": [...]}
@@ -209,11 +214,22 @@ def on_pre_tool_call(tool_name="", args=None, task_id="", session_id="", tool_ca
             _note_error("pre_tool_call edit", exc)
         return None
 
+    if tool_name == "execute_code" and isinstance(args, dict) and isinstance(args.get("code"), str):
+        note = _delete_check(args["code"], lambda: _session_folder(task_id, session_id), session_id, code=True)
+        if note and note["action"] == "warn":
+            _keep(tool_call_id, [(None, None, {"message": note["message"]})])
+        return note if note and note["action"] != "warn" else None
+
     if tool_name != TERMINAL or not isinstance(args, dict):
         return None
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         return None
+    note = _delete_check(command, lambda: _command_folder(args, task_id), session_id)
+    if note and note["action"] != "warn":
+        return note
+    if note:
+        _keep(tool_call_id, [(None, None, {"message": note["message"]})])
     note = None
     if editguard.may_write(command):
         try:
@@ -233,6 +249,37 @@ def on_pre_tool_call(tool_name="", args=None, task_id="", session_id="", tool_ca
     except Exception as exc:                          # the kit's own failure never blocks the user's commit
         _note_error("pre_tool_call", exc)
         return None
+
+
+def _delete_check(text, folder_of, session_id, code=False):
+    if not delguard.may_delete(text):
+        return None
+    try:
+        folder = folder_of()
+        with _lock:
+            refused = session_id in _refused
+        return delguard.check(text, folder, _load_cfg(_repo_of(folder)), refused, code)
+    except Exception as exc:
+        _note_error("pre_tool_call delete", exc)
+        return None
+
+
+def _delete_refused(tool_name, args, result, session_id):
+    """Hermes refused a delete: its own message asks for "an alternative approach", which a model reads as another way to delete."""
+    if tool_name != TERMINAL or not isinstance(args, dict) or not isinstance(result, str) or '"blocked"' not in result:
+        return None
+    if not delguard.direct(str(args.get("command") or "")) or delguard.mode_of(_load_cfg(None)) == "off":
+        return None
+    try:
+        if json.loads(result).get("status") != "blocked":
+            return None
+    except (ValueError, AttributeError):
+        return None
+    with _lock:
+        _refused[session_id] = True
+        while len(_refused) > 50:
+            _refused.pop(next(iter(_refused)))
+    return t("delguard.refused")
 
 
 def _keep(tool_call_id, items):
@@ -399,6 +446,10 @@ def on_transform_tool_result(tool_name="", args=None, result=None, tool_call_id=
         note = _follow_turn(tool_name, args, result, turn_id or session_id)
     except Exception as exc:
         _note_error("follow turn", exc)
+    try:
+        note = "\n".join(x for x in (note, _delete_refused(tool_name, args, result, session_id)) if x)
+    except Exception as exc:
+        _note_error("delete refused", exc)
     out = _tool_notes(tool_name, result, tool_call_id)
     if not note:
         return out
@@ -456,6 +507,9 @@ def _tool_notes(tool_name, result, tool_call_id):
                 ql = quicklint.check_file(target, cfg)
                 if ql:
                     notes.append(ql)
+                inc = includes.check_file(target, cfg)
+                if inc:
+                    notes.append(inc)
             if not notes:
                 return None
             text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
@@ -464,7 +518,7 @@ def _tool_notes(tool_name, result, tool_call_id):
             _note_error("quicklint", exc)
             return None
 
-    if tool_name != TERMINAL:
+    if tool_name not in (TERMINAL, "execute_code"):
         return None
     with _lock:
         kept = _pending.pop(tool_call_id, None)
@@ -533,6 +587,15 @@ def _verify_changes(session_id, changed_paths):
     return {"action": "continue", "message": t("hook.verify.head") + "\n" + "\n\n".join(parts)}
 
 
+def _hints_of(session_id):
+    """The kinds of hints this session has had (see refs.hint)."""
+    with _lock:
+        seen = _hinted.setdefault(session_id, set())
+        while len(_hinted) > 200:
+            _hinted.pop(next(iter(_hinted)))
+        return seen
+
+
 def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=False, turn_id="", **kwargs):
     try:
         _begin_turn(turn_id or session_id, user_message, session_id)
@@ -554,9 +617,12 @@ def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=Fa
             box["text"] = anchor.reminder(repo, cfg, session_id, first)
             if started:
                 box["started"] = t("hook.started", started["id"], started["sheet"])
-            box["refs"] = refs.hint(user_message) if isinstance(user_message, str) else None
+            box["refs"] = refs.hint(user_message, _hints_of(session_id)) if isinstance(user_message, str) else None
             if first:
                 box["handoff"] = handoff.take_for_new_session(repo)
+                if uecrash.find_ue_project_root(folder) is not None:      # so that the first commit and the first edit need not wait
+                    _m("deltypes").warm(repo)
+                    includes.warm(folder, cfg)
         _, err = gate.run_budgeted(lambda: work(), min(_budget(cfg), 2.0))
         if err:
             _note_error("pre_llm_call", err)
@@ -678,19 +744,23 @@ SYMBOL_REFS = {
     "description": (
         "Every place a name is referred to, so that 'unused', 'never called' and 'nothing references it' are checked, "
         "not guessed: definitions, uses in code and in tests (comments and strings left out), files with the name in "
-        "their file name, and a byte search of engine assets and data files (.uasset/.umap, Unity .prefab/.asset, Godot "
-        ".tscn/.tres, json/ini/yaml). Give a folder or file instead to see what outside it uses the definitions inside "
-        "(before deleting a Legacy folder). Ends with a one-line conclusion. The result is recorded for review check. Read-only."
+        "their file name, and engine assets and data files (.uasset/.umap, Unity .prefab/.asset, Godot .tscn/.tres, "
+        "json/ini/yaml). Several names in `targets` cost about as much as one and give one line each: use that instead of "
+        "a loop or a script of your own. Give a folder or file as target to see what outside it uses the definitions "
+        "inside (before deleting a Legacy folder). Ends with a conclusion. The result is recorded for review check. Read-only."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "target": {"type": "string", "description": "A symbol (Name, Class::Name) or a folder/file path inside the repository."},
-            "assets": {"type": "boolean", "description": "Also search asset and data files (default true; slower on big Content folders)."},
-            "limit": {"type": "integer", "description": "Most lines per group. Default 40."},
+            "target": {"type": "string", "description": "A symbol (Name, Class::Name) or a folder/file path inside the repository. Lists every place."},
+            "targets": {"type": "array", "items": {"type": "string"},
+                        "description": "Several symbols or paths at once (up to 40): one line per name. Use this or target."},
+            "assets": {"type": "boolean", "description": "Also search asset and data files (default true)."},
+            "full_assets": {"type": "boolean", "description": "Read Unreal assets whole, not only the names in their header: finds "
+                            "text inside string values and HLSL too. Default false; can take a minute."},
+            "limit": {"type": "integer", "description": "Most lines per group for one target. Default 40."},
             "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
         },
-        "required": ["target"],
     },
 }
 SHARED_STATE = {
@@ -848,7 +918,11 @@ def _symbol_refs(params=None, task_id="", session_id="", **kwargs):
     def work(repo, cfg, p):
         r = _m("refs")
         assets = str(p.get("assets")).lower() not in ("false", "0", "no")
-        return r.render_refs(r.refs(repo, cfg, _need(p, "target", "AMyWeapon"), assets=assets), _limit(p, 40))
+        full = str(p.get("full_assets")).lower() in ("true", "1", "yes")
+        names = r.targets_of(repo, p.get("targets"), p.get("target"))
+        if len(names) > 1:
+            return r.render_many(r.many(repo, cfg, names, assets, full))
+        return r.render_refs(r.refs(repo, cfg, names[0] if names else _need(p, "target", "AMyWeapon"), assets, full), _limit(p, 40))
     return _run_tool("symbol_refs", params, task_id, session_id, work)
 
 

@@ -41,6 +41,11 @@ NOT_TYPE = re.compile(r"(?:^|[^\w])(?:return|new|throw|await|yield|else|case|typ
 DEF_WORDS = re.compile(r"\b(?:class|struct|enum|interface|trait|union|record|def|func|fn|function|type|signal|class_name)\s+$")
 
 
+# `git grep -I` skips binary files, but only after opening each one: seconds in a repository with thousands of assets.
+BINARY = ("uasset", "umap", "ubulk", "uexp", "png", "jpg", "jpeg", "tga", "psd", "exr", "hdr", "dds", "gif", "fbx", "blend", "wav",
+          "mp3", "ogg", "mp4", "mov", "dll", "exe", "pdb", "lib", "obj", "so", "dylib", "zip", "7z", "ttf", "otf")
+
+
 def _grep(repo: Path, *words: str) -> dict:
     """{path: [(line number, text)]} of whole-word hits in the working tree (tracked and untracked, not ignored)."""
     if folder.is_plain(repo):
@@ -48,7 +53,8 @@ def _grep(repo: Path, *words: str) -> dict:
     args = []
     for w in words:
         args += ["-e", w]
-    cp = run_git(repo, "grep", "-n", "-w", "-I", "-z", "--untracked", *args)
+    cp = run_git(repo, "grep", "-n", "-w", "-I", "-z", "--untracked", *args,
+                 "--", ".", *(":(exclude,icase)*." + x for x in BINARY))
     if cp.returncode > 1:                            # 1 is "no hits"; an error must not read as "no uses"
         raise Fail(t("git.failed", "grep", cp.stderr.decode("utf-8", "replace").strip()))
     out: dict = defaultdict(list)
@@ -95,12 +101,23 @@ def _word_in(code: str, word: str) -> bool:
     return bool(re.search(r"(?<![\w$])%s(?![\w$])" % re.escape(word), code))
 
 
-def symbol_impact(repo: Path, cfg: dict, data: dict, symbol: str) -> dict:
+def words_of(cfg: dict, files: list, symbol: str) -> list:
+    """The word to search for a symbol, and the names the engine derives from it."""
     word = re.split(r"::|\.", symbol)[-1]
     if not re.fullmatch(r"[A-Za-z_$][\w$]*", word or ""):
         raise Fail(t("impact.badsym", symbol))
+    prof = profiles.active(cfg, files)
+    return [word] + (list(prof.related_names(word)) if prof is not None and hasattr(prof, "related_names") else [])
+
+
+def symbol_impact(repo: Path, cfg: dict, data: dict, symbol: str, *, hits: dict | None = None, masks: dict | None = None,
+                  around: bool = True) -> dict:
+    """hits: the result of one _grep for several symbols; masks: {path: (lines, masked lines)} they share;
+    around=False leaves out the includers, the files that change together and the related tests."""
+    words = words_of(cfg, list(data["files"]), symbol)
+    word = words[0]
     prof = profiles.active(cfg, list(data["files"]))
-    words = [word] + (list(prof.related_names(word)) if prof is not None and hasattr(prof, "related_names") else [])
+    masks = {} if masks is None else masks
     defs = []
     for p, items in data["defs"].items():
         for no, kind, name in items:
@@ -108,7 +125,11 @@ def symbol_impact(repo: Path, cfg: dict, data: dict, symbol: str) -> dict:
             if last in words and (symbol == word or name == symbol or name.endswith(symbol)
                                   or name.endswith(symbol.rsplit("::", 1)[0] + "::" + last)):
                 defs.append([p, no, kind, name])
-    hits = _grep(repo, *words)
+    if hits is None:
+        hits = _grep(repo, *words)
+    else:
+        mine = re.compile(r"(?<![\w$])(?:%s)(?![\w$])" % "|".join(re.escape(w) for w in words))
+        hits = {p: kept for p, kept in ((p, [r for r in rows if mine.search(r[1])]) for p, rows in hits.items()) if kept}
     places = []
     dropped = 0
     docs: Counter = Counter()
@@ -120,9 +141,11 @@ def symbol_impact(repo: Path, cfg: dict, data: dict, symbol: str) -> dict:
         if not lang_name:
             docs[path] += len(rows)
             continue
-        lines = _read(repo, path)
         lang = Lang(path)
-        mask = code_mask(lines, lang) if (lang.brace or lang.indent) else lines
+        if path not in masks:
+            lines = _read(repo, path)
+            masks[path] = (lines, code_mask(lines, lang) if (lang.brace or lang.indent) else lines)
+        lines, mask = masks[path]
         kind = kind_of(path)
         header = os.path.splitext(path)[1].lower() in HEADERS
         for no, text in rows:
@@ -143,7 +166,7 @@ def symbol_impact(repo: Path, cfg: dict, data: dict, symbol: str) -> dict:
             places.append({"path": path, "line": no, "role": role, "text": short(text.strip(), 160), "marks": marks})
     def_files = sorted({p for p, _, _, _ in defs})
     return {"symbol": symbol, "word": word, "words": words, "defs": sorted(defs), "places": places, "dropped": dropped, "docs": dict(docs),
-            "def_files": def_files, **_around(data, set(def_files))}
+            "def_files": def_files, **(_around(data, set(def_files)) if around else {})}
 
 
 def _around(data: dict, members: set) -> dict:

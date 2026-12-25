@@ -1,6 +1,7 @@
-"""Compact Unreal Engine crash & log extractor (ue_log_tail tool and /dev crash).
+"""Compact Unreal Engine crash & log extractor (ue_log_tail tool and /dev crash), and which automation tests failed
+and why (also used for the output of a terminal command and by `verify`).
 
-Reads only the tail of huge Saved/Logs/*.log files (up to 512 KiB) and the newest
+Reads only the tail of huge Saved/Logs/*.log files (up to 512 KiB, 8 MiB for test results) and the newest
 Saved/Crashes/*/CrashContext.runtime-xml so a 50+ MB Unreal log never explodes a local model's context.
 """
 from __future__ import annotations
@@ -15,6 +16,7 @@ from .msg import t
 from .util import Fail, decode, native_path, say, short, span, when
 
 TAIL_BYTES = 512 * 1024  # 512 KiB max read from the end of a log file
+TEST_TAIL_BYTES = 8 * 1024 * 1024  # results of a test run are spread over the whole log
 _FATAL_RE = re.compile(
     r"(?i)\b(?:Fatal error|Assertion failed|Ensure condition failed|Unhandled Exception|"
     r"EXCEPTION_ACCESS_VIOLATION|Critical error|LogWindows:\s*Error)\b|^\S*Log\w+:\s*Fatal:"
@@ -27,6 +29,121 @@ _ENGINE_FRAME_PREFIXES = (
     "UnrealEditor_RHI", "UnrealEditor_D3D12RHI", "UnrealEditor_Projects",
     "KERNEL32", "ntdll", "ucrtbase", "VCRUNTIME",
 )
+
+
+# ------------------------------------------------------------------ automation tests
+# Written by the engine (AutomationControllerManager.cpp): "Test Started. Name={} Path={}", then "Test Completed.
+# Result={} Name={} Path={}", then the messages of that test between "BeginEvents: <path>" and "EndEvents: <path>".
+_GREP_NO = re.compile(r"^(?:\S+?:)?\d+[:-](?=\s*(?:\[\d{4}\.|Log[A-Z]))")          # the line numbers of grep -n
+_T_START = re.compile(r"^LogAutomationController:.*?Test Started\. Name=\{(.*?)\} Path=\{(.*?)\}")
+_T_DONE = re.compile(r"^LogAutomationController:.*?Test Completed\. Result=\{(\w+)\} Name=\{(.*?)\} Path=\{(.*?)\}")
+_T_EVENTS = re.compile(r"^LogAutomationController:(?: \w+:)? (Begin|End)Events: (.+?)\s*$")
+_T_ERROR = re.compile(r"^LogAutomationController: Error: (.+)$")
+_UE_CAT = re.compile(r"^(Log\w+): (?:(?:Error|Fatal|Warning|Display): )?(.*)$")
+_CRASH = re.compile(r"^(?:Log\w+: (?:Error|Fatal): )?(?:appError called: )?((?:Assertion failed|Fatal error|Unhandled Exception)\b.*)$")
+_ENSURE = re.compile(r"^(?:Log\w+: (?:Error|Warning): )?(Ensure condition failed: .*)$")
+_WHERE = re.compile(r"\s*\[File:\s*(?:[^\]]*[\\/])?([^\\/\]]+)\]\s*\[Line:\s*(\d+)\s*\]\s*")
+_TEST_FILE = re.compile(r"\[(?:[^\]]*[\\/])([^\\/\]]+\(\d+\))\]")
+
+
+def _brief(text: str, limit: int = 300) -> str:
+    """The message with the file's name in place of its whole path: [File:D:\\build\\...\\X.cpp] [Line: 3] -> [X.cpp:3]."""
+    text = _WHERE.sub(lambda m: " [%s:%s] " % m.groups(), text)
+    return short(_TEST_FILE.sub(lambda m: "[%s]" % m.group(1), text).strip(), limit)
+
+
+def test_report(lines: list, ended: bool = True) -> dict | None:
+    """Which automation tests failed and why, from the lines of a log or of a command's output. None when they hold no
+    failed test, no crash and no failed ensure. ended: the program is no longer running, so that a test without a
+    result did not finish."""
+    state: dict = {}                               # path -> "run" | "ok" | "fail"
+    errors: dict = {}                              # path -> [message]
+    crashes: list = []                             # [text, the test that was running]
+    ensures: dict = {}                             # text -> None, in order
+    running = events = None
+    clean = [_STAMP.sub("", _GREP_NO.sub("", ln)) for ln in lines]
+
+    def reason(i: int, text: str) -> str:
+        """The engine writes the message of a check on the line after it, in the same category."""
+        cat = _UE_CAT.match(clean[i])
+        for nxt in clean[i + 1:i + 3]:
+            m = _UE_CAT.match(nxt)
+            if m and cat and m.group(1) == cat.group(1) and m.group(2).strip():
+                more = m.group(2).strip()
+                if not re.match(r"(?i)(?:\[callstack\]|stack:|===|handled ensure|error reporting|assertion failed|appError)", more):
+                    return _brief(text) + " - " + _brief(more, 200)
+                break
+        return _brief(text)
+
+    for i, ln in enumerate(clean):
+        if len(ln) > 4000:
+            ln = ln[:4000]
+        if ln.startswith("LogAutomationController:"):
+            m = _T_START.match(ln)
+            if m:
+                running = m.group(2) or m.group(1)
+                state.setdefault(running, "run")
+                continue
+            m = _T_DONE.match(ln)
+            if m:
+                path = m.group(3) or m.group(2)
+                word = m.group(1).lower()
+                state[path] = "fail" if word.startswith("fail") else "ok" if word.startswith(("succ", "pass")) else "skip"
+                running = None
+                events = path if state[path] == "fail" else None
+                continue
+            m = _T_EVENTS.match(ln)
+            if m:
+                events = m.group(2) if m.group(1) == "Begin" else None
+                continue
+            m = _T_ERROR.match(ln)
+            if m and events:
+                errors.setdefault(events, []).append(m.group(1))
+                continue
+        m = _CRASH.match(ln)
+        if m and (ln.startswith("Log") or "[File:" in ln):
+            crashes.append([reason(i, m.group(1)), running])
+            continue
+        m = _ENSURE.match(ln)
+        if m:
+            ensures.setdefault(reason(i, m.group(1)[len("Ensure condition failed: "):]))
+    failed = [p for p, s in state.items() if s == "fail"]
+    crashed = {test for _, test in crashes if test and state.get(test) == "run"}
+    still = [p for p, s in state.items() if s == "run" and (ended or p in crashed)]
+    # the same crash is written several times: the text with the reason first, then without
+    seen: dict = {}
+    for text, test in crashes:
+        key = text.split(" - ")[0]
+        if key not in seen or len(text) > len(seen[key][0]):
+            seen[key] = [text, test if test in crashed else seen.get(key, [0, None])[1]]
+    if not failed and not seen and not ensures and not (still and any(s == "ok" for s in state.values())):
+        return None
+    return {"passed": sum(1 for s in state.values() if s == "ok"),
+            "failed": [{"test": p, "errors": list(dict.fromkeys(_brief(e) for e in errors.get(p, ())))[:20]} for p in failed[:50]],
+            "open": [{"test": p, "crash": p in crashed} for p in still],
+            "crashes": list(seen.values()), "ensures": list(ensures), "tests": len(state)}
+
+
+def render_tests(rep: dict, max_tests: int = 12) -> str:
+    """A few lines: every failed test with its first messages, the test during which the editor crashed, ensures."""
+    L = [t("uetest.head", rep["passed"], len(rep["failed"]), len(rep["open"])) if rep["tests"] else t("uetest.head.notests")]
+    for item in rep["failed"][:max_tests]:
+        L.append(t("uetest.failed", item["test"]))
+        L += ["      " + e for e in item["errors"][:3]] or [t("uetest.noreason")]
+        if len(item["errors"]) > 3:
+            L.append(t("uetest.more.err", len(item["errors"]) - 3))
+    if len(rep["failed"]) > max_tests:
+        L.append(t("uetest.more", len(rep["failed"]) - max_tests))
+    told = set()
+    for item in rep["open"][:max_tests]:
+        L.append(t("uetest.open.crash" if item["crash"] else "uetest.open", item["test"]))
+        for i, (text, test) in enumerate(rep["crashes"]):
+            if test == item["test"]:
+                told.add(i)
+                L.append("      " + text)
+    L += [t("uetest.fatal", text) for i, (text, _) in enumerate(rep["crashes"]) if i not in told][:3]
+    L += [t("uetest.ensure", e) for e in rep["ensures"][:3]]
+    return "\n".join(L)
 
 
 def find_ue_project_root(folder: str | Path) -> Path | None:
@@ -204,7 +321,14 @@ def summarize(folder: str | Path, *, max_lines: int = 25) -> dict:
 
 
 def _extract_log_highlights(log_path: Path, max_lines: int = 25) -> dict:
-    lines = _read_tail_lines(log_path)
+    lines = _read_tail_lines(log_path, TEST_TAIL_BYTES)
+    tests = test_report(lines)
+    used = 0
+    for at in range(len(lines) - 1, -1, -1):           # the error lines come from the last 512 KiB only
+        used += len(lines[at]) + 1
+        if used > TAIL_BYTES:
+            lines = lines[at + 1:]
+            break
     # Which lines to show when there are more than fit: the last fatal ones first (that is what ended the run), then the
     # first errors (often the cause), then the newest. Shown in the order of the log.
     fatal, errors, seen = [], [], set()
@@ -243,6 +367,7 @@ def _extract_log_highlights(log_path: Path, max_lines: int = 25) -> dict:
         "errors": hits,
         "more_errors": missed,
         "tail": tail,
+        "tests": tests if tests and tests["tests"] else None,
     }
 
 
@@ -283,6 +408,8 @@ def render(data: dict) -> str:
 
     if log:
         lines.append(t("uecrash.log_file", log["file"], log.get("size_kb", 0)) + _when(log))
+        if log.get("tests"):
+            lines += ["  " + ln for ln in render_tests(log["tests"]).splitlines()]
         if log.get("errors"):
             lines.append(t("uecrash.log_errors", len(log["errors"])))
             for e in log["errors"]:

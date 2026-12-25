@@ -7,8 +7,10 @@ Tests:
                    & *.generated.h protection
       * quicklint: .uproject/.uplugin JSON check, C++/C#/GDScript bracket & UPROPERTY macro check,
                    and intentional non-overlap on .py/.json/.yaml (handled by Hermes core)
-      * trim: long terminal output trimming, C++/UBT/MSVC/C# compiler error summary & template-note
-              collapsing, cross-edit recurring-error loop hint, API-mismatch hint
+      * trim: long build logs cut down while code and search results stay, C++/UBT/MSVC/C# compiler error summary &
+              template-note collapsing, failed Unreal tests, cross-edit recurring-error loop hint, API-mismatch hint
+      * assetindex / refs: names from Unreal package headers, several names in one call, ready calls for plans & cleanups
+      * deltypes / includes / delguard: deleted types that assets use, includes that do not exist, deletes inside scripts
       * uecrash: CrashContext.runtime-xml & Saved/Logs/*.log compact extraction
       * profiles/unreal: automatic UE install matching from .uproject EngineAssociation
       * config: OS locale auto-detection (ko / en)
@@ -611,7 +613,8 @@ class TestAnswerCheck(unittest.TestCase):
 
         def names(message):
             text = (self.plugin.on_pre_llm_call(session_id="h", turn_id=message, user_message=message) or {}).get("context") or ""
-            return [c["arguments"]["target"] for c in json.loads(text[text.index('{"calls'):text.rindex("}") + 1])["calls"]] if '{"calls' in text else []
+            calls = json.loads(text[text.index('{"calls'):text.rindex("}") + 1])["calls"] if '{"calls' in text else []
+            return [n for c in calls for n in c["arguments"].get("targets") or [c["arguments"]["target"]]]
         self.assertEqual(names("Source/Door.h 의 PlayCreakSound를 지워도 돼? ADoor::Reset은 쓰는 곳이 있어?"), ["PlayCreakSound", "ADoor::Reset"])
         self.assertEqual(names("is OpenDoor unused?"), ["OpenDoor"])
         for quiet in ("GetHp를 참조해서 함수 하나 만들어줘", "README.md 지워도 돼?", "OpenDoor 함수 고쳐줘", "안녕"):
@@ -1436,6 +1439,437 @@ class TestBothLanguages(unittest.TestCase):
         with self.util.capture():
             rec = verify.execute(self.repo, "test", cfg, [], timeout=60)
         self.assertNotIn(key, Path(rec["log"]).read_text(encoding="utf-8", errors="replace"))
+
+
+def _package(names, body=b"", ue5=1009):
+    """An Unreal package as far as the kit reads it: the summary with its header size, length-prefixed names, the data."""
+    def i32(n):
+        return n.to_bytes(4, "little", signed=True)
+    rows = b"".join(i32(len(n) + 1) + n.encode() + b"\0" + b"\1\2\3\4" for n in names)
+    head = i32(0x9E2A83C1 - (1 << 32)) + i32(-8) + i32(864) + i32(522) + i32(ue5) + i32(0) + i32(0)
+    size = len(head) + 4 + 40 + len(rows)
+    return head + i32(size) + b"\1" * 40 + rows + body
+
+
+class _Game(unittest.TestCase):
+    """A small Unreal project in a repository of its own, driven through the hooks and tools that Hermes calls."""
+    HERO = "#pragma once\n#include \"CoreMinimal.h\"\nUCLASS(Blueprintable)\nclass GAME_API AHero : public AActor\n{\n    GENERATED_BODY()\npublic:\n    void Jump();\n};\n"
+    ITEM = "#pragma once\nUSTRUCT(BlueprintType)\nstruct GAME_API FItemRow\n{\n    GENERATED_BODY()\n};\n"
+
+    @classmethod
+    def setUpClass(cls):
+        cls._env = {k: os.environ.get(k) for k in ("DEVKIT_HOME", "DEVKIT_LANG")}
+        os.environ.pop("DEVKIT_LANG", None)
+        cls._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.dk = _load("devkit_" + cls.__name__, PLUGINS / "dev-kit" / "__init__.py")
+
+        class Ctx:
+            cwd, cfg = "", {}
+
+            def session_cwd(self):
+                return self.cwd
+
+            def get_config(self, key, default=None):
+                return self.cfg.get(key, default)
+        cls.ctx = cls.dk._ctx = Ctx()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.dk._ctx = None
+        for k, v in cls._env.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        cls._td.cleanup()
+
+    def setUp(self):
+        self.box = Path(tempfile.mkdtemp(dir=self._td.name)).resolve()
+        os.environ["DEVKIT_HOME"] = str(self.box / "home")
+        self.r = self.box / "Game"
+        self.write("Game.uproject", '{"FileVersion": 3, "EngineAssociation": "5.8", "Modules": [{"Name": "Game", "Type": "Runtime"}]}')
+        self.write("Source/Game/Game.Build.cs", "public class Game : ModuleRules {}\n")
+        self.write("Source/Game/Hero.h", self.HERO)
+        self.write("Source/Game/Hero.cpp", '#include "Hero.h"\nvoid AHero::Jump() {}\n')
+        self.write("Source/Game/Item.h", self.ITEM)
+        self.write("Content/BP_Hero.uasset", _package(["/Script/Game", "Hero", "/Script/Game.Hero", "Default__Hero"], b"\0" * 2000))
+        self.write("Content/Maps/Town.umap", _package(["/Script/Game", "Hero", "Lamp"], b"OnlyInTheBody\0" * 5))
+        self.write("Content/T_Lamp.uasset", _package(["/Script/Engine", "Texture2D"]))
+        _git(self.r, "init", "-b", "main")
+        for k, v in (("user.email", "t@example.com"), ("user.name", "T"), ("core.autocrlf", "false")):
+            _git(self.r, "config", k, v)
+        self.save("init")
+        self.ctx.cwd, self.ctx.cfg = str(self.r), {"lang": "ko"}
+        self.dk._errors.clear()
+
+    def tearDown(self):
+        self.assertFalse(self.dk._errors, self.dk._errors)
+
+    def write(self, rel, data):
+        p = self.r / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return p
+
+    def save(self, message):
+        _git(self.r, "add", "-A")
+        _git(self.r, "commit", "-m", message)
+
+    def both(self, work):
+        """The same in Korean and in English: [text, text]."""
+        out = []
+        for lang in ("ko", "en"):
+            self.ctx.cfg = dict(self.ctx.cfg, lang=lang)
+            out.append(work())
+        self.ctx.cfg = dict(self.ctx.cfg, lang="ko")
+        return out
+
+
+class TestOutputKeepsWhatIsNeeded(_Game):
+    """Trimming: code and search results stay whole, long build logs still get short, failed tests are named."""
+
+    def shown(self, command, output, code=0):
+        out = self.dk.on_transform_terminal_output(command=command, output=output, returncode=code, session_id="s")
+        return output if out is None else out
+
+    def test_code_and_search_results_are_not_cut_to_a_few_lines(self):
+        code = "".join("    Row%03d = Read(%d);\n" % (i, i) for i in range(300))            # 7,200 characters
+        search = "".join("Source/Game/Hero.cpp:%d:    Health -= %d;\n" % (i, i) for i in range(250))    # 11,000
+        for command, text in (("cat Source/Game/Big.cpp", code), ("sed -n 1,300p Big.cpp", code), ("python show.py", code), ("make list", code),
+                              ("grep -rn Health Source", search), ("git diff", search), ("Get-Content Big.cpp", search),
+                              ("cd Source && rg -n Health | head -300", search)):
+            with self.subTest(command):
+                self.assertEqual(self.shown(command, text).strip(), text.strip())
+
+    def test_a_long_log_is_still_reduced_and_says_how_to_read_the_rest(self):
+        log = "".join("[%d/2000] Compile [x64] Module.Game.%d.cpp\nStep %d took %d ms\n" % (i, i, i, i * 7) for i in range(1, 1200)) + \
+            "C:\\Game\\Hero.cpp(12,5): error C2065: 'Helth': undeclared identifier\n" + \
+            "".join("Step %d took %d ms\n" % (i, i * 7) for i in range(1200, 2000)) + "Result: Failed (OtherCompilationError)\n"
+        for text, words in zip(self.both(lambda: self.shown("Build.bat GameEditor Win64 Development", log, 6)), ("여기에 없는 줄", "Lines not shown here")):
+            self.assertIn(words, text)
+            self.assertLess(len(text), 9000)
+            self.assertLess(text.count("\n"), 130)
+            self.assertIn("C2065", text)
+            self.assertIn("Result: Failed", text)
+            calls = re.findall(r'read_file (\{.*?\})', text)
+            self.assertTrue(calls, text[:600])
+            ask = json.loads(calls[0])
+            saved = Path(ask["path"]).read_text(encoding="utf-8").splitlines()
+            first = saved[ask["offset"] - 1]
+            self.assertNotIn(first + "\n", text)                    # the call starts at a line that is not shown
+            self.assertEqual(len(saved), log.count("\n"))
+
+    def test_long_code_keeps_most_of_what_fits(self):
+        code = "".join("    Row%04d = Read(%d);\n" % (i, i) for i in range(4000))            # 100,000 characters
+        text = self.shown("cat Big.cpp", code)
+        self.assertGreater(len(text), 14000)
+        self.assertLess(len(text), 20000)
+        self.assertIn("Row0000", text)
+        self.assertIn("Row3999", text)
+
+    LOG = """[2026.12.25-10.00.01:001][  1]LogAutomationController: Display: Test Started. Name={Save slot} Path={Game.Save.Slot}
+[2026.12.25-10.00.01:002][  1]LogAutomationController: Display: Test Completed. Result={Success} Name={Save slot} Path={Game.Save.Slot}
+[2026.12.25-10.00.02:001][  2]LogAutomationController: Display: Test Started. Name={Load slot} Path={Game.Save.Load}
+[2026.12.25-10.00.02:003][  2]LogAutomationController: Error: Test Completed. Result={Fail} Name={Load slot} Path={Game.Save.Load}
+[2026.12.25-10.00.02:004][  2]LogAutomationController: BeginEvents: Game.Save.Load
+[2026.12.25-10.00.02:005][  2]LogAutomationController: Error: Expected 'Gold after load' to be 100, but it was 0. [C:\\Game\\SaveTest.cpp(41)]
+[2026.12.25-10.00.02:006][  2]LogAutomationController: EndEvents: Game.Save.Load
+[2026.12.25-10.00.03:001][  3]LogAutomationController: Display: Test Started. Name={Broken file} Path={Game.Save.Broken}
+[2026.12.25-10.00.03:002][  3]LogWindows: Error: appError called: Assertion failed: Slot.IsValid() [File:C:\\Game\\Save.cpp] [Line: 88]
+[2026.12.25-10.00.03:003][  3]LogWindows: Error: Slot name is too long
+"""
+
+    def test_failed_automation_tests_are_named_with_the_reason(self):
+        noise = "".join("[2026.12.25-10.00.00:000][  0]LogInit: Display: module %d\n" % i for i in range(600))
+        for log in (noise[:3000] + "\n" + self.LOG, noise + self.LOG):
+            for text in self.both(lambda: self.shown("UnrealEditor-Cmd.exe Game.uproject -ExecCmds=\"Automation RunTests Game.\" -unattended -stdout", log, 3)):
+                top = text[:text.index("[2026")]
+                self.assertIn("Game.Save.Load", top)
+                self.assertIn("Expected 'Gold after load' to be 100, but it was 0.", top)
+                self.assertIn("Game.Save.Broken", top)                # started and never completed: it ended the run
+                self.assertIn("Slot.IsValid()", top)
+                self.assertNotIn("Game.Save.Slot", top)
+                self.assertLess(top.count("\n"), 14)
+        self.write("Saved/Logs/Game.log", noise + self.LOG)
+        out = self.dk._ue_log_tail({"path": str(self.r)}, session_id="s")
+        self.assertIn("Game.Save.Load", out)
+        self.assertIn("Game.Save.Broken", out)
+
+    def test_an_ensure_is_named_and_plain_text_is_no_test_run(self):
+        log = "LogInit: Display: ready\n" * 20 + "LogOutputDevice: Error: Ensure condition failed: Party.Num() > 0 [File:C:\\Game\\Party.cpp] [Line: 7]\n" + self.LOG
+        self.assertIn("Party.Num() > 0", self.shown("run tests", log, 3).split("LogInit")[0])
+        for plain in ('TEXT("Test Completed. Result={Fail} Name={%s}")\n', "all tests passed\n"):
+            self.assertEqual(self.shown("cat a.cpp", plain), plain)
+
+
+class TestAssetIndex(_Game):
+    """Asset names come from the package header and an index; other assets are still read whole."""
+
+    def ask(self, **params):
+        return self.dk._symbol_refs(dict(params, repo=str(self.r)), session_id="s")
+
+    def test_names_are_found_and_files_read_once(self):
+        ai = self.dk._m("assetindex")
+        read, real = [], ai.read_names
+        ai.read_names = lambda path, size: read.append(Path(path).name) or real(path, size)
+        self.addCleanup(setattr, ai, "read_names", real)
+        first = self.ask(target="AHero")
+        self.assertIn("Content/BP_Hero.uasset", first)
+        self.assertIn("Content/Maps/Town.umap", first)
+        self.assertNotIn("T_Lamp", first)
+        self.assertEqual(sorted(read), ["BP_Hero.uasset", "T_Lamp.uasset", "Town.umap"])
+        read.clear()
+        self.assertEqual(self.ask(target="AHero"), first)
+        self.ask(target="FItemRow")
+        self.assertEqual(read, [])
+        self.write("Content/T_Lamp.uasset", _package(["/Script/Game", "Hero", "ItemRow"]))
+        self.assertIn("T_Lamp", self.ask(target="AHero"))
+        self.assertEqual(read, ["T_Lamp.uasset"])
+        (self.r / "Content" / "BP_Hero.uasset").unlink()
+        self.assertNotIn("BP_Hero.uasset", self.ask(target="AHero"))
+        self.assertEqual(_git(self.r, "status", "--porcelain", "--ignored").split(), ["D", "Content/BP_Hero.uasset", "M", "Content/T_Lamp.uasset"])
+
+    def test_what_the_header_cannot_tell(self):
+        self.write("Content/Old.uasset", b"\0" * 100 + b"Hero" + b"\0" * 100)                       # no header this kit can read
+        self.write("Content/Swapped.uasset", _package(["Hero"])[3::-1] + _package(["Hero"])[4:])
+        self.write("Content/Short.uasset", _package(["Hero"])[:60])
+        self.write("Content/New.uasset", _package(["Lamp"], ue5=1015))                              # its size stands elsewhere
+        self.save("odd assets")
+        out = self.ask(target="AHero")
+        self.assertIn("Content/Old.uasset", out)
+        self.assertIn("Content/Swapped.uasset", out)
+        self.assertNotIn("Town.umap", self.ask(target="OnlyInTheBody"))
+        self.assertIn("Town.umap", self.ask(target="OnlyInTheBody", full_assets=True))
+
+    def test_other_engines_and_text_assets_still_work(self):
+        self.write("Assets/Door.prefab", "%YAML 1.1\n  m_Script: Hero\n  m_MethodName: Jump\n")
+        self.write("scenes/door.tscn", '[node name="Hero" type="Node3D"]\n')
+        self.write("Config/DefaultGame.ini", "[/Script/Game.Hero]\nSpeed=3\n")
+        self.save("text assets")
+        out = self.ask(target="Hero")
+        for path in ("Assets/Door.prefab", "scenes/door.tscn", "Config/DefaultGame.ini", "Content/BP_Hero.uasset"):
+            self.assertIn(path, out)
+
+    def test_a_broken_index_is_made_again(self):
+        first = self.ask(target="AHero")
+        for p in (self.box / "home").rglob("assets/*"):
+            p.write_bytes(b"broken")
+        self.assertEqual(self.ask(target="AHero"), first)
+
+    def test_several_names_in_one_call(self):
+        ai = self.dk._m("assetindex")
+        passes, real = [], ai.Index.search
+        ai.Index.search = lambda self, *a, **k: passes.append(1) or real(self, *a, **k)
+        self.addCleanup(setattr, ai.Index, "search", real)
+        names = ["AHero", "FItemRow", "AHero::Jump", "NoSuchName", "Source/Game/Hero.h"]
+        for out in self.both(lambda: self.ask(targets=names)):
+            for name in names:
+                self.assertIn(name, out)
+            self.assertLess(out.count("\n"), 30)
+            self.assertIn("Content/BP_Hero.uasset", out)
+        self.assertEqual(len(passes), 2)                             # one for each language, whatever the number of names
+        one = self.ask(target="AHero")
+        self.assertEqual(self.ask(targets=["AHero"]), one)
+        self.assertEqual(self.ask(targets="AHero"), one)
+        self.assertEqual(self.ask(target="AHero, FItemRow").count("Source/Game/"), self.ask(targets=["AHero", "FItemRow"]).count("Source/Game/"))
+
+
+class TestHintsForPlansAndCleanups(_Game):
+    def hint(self, message, session):
+        return (self.dk.on_pre_llm_call(session_id=session, turn_id=session + message[:20], user_message=message) or {}).get("context") or ""
+
+    def test_requests_that_need_the_tools_get_the_calls(self):
+        for i, message in enumerate(("이 프로젝트의 구조적인 문제점을 찾아서 개선 계획을 세워줘", "안 쓰는 코드를 정리해줘", "Find structural problems in this codebase and plan the refactoring",
+                                     "clean up dead code in Source/Game", "AHero와 FItemRow를 삭제하고 싶어")):
+            for text in self.both(lambda: self.hint(message, "a%d%s" % (i, self.ctx.cfg["lang"]))):
+                self.assertRegex(text, r'tool_call \{"calls": \[\{"name": "(?:repo_map|symbol_refs)"', message)
+        self.assertIn('"targets": ["AHero", "FItemRow"]', self.hint("AHero와 FItemRow를 삭제하고 싶어", "b"))
+
+    def test_other_requests_stay_quiet_and_nothing_is_said_twice(self):
+        for i, message in enumerate(("안녕", "여행 계획 세워줘", "이 함수에 주석 달아줘", "Hero.cpp 빌드 오류 고쳐줘", "plan a birthday party", "write a haiku about structure",
+                                     "이 파일에서 마지막 줄 지워줘", "로그 파일 지워줘")):
+            self.assertNotIn("tool_call", self.hint(message, "q%d" % i), message)
+        ask = "이 프로젝트의 구조적인 문제점을 찾아줘"
+        self.assertIn("tool_call", self.hint(ask, "same"))
+        self.assertNotIn("tool_call", self.hint(ask + " 다시", "same"))
+
+
+class TestDeletedTypesAndIncludes(_Game):
+    def commit(self, **cfg):
+        """What the model reads under the result of the commit."""
+        self.ctx.cfg = dict({"lang": self.ctx.cfg["lang"]}, **cfg)
+        _git(self.r, "add", "-A")
+        a = {"command": 'git commit -m "change"'}
+        out = self.dk.on_pre_tool_call("terminal", a, tool_call_id="c", session_id="s")
+        self.assertIsNone(out)
+        text = self.dk.on_transform_tool_result("terminal", a, '{"output": "", "exit_code": 1}', tool_call_id="c", session_id="s") or ""
+        return "\n".join(x for x in text.splitlines() if "Hero" in x or "ItemRow" in x)
+
+    def test_a_removed_type_that_assets_use_is_reported(self):
+        (self.r / "Source/Game/Hero.h").unlink()
+        (self.r / "Source/Game/Hero.cpp").unlink()
+        (self.r / "Source/Game/Item.h").unlink()
+        for text in self.both(self.commit):
+            self.assertIn("AHero", text)
+            self.assertIn("Content/BP_Hero.uasset", text)
+            self.assertIn("CoreRedirects", text)
+            self.assertNotIn("FItemRow", text)                       # no asset uses it
+
+    def test_a_redirect_or_another_definition_makes_it_safe(self):
+        hero = self.HERO.replace("AHero", "AChampion")
+        self.write("Source/Game/Hero.h", hero)
+        self.assertIn("AHero", self.commit())
+        ini = "[CoreRedirects]\n+ClassRedirects=(OldName=\"/Script/Game.Hero\",NewName=\"/Script/Game.Champion\")\n"
+        self.write("Config/DefaultEngine.ini", ini)
+        self.assertEqual(self.commit(), "")
+        self.write("Config/DefaultEngine.ini", "[CoreRedirects]\n+StructRedirects=(OldName=\"Other\",NewName=\"X\")\n")
+        self.assertIn("AHero", self.commit())
+        self.write("Source/Game/Moved.h", self.HERO)                 # the same type in another header of the module
+        self.assertEqual(self.commit(), "")
+
+    def test_a_type_that_goes_to_another_module_needs_a_redirect(self):
+        self.write("Source/Core/Core.Build.cs", "public class Core : ModuleRules {}\n")
+        self.write("Source/Core/Hero.h", self.HERO)
+        (self.r / "Source/Game/Hero.h").unlink()
+        text = self.commit()
+        self.assertIn("/Script/Game.Hero", text)
+        self.assertIn("/Script/Core.Hero", text)
+        self.write("Config/DefaultEngine.ini", "[CoreRedirects]\n+PackageRedirects=(OldName=\"/Script/Game\",NewName=\"/Script/Core\")\n")
+        self.assertEqual(self.commit(), "")
+
+    def test_no_time_is_said_and_not_passed(self):
+        dt, ai = self.dk._m("deltypes"), self.dk._m("assetindex")
+        real = ai.Index.update
+        ai.Index.update = lambda self, paths, deadline, *a, **k: real(self, paths, 0, *a, **k)
+        self.addCleanup(setattr, ai.Index, "update", real)
+        warm, dt.warm = dt.warm, lambda *a, **k: False
+        self.addCleanup(setattr, dt, "warm", warm)
+        (self.r / "Source/Game/Hero.h").unlink()
+        for text in self.both(self.commit):
+            self.assertIn('symbol_refs', text)
+            self.assertIn('"targets": ["AHero"]', text)
+
+    def test_edits_that_remove_no_type_are_quiet(self):
+        self.write("Source/Game/Hero.h", self.HERO.replace("void Jump();", "void Leap();  // class AHero"))
+        _git(self.r, "mv", "Source/Game/Item.h", "Source/Game/ItemRow.h")
+        self.assertNotIn("CoreRedirects", self.commit())
+
+    def engine(self):
+        e = self.box / "UE_5.8"
+        for rel in ("Engine/Build/Build.version", "Engine/Source/Runtime/Core/Public/CoreMinimal.h", "Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectPtr.h",
+                    "Engine/Source/Runtime/Launch/Resources/Version.h", "Engine/Source/Runtime/Engine/Classes/GameFramework/Actor.h",
+                    "Engine/Plugins/FX/Niagara/Source/Niagara/Public/NiagaraSystem.h"):
+            (e / rel).parent.mkdir(parents=True, exist_ok=True)
+            (e / rel).write_text('{"MajorVersion": 5, "MinorVersion": 8}' if rel.endswith(".version") else "#pragma once\n", encoding="utf-8")
+        return e
+
+    def after_write(self, rel, text):
+        p = self.write(rel, text)
+        a = {"path": str(p), "content": text}
+        self.dk.on_pre_tool_call("write_file", a, tool_call_id="w", session_id="s")
+        return self.dk.on_transform_tool_result("write_file", a, "{}", tool_call_id="w", session_id="s") or ""
+
+    def test_an_include_that_nothing_provides_is_reported(self):
+        self.ctx.cfg["unreal_engine"] = str(self.engine())
+        code = ('#include "Slot.h"\n#include "CoreMinimal.h"\n#include "Templates/TObjectPtr.h"\n#include "GameFramework/Actor.h"\n#include "NiagaraSystem.h"\n'
+                '#include "Runtime/Launch/Resources/Version.h"\n#include "Hero.h"\n#include "Game/Item.h"\n#include <vector>\n#include "windows.h"\n'
+                '// #include "Not/Real.h"\n#include "Slot.generated.h"\nint A;\n')
+        for text in self.both(lambda: self.after_write("Source/Game/Slot.cpp", code)):
+            self.assertIn("Templates/TObjectPtr.h", text)
+            self.assertIn("UObject/ObjectPtr.h", text)                # what it probably should be
+            for fine in ("CoreMinimal", "Actor.h", "Niagara", "Version.h", "Hero.h", "Item.h", "windows", "Not/Real", "generated", "Slot.h"):
+                self.assertNotIn(fine, text.replace("Slot.cpp", ""))
+
+    def test_the_include_check_stays_quiet_when_it_cannot_know(self):
+        bad = '#include "Templates/TObjectPtr.h"\n'
+        self.ctx.cfg["unreal_engine"] = str(self.box / "nowhere")
+        self.assertEqual(self.after_write("Source/Game/A.cpp", bad), "")
+        self.ctx.cfg["unreal_engine"] = str(self.engine())
+        self.assertNotEqual(self.after_write("Source/Game/A.cpp", bad), "")
+        self.save("it was there before")
+        self.assertEqual(self.after_write("Source/Game/A.cpp", bad + "int B;\n"), "")
+        self.ctx.cfg["quicklint"] = "off"
+        self.assertEqual(self.after_write("Source/Game/C.cpp", bad), "")
+
+    def test_files_that_only_met_in_broad_commits_are_no_pair(self):
+        many = ["Source/Game/Part%02d.cpp" % i for i in range(20)]
+        for n in range(3):                                           # three commits over the whole project
+            for f in many:
+                self.write(f, "int V = %d;\n" % n)
+            self.save("sweep %d" % n)
+        for n in range(3):                                           # and a pair that really belongs together
+            self.write("Source/Game/Door.h", "int D%d;\n" % n)
+            self.write("Source/Game/Door.cpp", "int E%d;\n" % n)
+            self.save("door %d" % n)
+        self.write(many[0], "int V = 9;\n")
+        self.write("Source/Game/Door.h", "int D9;\n")
+        self.ctx.cfg = {"lang": "ko"}
+        _git(self.r, "add", "-A")
+        repo = self.dk._repo_of(str(self.r))
+        cfg = self.dk._load_cfg(repo)
+        found = [f["detail"] for f in self.dk.gate.evaluate(repo, cfg, source="cli")["findings"] if f["item"] == "cochange_missing"]
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("Door.cpp", found[0])
+
+
+class TestDeletesInsideScripts(_Game):
+    """`rm -rf` is refused by Hermes itself; the same delete inside a script asks a person too."""
+
+    def setUp(self):
+        super().setUp()
+        self.write("Saved/SaveGames/Slot1.sav", b"x")
+        self.write("build/a.obj", b"x")
+        self.write(".gitignore", "/build/\n/Saved/\n")
+
+    def ask(self, command, session="s", **cfg):
+        self.ctx.cfg = dict({"lang": "ko"}, **cfg)
+        a = {"command": command, "workdir": str(self.r)}
+        out = self.dk.on_pre_tool_call("terminal", a, tool_call_id="d", session_id=session)
+        self.under = self.dk.on_transform_tool_result("terminal", a, '{"output": "", "exit_code": 0}', tool_call_id="d", session_id=session) or ""
+        return (out or {}).get("action")
+
+    TREE = "python3 -c \"import os, shutil\nfor p in ['Saved/SaveGames','Saved/none.sav']:\n    if os.path.isdir(p): shutil.rmtree(p)\n    elif os.path.exists(p): os.remove(p)\""
+
+    def test_a_folder_deleted_by_a_script_asks(self):
+        encoded = "UgBlAG0AbwB2AGUALQBJAHQAZQBtACAALQBSAGUAYwB1AHIAcwBlACAAUwBhAHYAZQBkAA=="          # Remove-Item -Recurse Saved
+        for command in (self.TREE, "python - <<'PY'\nfrom shutil import rmtree as gone\ngone('Saved')\nPY",
+                        "cat > /tmp/z.py <<'EOF'\nimport shutil\nshutil.rmtree('Saved')\nEOF\npython /tmp/z.py",
+                        "python -c \"from pathlib import Path; [p.unlink() for p in Path('Saved').rglob('*')]\"",
+                        "python -c \"import subprocess; subprocess.run(['rm','-rf','Saved'])\"",
+                        "node -e \"require('fs').rmSync('Saved',{recursive:true})\"", "npx rimraf Saved",
+                        "powershell -EncodedCommand " + encoded, "bash -c \"python -c 'import shutil; shutil.rmtree(\\\"Saved\\\")'\"",
+                        "cd Source && python -c \"import shutil; shutil.rmtree('../Saved')\""):
+            with self.subTest(command):
+                self.assertEqual(self.ask(command), "approve")
+        self.assertEqual(self.ask(self.TREE, delete_guard="block"), "block")
+        self.assertEqual(self.ask("rm -rf Saved", delete_guard="block"), "block")
+        self.assertIsNone(self.ask(self.TREE, delete_guard="warn"))
+        self.assertIn("Saved/SaveGames", self.under)
+        self.assertIsNone(self.ask(self.TREE, delete_guard="off"))
+        self.assertEqual(self.under, "")
+        self.ctx.cfg = {"lang": "ko"}
+        code = {"code": "import shutil\nshutil.rmtree('Saved')\n"}
+        self.assertEqual((self.dk.on_pre_tool_call("execute_code", code, tool_call_id="x", session_id="s") or {}).get("action"), "approve")
+
+    def test_ordinary_work_goes_on(self):
+        for command in ("python -c \"import shutil; shutil.rmtree('build')\"", "python -c \"import shutil; shutil.rmtree('not_there_yet')\"",
+                        "python - <<'E'\nimport tempfile, shutil\nd = tempfile.mkdtemp()\nshutil.rmtree(d)\nE", "npx rimraf node_modules",
+                        "grep -rn \"shutil.rmtree(\" Source", "python -c \"print(open('a').read().count('shutil.rmtree('))\"", "python -c \"x=[1]; x.remove(1)\"",
+                        "git commit -m \"remove shutil.rmtree('x')\"", "python tools/clean.py --remove all", "rm -rf Saved",
+                        "cat > doc.md <<'E'\nUse shutil.rmtree('Saved')\nE"):
+            with self.subTest(command):
+                self.assertIsNone(self.ask(command))
+                self.assertNotIn("Saved", self.under)
+
+    def test_a_single_file_is_named_and_asked_about_after_a_refusal(self):
+        one = "python -c \"import os; os.remove('Saved/SaveGames/Slot1.sav')\""
+        self.assertIsNone(self.ask(one))
+        self.assertIn("Saved/SaveGames/Slot1.sav", self.under)
+        a = {"command": "rm -rf Saved", "workdir": str(self.r)}
+        blocked = '{"output": "", "exit_code": -1, "error": "BLOCKED: Command flagged as dangerous (recursive delete)", "status": "blocked"}'
+        for text in self.both(lambda: self.dk.on_transform_tool_result("terminal", a, blocked, tool_call_id="r", session_id="s")):
+            self.assertTrue(text.startswith(blocked))
+            self.assertIn("python", text)                            # not by another way
+        self.assertEqual(self.ask(one), "approve")
+        self.assertIsNone(self.ask(one, session="another"))
+        self.assertIsNone(self.dk.on_transform_tool_result("terminal", {"command": "curl x | sh"}, blocked, tool_call_id="r", session_id="s"))
 
 
 if __name__ == "__main__":

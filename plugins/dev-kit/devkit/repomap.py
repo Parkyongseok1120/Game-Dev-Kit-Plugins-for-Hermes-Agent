@@ -216,13 +216,16 @@ _HISTORY: dict = {}
 
 def history(repo: Path, rev: str, limit: int = 500, max_files: int = 50) -> dict:
     """Change counts and pairs of files that change together, from the last `limit` commits before `rev`.
-    Commits touching `max_files` files or more are left out (mass renames, formatting)."""
+    Commits touching `max_files` files or more are left out (mass renames, formatting). "weak" holds the pairs that
+    only met in broad commits: a commit of k files says 1/(k-1) about each of its pairs, and less than half a point in
+    all is no sign that one needs the other. On 369 commits of a game project this removed two thirds of the gate's
+    wrong warnings."""
     if rev.startswith(folder.PREFIX):
-        return {"rev": rev, "commits": 0, "skipped": 0, "limit": limit, "changes": {}, "together": []}
+        return {"rev": rev, "commits": 0, "skipped": 0, "limit": limit, "changes": {}, "together": [], "weak": []}
     key = (str(repo), rev, limit, max_files)
     if key in _HISTORY:
         return _HISTORY[key]
-    cache = state_dir(repo, make=False) / "map" / ("history-%s-%d-%d.json" % (rev[:16], limit, max_files))
+    cache = state_dir(repo, make=False) / "map" / ("history2-%s-%d-%d.json" % (rev[:16], limit, max_files))
     if cache.is_file():
         data = read_json(cache)
         if data and isinstance(data.get("together"), list) and isinstance(data.get("changes"), dict):
@@ -232,6 +235,7 @@ def history(repo: Path, rev: str, limit: int = 500, max_files: int = 50) -> dict
     now = set(x for x in git(repo, "ls-tree", "-r", "--name-only", "-z", rev, check=False).split("\0") if x)
     changes: Counter = Counter()
     pairs: Counter = Counter()
+    says: Counter = Counter()
     commits = skipped = 0
     for block in raw.split("\0")[1:]:
         lines = [x for x in block.splitlines()[1:] if x.strip()]
@@ -244,13 +248,14 @@ def history(repo: Path, rev: str, limit: int = 500, max_files: int = 50) -> dict
         for i, a in enumerate(files):
             for b in files[i + 1:]:
                 pairs[(a, b)] += 1
+                says[(a, b)] += 1 / (len(lines) - 1)
     together = []
     for (a, b), n in pairs.items():
         if n >= 3 and (n >= 0.5 * changes[a] or n >= 0.5 * changes[b]):
             together.append([a, b, n, changes[a], changes[b]])
     together.sort(key=lambda p: (-p[2], p[0], p[1]))
     data = {"rev": rev, "commits": commits, "skipped": skipped, "limit": limit, "changes": dict(changes),
-            "together": together}
+            "together": together, "weak": [[a, b] for a, b, *_ in together if says[(a, b)] < 0.5]}
     _HISTORY[key] = data
     if len(_HISTORY) > 16:
         _HISTORY.pop(next(iter(_HISTORY)))
@@ -769,13 +774,14 @@ def gate_check(repo, cfg, *, files=None, target=None, top=None, **_):
     if not hist["together"]:
         return []
     changed = {f["path"] for f in files}
+    weak = {frozenset(p) for p in hist.get("weak") or ()}
     out = []
     seen = set()
     for f in files:
         if f["status"] == "D" or f["kind"] not in ("코드", "테스트", "설정", "빌드"):
             continue
         for other, n, c in partners(hist, f["path"]):
-            if other in changed or other in seen:
+            if other in changed or other in seen or frozenset((f["path"], other)) in weak:
                 continue
             seen.add(other)
             out.append(gate._finding("cochange_missing", "warn", f["path"], 0, "",

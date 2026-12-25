@@ -1,9 +1,16 @@
-"""Trim long terminal outputs, summarize C++/UBT/MSVC/C# compiler errors, break cross-edit error loops,
-and flag API-mismatch hallucinations.
+"""Trim long terminal outputs, summarize C++/UBT/MSVC/C# compiler errors and failed Unreal tests, break cross-edit
+error loops, and flag API-mismatch hallucinations.
 
-Complements Hermes's built-in tool_output limits (100K head/tail split) and tool_loop_guardrails
-(identical-arg call repeat detector) with local-30B-tuned 8K/120-line trimming, compiler root-cause
-extraction, and cross-edit recurring-error detection.
+Complements Hermes's built-in tool_output limits (100K head/tail split) and tool_loop_guardrails (identical-arg call
+repeat detector). What is cut depends on what the output is:
+
+- up to `output_trim_chars` characters: nothing, however many lines it has
+- a log of a build, a test run or an installer: the first lines, the lines around the first error and the last lines,
+  at most `output_trim_lines` lines
+- everything else (file contents, search results, a script that prints code): the model asked for this text, so it
+  passes whole up to twice `output_trim_chars`; above that the first three quarters and the last quarter of that size
+
+The text says which lines are missing and how to read them; the whole output is kept outside the repository.
 """
 from __future__ import annotations
 
@@ -14,7 +21,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from . import verify
+from . import uecrash, verify
 from .gitio import kit_home, state_dir
 from .msg import t
 from .util import mask_secrets, short
@@ -57,14 +64,16 @@ _recent_errors: "OrderedDict[str, tuple[str, int]]" = OrderedDict()  # session_k
 
 
 def _strip_noise(text: str) -> str:
-    text = _ANSI.sub("", text)
+    """No color codes, one kind of line end, and of a progress bar only its last state."""
+    text = re.sub(r"\r+\n", "\n", _ANSI.sub("", text))
+    if "\r" not in text:
+        return text
     out_lines = []
-    for raw in text.splitlines():
+    for raw in text.split("\n"):
         if "\r" in raw:
             parts = [p for p in raw.split("\r") if p.strip()]
-            out_lines.append(parts[-1] if parts else "")
-        else:
-            out_lines.append(raw)
+            raw = parts[-1] if parts else ""
+        out_lines.append(raw)
     return "\n".join(out_lines)
 
 
@@ -113,7 +122,9 @@ def _save_full(text: str, repo: Path | None) -> Path | None:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         digest = hashlib.sha1(text[:4096].encode("utf-8", "replace")).hexdigest()[:6]
         path = base / f"{stamp}-{digest}.log"
-        path.write_text(mask_secrets(text), encoding="utf-8", errors="replace")
+        # newline="\n": the line numbers shown to the model must be the ones of this file on every system
+        with path.open("w", encoding="utf-8", errors="replace", newline="\n") as f:
+            f.write(mask_secrets(text))
         old = sorted(base.glob("*.log"))
         for p in old[:-KEEP_OUTPUTS]:
             p.unlink(missing_ok=True)
@@ -146,45 +157,176 @@ def extract_compiler_errors(lines: list[str], limit: int = 5) -> tuple[list[str]
     return found, total_err, noise
 
 
-def _collapse_compiler_noise(lines: list[str]) -> list[str]:
-    """Collapse runs of repetitive template notes / include chains / progress lines."""
-    out: list[str] = []
-    skipped = 0
-    for ln in lines:
+def _collapse_compiler_noise(lines: list[str]) -> list[tuple[int, str]]:
+    """[(line number, text)] without runs of repetitive template notes / include chains / progress lines."""
+    out: list[tuple[int, str]] = []
+    run: list[tuple[int, str]] = []
+
+    def close():
+        if len(run) >= 3:
+            out.append((0, f"... ({len(run)} compiler note/progress lines collapsed) ..."))
+        else:
+            out.extend(run)
+        run.clear()
+    for no, ln in enumerate(lines, 1):
         if _COMPILER_NOISE_RE.search(ln):
-            skipped += 1
+            run.append((no, ln))
             continue
-        if skipped:
-            if skipped >= 3:
-                out.append(f"... ({skipped} compiler note/progress lines collapsed) ...")
-            skipped = 0
-        out.append(ln)
-    if skipped >= 3:
-        out.append(f"... ({skipped} compiler note/progress lines collapsed) ...")
+        close()
+        out.append((no, ln))
+    close()
     return out
 
 
-def _excerpt(lines: list[str], err_idx: int | None) -> str:
-    n = len(lines)
-    ranges: list[tuple[int, int]] = [(0, min(10, n))]
-    if err_idx is not None:
-        ranges.append((max(0, err_idx - 5), min(n, err_idx + 25)))
-    ranges.append((max(0, n - 25), n))
-    ranges.sort()
+# ------------------------------------------------------------------ a log, or text the model asked for?
+# Programs whose own output is a log. Compared with the words a command starts with, not with the whole command line:
+# `grep -rn "go test" docs` is a search.
+_LOG_TOOL = re.compile(
+    r"(?i)^(?:\S*[\\/])?(?:"
+    r"(?:build|rebuild|runuat|runubt|generateprojectfiles)\.(?:bat|cmd|sh)|(?:unrealeditor|ue4editor)(?:-cmd)?(?:\.exe)?"
+    r"|unrealbuildtool(?:\.exe)?|msbuild(?:\.exe)?|devenv(?:\.com|\.exe)?|cl(?:\.exe)?|clang(?:\+\+)?(?:-\d+)?|g?cc|[gc]\+\+"
+    r"|make|gmake|ninja|cmake|ctest|meson|scons|bazel|mvn|gradlew?(?:\.bat)?|pytest|py\.test|tox|nox|jest|vitest|tsc|webpack"
+    r"|(?:npm|pnpm|yarn|bun)(?:\.cmd)? (?:run|test|t|install|i|ci|add|build|update)|yarn"
+    r"|npx (?:jest|vitest|tsc|webpack|vite|mocha|playwright|eslint)"
+    r"|cargo (?:build|test|check|clippy|install|bench|doc)|go (?:build|test|vet|install|get|mod|generate)"
+    r"|dotnet (?:build|test|restore|publish|pack)|docker(?:-compose)? (?:build|compose (?:build|up|pull)|pull|push)"
+    r"|flutter (?:build|test|pub)|git (?:clone|fetch|pull|push|gc|lfs (?:pull|fetch|push))"
+    r"|(?:apt|apt-get|dnf|yum|brew|choco|winget|conda|mamba|poetry|uv|gem|bundle|composer|pip3?)(?:\.exe)?"
+    r" (?:-\S+ )*(?:install|update|upgrade|uninstall|remove|add|sync|lock|build|download|create|require)"
+    r"|(?:python[\d.]*|py)(?:\.exe)? (?:-\S+ )*-m (?:pytest|unittest|build|tox|nox|pip (?:install|download|uninstall))"
+    r")(?=\s|$)")
+# Commands that only pass on or prepare: they say nothing about what the output is.
+_NEUTRAL = re.compile(r"(?i)^(?:cd|pushd|popd|set|export|echo|printf|tail|head|tee|sort|uniq|true|exit|sleep|time|mkdir|source|\.)(?=\s|$)")
+_SEARCH = re.compile(r"(?i)^(?:\S*[\\/])?(?:git grep|grep|egrep|fgrep|rg|ag|findstr|select-string|sls)(?:\.exe)?(?=\s|$)")
+_LOG_LINE = re.compile(
+    r"^\s*(?:"
+    r"\[\s*\d+/\d+\]|\[\s*\d+%\]|\d{1,3}%[ |]"                                             # [12/340] Compile, [ 45%], 45%|###
+    r"|\[?\d{4}[-./]\d\d[-./]\d\d[T .\-]\d\d[:.]\d\d|\[?\d\d:\d\d:\d\d[\].,: ]"            # a time stamp
+    r"|Log[A-Z]\w+: "                                                                     # Unreal
+    r"|(?:npm|yarn|pnpm) (?:WARN|ERR!|notice|http|info)\b|(?:make|gmake|ninja)(?:\[\d+\])?: "
+    r"|\[?(?:INFO|DEBUG|WARN|WARNING|ERROR|TRACE|FATAL|NOTICE)\]?[: \]]"
+    r"|(?:PASS|FAIL|PASSED|FAILED|SKIPPED|XFAIL|ok|not ok|=== RUN|=== PAUSE|=== CONT|--- PASS|--- FAIL|--- SKIP)[: ]"
+    r"|\S+::\S+.* (?:PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b|\S+ \([\w.]+\) \.\.\. |test \S+ \.\.\. "
+    r"|(?:Compiling|Downloading|Downloaded|Building|Linking|Installing|Fetching|Unpacking|Resolving|Collecting|Preparing"
+    r"|Extracting|Copying|Generating|Restored|Restoring|Requirement already|Using cached|Successfully|Setting up"
+    r"|Selecting previously|Processing triggers|Reading package|Get:\d+|Hit:\d+|Checking|Scanning|Determining|Parsing headers)\b"
+    r"|(?:CC|CXX|LD|AR|AS|GEN|LINK)\s+\S+$|-- [A-Z]|> (?:Task|Configure) "
+    r"|[^\s:*?<>|]+\(\d+(?:,\d+)?\)\s*: (?:fatal error|error|warning|note)\b|\S+:\d+:\d+: (?:fatal error|error|warning|note): "
+    r")")
+
+
+def _programs(command: str) -> list[str]:
+    """The commands of a command line, each from its first word on; what a pipe or `;` joins is split. Text inside
+    quotes and here-documents never starts a command."""
+    text = re.sub(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2(?=\s|$)", " ", command or "", flags=re.S)
+    text = re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", lambda m: re.sub(r"[\s;|&()]", "_", m.group(0)[1:-1]) or "_", text)
+    text = re.sub(r"\d?>&\d|&>>?", " ", text)              # 2>&1 joins no commands
+    out = []
+    for part in re.split(r"&&|\|\||[;|\n&(){}]", text):
+        part = re.sub(r"^\s*(?:(?:if|then|do|else|while|until|sudo|time|nohup|env|command|call|exec|start|&)\s+|[A-Za-z_]\w*=\S*\s+)*", "", part).strip()
+        part = re.sub(r"^timeout\s+(?:-\S+\s+)*\S+\s+", "", part)
+        if part:
+            out.append(re.sub(r"\s+", " ", part))
+    return out
+
+
+def output_kind(command: str, lines: list[str], compile_errors: int = 0) -> str:
+    """"log": the output of a build, a test run, an installer, or a log file that is shown. "text": what was asked for
+    (file contents, search results, what a script printed)."""
+    progs = _programs(command)
+    work = [p for p in progs if not _NEUTRAL.search(p)]
+    if work and all(_SEARCH.search(p) for p in work):
+        return "text"                                  # the lines somebody searched for, also when they are of a log
+    if work and all(_LOG_TOOL.search(p) or _SEARCH.search(p) for p in work):
+        return "log"
+    full = [ln for ln in lines if ln.strip()]
+    loggy = sum(1 for ln in full if _LOG_LINE.match(ln) or _COMPILER_NOISE_RE.search(ln))
+    if full and loggy >= 0.5 * len(full):
+        return "log"
+    return "log" if compile_errors and any(_LOG_TOOL.search(p) for p in work) else "text"
+
+
+# ------------------------------------------------------------------ what is shown
+def _clip(line: str, limit: int) -> str:
+    """One very long line (minified code, a data dump) must not use up everything."""
+    if len(line) <= limit:
+        return line
+    head, tail = limit * 3 // 4, limit // 5
+    return "%s ...[%s]... %s" % (line[:head], t("trim.cut", len(line) - head - tail), line[len(line) - tail:])
+
+
+def _merge(ranges: list[tuple[int, int]], gap: int = 2) -> list[tuple[int, int]]:
     merged: list[tuple[int, int]] = []
-    for lo, hi in ranges:
-        if merged and lo <= merged[-1][1] + 2:
+    for lo, hi in sorted(r for r in ranges if r[0] < r[1]):
+        if merged and lo <= merged[-1][1] + gap:
             merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
         else:
             merged.append((lo, hi))
+    return merged
+
+
+def _join(items: list[tuple[int, str]], keep: list[tuple[int, int]], total: int) -> tuple[str, list[tuple[int, int]]]:
+    """-> (the kept lines with a marker where lines are missing, the missing ranges as line numbers of the saved file)"""
     parts: list[str] = []
-    prev_end = 0
-    for lo, hi in merged:
-        if lo > prev_end:
-            parts.append(f"... ({lo - prev_end} lines omitted) ...")
-        parts.extend(lines[lo:hi])
-        prev_end = hi
-    return "\n".join(parts)
+    missing: list[tuple[int, int]] = []
+    at = 0
+    for lo, hi in keep + [(len(items), len(items))]:
+        gone = [no for no, _ in items[at:lo] if no]
+        if gone:
+            missing.append((gone[0], gone[-1]))
+            parts.append(t("trim.gap", gone[0], gone[-1]))
+        parts.extend(text for _, text in items[lo:hi])
+        at = hi
+    return "\n".join(parts), missing
+
+
+def _log_body(items: list[tuple[int, str]], total: int, err_no: int | None, max_chars: int, max_lines: int) -> tuple:
+    """The first lines, the lines around the first error, the last lines."""
+    items = [(no, _clip(text, 1000)) for no, text in items]
+    n = len(items)
+    scale = min(1.0, max_lines / 65.0)
+    err = next((i for i, (no, _) in enumerate(items) if no == err_no), None) if err_no else None
+    while True:
+        a, before, after, b = (max(1, int(k * scale)) for k in (10, 5, 25, 25))
+        ranges = [(0, min(a, n)), (max(0, n - b), n)]
+        if err is not None:
+            ranges.append((max(0, err - before), min(n, err + after)))
+        keep = _merge(ranges)
+        if scale < 0.1 or sum(len(items[i][1]) + 1 for lo, hi in keep for i in range(lo, hi)) <= max_chars:
+            return _join(items, keep, total)
+        scale *= 0.7
+
+
+def _text_body(items: list[tuple[int, str]], total: int, err_no: int | None, limit: int) -> tuple:
+    """Three quarters from the start and one quarter from the end, in whole lines."""
+    items = [(no, _clip(text, max(200, limit // 4))) for no, text in items]
+    n = len(items)
+    lo, used = 0, 0
+    while lo < n and used + len(items[lo][1]) + 1 <= limit * 3 // 4:
+        used += len(items[lo][1]) + 1
+        lo += 1
+    hi, used = n, 0
+    while hi > lo and used + len(items[hi - 1][1]) + 1 <= limit // 4:
+        hi -= 1
+        used += len(items[hi][1]) + 1
+    ranges = [(0, lo), (hi, n)]
+    if err_no and lo < err_no <= hi:
+        ranges.append((max(lo, err_no - 6), min(hi, err_no + 24)))
+    return _join(items, _merge(ranges, 0), total)
+
+
+def _head(kind: str, total: int, kb: int, missing: list[tuple[int, int]], saved: Path | None) -> str:
+    spans = ", ".join("%d-%d" % r if r[0] != r[1] else "%d" % r[0] for r in missing[:6]) + (" ..." if len(missing) > 6 else "")
+    out = t("trim.head.log" if kind == "log" else "trim.head.text", total, kb)
+    if missing:
+        out += " " + t("trim.missing", spans, sum(b - a + 1 for a, b in missing))
+    if saved is None:
+        return out + " " + t("trim.unsaved")
+    if not missing:
+        return out + " " + t("trim.saved", saved.as_posix())
+    first = max(missing[:6], key=lambda r: r[1] - r[0]) if kind == "log" else missing[0]
+    call = '{"path": "%s", "offset": %d, "limit": %d}' % (saved.as_posix(), first[0], min(300, first[1] - first[0] + 1))
+    return out + " " + t("trim.howto", call)
 
 
 def process_output(
@@ -196,12 +338,14 @@ def process_output(
     session_id: str = "",
     cfg: dict | None = None,
 ) -> str | None:
-    """Trim verbose terminal logs, summarize C++/UBT/C# errors, and append loop/API hints."""
+    """Trim verbose terminal logs, summarize C++/UBT/C# errors and failed Unreal tests, and append loop/API hints."""
     if not isinstance(output, str) or not output:
         return None
     cfg = cfg or {}
     cleaned = _strip_noise(output)
-    lines = cleaned.splitlines()
+    lines = cleaned.split("\n")
+    if lines and not lines[-1]:
+        lines.pop()
     err_idx = verify.first_error(lines) if returncode else None
     err_line = lines[err_idx] if err_idx is not None else None
 
@@ -219,39 +363,37 @@ def process_output(
     trim_on = str(cfg.get("output_trim") or "on").strip().lower() != "off"
     max_chars = int(cfg.get("output_trim_chars") or 8000)
     max_lines = int(cfg.get("output_trim_lines") or 120)
-    should_trim = trim_on and (len(cleaned) > max_chars or len(lines) > max_lines)
+    kind = output_kind(command, lines, comp_total) if trim_on and len(cleaned) > max_chars else ""
+    # a tenth more passes too: cutting a few lines saves nothing and costs the model another call
+    should_trim = kind == "log" or (kind == "text" and len(cleaned) > 2.2 * max_chars)
 
-    comp_block = ""
+    blocks: list[str] = []
+    if len(lines) >= 25 or should_trim:
+        tests = uecrash.test_report(lines, ended=returncode is not None)
+        if tests:
+            blocks.append(uecrash.render_tests(tests))
     if comp_errs and (should_trim or comp_noise >= 6 or len(lines) >= 25):
-        comp_lines = [t("trim.compile_head", len(comp_errs), comp_total, comp_noise)]
-        comp_lines.extend(f"  - {e}" for e in comp_errs)
-        comp_block = "\n".join(comp_lines)
+        blocks.append("\n".join([t("trim.compile_head", len(comp_errs), comp_total, comp_noise)]
+                                + [f"  - {e}" for e in comp_errs]))
 
     if should_trim:
-        saved = _save_full(output, repo)
-        kb = max(1, round(len(output.encode("utf-8", "replace")) / 1024))
-        head = t("trim.head", len(lines), kb, str(saved) if saved else "(not saved)")
-        compact_lines = _collapse_compiler_noise(lines) if comp_errs else lines
-        c_err_idx = verify.first_error(compact_lines) if returncode else None
-        body = _excerpt(compact_lines, c_err_idx)
-        parts = [head]
-        if comp_block:
-            parts.append(comp_block)
-        elif err_idx is not None:
+        saved = _save_full(cleaned, repo)
+        kb = max(1, round(len(cleaned.encode("utf-8", "replace")) / 1024))
+        items = _collapse_compiler_noise(lines) if comp_errs else list(enumerate(lines, 1))
+        err_no = err_idx + 1 if err_idx is not None else None
+        if kind == "log":
+            body, missing = _log_body(items, len(lines), err_no, max_chars, max_lines)
+        else:
+            body, missing = _text_body(items, len(lines), err_no, 2 * max_chars)
+        parts = [_head(kind, len(lines), kb, missing, saved)] + blocks
+        if err_idx is not None and not blocks:
             parts.append(t("verify.annotate", err_idx + 1, len(lines), short(lines[err_idx].strip(), 160)))
         parts.append(body)
-        if notes:
-            parts.append("\n".join(notes))
-        return "\n".join(parts)
+        return "\n".join(parts + notes)
 
-    if comp_block or notes:
+    if blocks or notes:
         prefix = verify.annotate_output(command, output, returncode)
-        base_out = prefix if prefix is not None else output
-        head_bits = [comp_block] if comp_block else []
-        tail_bits = notes
-        out_str = ("\n".join(head_bits) + "\n\n" + base_out) if head_bits else base_out
-        if tail_bits:
-            out_str = out_str + "\n\n" + "\n".join(tail_bits)
-        return out_str
+        out_str = "\n".join(blocks) + ("\n\n" if blocks else "") + (prefix if prefix is not None else output)
+        return out_str + ("\n\n" + "\n".join(notes) if notes else "")
 
     return verify.annotate_output(command, output, returncode)

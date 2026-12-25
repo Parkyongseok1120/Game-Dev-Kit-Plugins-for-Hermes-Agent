@@ -25,7 +25,7 @@ from .util import SECRET_RE, Fail, decode, native_path, norm, read_json, say, sh
 
 ITEMS = ("conflict", "secret", "test_weakened", "task_mismatch", "task_swapped", "branch_base", "test_count", "no_verify",
          "plan_files", "plan_steps", "debug_output", "new_todo", "commented_code", "large_binary", "unknown_import",
-         "cochange_missing")
+         "cochange_missing", "deleted_type")
 CLASS_ORDER = {"block": 0, "approve": 1, "warn": 2}
 
 # ------------------------------------------------------------------ patterns of added lines
@@ -963,7 +963,7 @@ def evaluate(repo, cfg: dict, *, info: dict | None = None, target: str | None = 
         findings += import_findings(repo, files, profile) if not target else import_findings_range(repo, old, new, files, profile)
         for extra in _extensions():
             try:
-                findings += extra(repo, cfg, files=files, task=task, target=target, old=old, new=new, top=top)
+                findings += extra(repo, cfg, files=files, task=task, target=target, old=old, new=new, top=top, profile=profile)
             except Timeout:
                 raise
             except Exception as exc:                         # one broken extension must not stop the gate
@@ -1013,7 +1013,7 @@ def register_check(fn) -> None:
 
 
 def _extensions() -> list:
-    for name in ("verify", "plan", "repomap"):
+    for name in ("verify", "plan", "repomap", "deltypes"):
         try:
             __import__(__package__ + "." + name)
         except ImportError:

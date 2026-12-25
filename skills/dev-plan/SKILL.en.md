@@ -34,7 +34,7 @@ python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan new <task ID or title>
 ## Step 2. Collect facts
 
 1. Call the `repo_map` tool without arguments. If the conversation's working folder is not the repository, pass `repo=<absolute repository path>` to every tool of this skill. Look at the languages, modules, hubs, test locations, and build and test commands.
-2. Once you see where to change, call `repo_map` with `focus=<file or module>`. It shows what that uses, what uses it, files that used to change together, and related tests.
+2. Once you see where to change, call `repo_map` with `focus=<file or module>`. It shows what that uses, what uses it, files that used to change together, and related tests. When the plan removes or renames things, call `symbol_refs` once with all the names (`targets=[...]`): it also shows the assets that use them.
 3. For every function, type or variable to change, call `code_impact` with `target=<name>`. It gives definitions, uses and public surface (replication, RPC, serialization, exports) as `file:line`.
 4. Open the file itself for every line you will use in the plan. After the conversation was summarized or compacted, do not use names, values or line numbers from memory; read them again.
 5. When you build on claims from a review or an older plan, check those lines in the original again too. If one is wrong, tell the user instead of quietly leaving it out.

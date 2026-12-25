@@ -34,10 +34,11 @@ DEFAULTS = {
     "prefail_timeout": 1800,      #   the fix (a temporary worktree outside the repository; costly where builds are slow)
     "unreal_tests": None,         # the automation test filter; None: the project name
     "edit_guard": "block",        # off | warn | approve | block: write_file truncation/placeholder & game-asset guard
-    "output_trim": "on",          # off | on: trim long terminal outputs + compiler error summary + loop/API hints
-    "output_trim_chars": 8000,    # character threshold before trimming terminal output
-    "output_trim_lines": 120,     # line threshold before trimming terminal output
-    "quicklint": "on",            # off | on: fast syntax check for game-dev files (.uproject/.uplugin/C++/C#/GD/.ps1)
+    "delete_guard": "approve",    # off | warn | approve | block: a script on the command line deletes a whole folder (python -c rmtree)
+    "output_trim": "on",          # off | on: trim long build logs + compiler error and failed test summary + loop/API hints
+    "output_trim_chars": 8000,    # output up to this many characters is never trimmed
+    "output_trim_lines": 120,     # the most lines that stay of a trimmed log
+    "quicklint": "on",            # off | on: fast syntax check for game-dev files (.uproject/.uplugin/C++/C#/GD/.ps1) and missing includes
     "answer_check": "on",         # off | on: file:line in the final answer compared with the files; skipped review check named
 }
 TYPES = {k: type(v) for k, v in DEFAULTS.items() if v is not None}
@@ -50,6 +51,7 @@ CHOICES = {
     "profile": ("auto", "none", "unreal", "unity", "godot"),
     "lang": ("auto", "ko", "en"),
     "edit_guard": ("off", "warn", "approve", "block"),
+    "delete_guard": ("off", "warn", "approve", "block"),
     "output_trim": ("off", "on"),
     "quicklint": ("off", "on"),
     "answer_check": ("off", "on"),
@@ -160,7 +162,7 @@ def set_host(fn) -> None:
     _host = fn
 
 
-HOST_KEYS = ("gate", "edit_guard", "output_trim", "output_trim_chars", "output_trim_lines", "quicklint", "answer_check", "lang",
+HOST_KEYS = ("gate", "edit_guard", "delete_guard", "output_trim", "output_trim_chars", "output_trim_lines", "quicklint", "answer_check", "lang",
              "unreal_engine")
 
 

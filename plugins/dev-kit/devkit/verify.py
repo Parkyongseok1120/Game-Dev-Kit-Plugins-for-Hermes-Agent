@@ -21,7 +21,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, gate, profiles
+from . import config, gate, profiles, uecrash
 from .gitio import WORKTREE, empty_tree, find_repo, git, head, parallel, run_git, state_dir, tracked
 from .lang import kind_of
 from .logs import build_result, parse_test_log
@@ -246,6 +246,9 @@ def analyze(text: str, code: int) -> dict:
     ok = code == 0 and not nfail and build != "실패"
     out = {"ok": ok, "lines": len(lines), "format": fmt, "failed": failed[:50], "passed": passed, "failed_count": nfail,
            "build": build}
+    ue = uecrash.test_report(lines) if not ok and "Log" in text else None
+    if ue:
+        out["ue_tests"] = ue
     if i is not None and not ok:
         lo, hi = max(0, i - 3), min(len(lines), i + 12)
         out["first_error"] = {"line": i + 1, "text": short(lines[i].strip(), 200),
@@ -376,6 +379,8 @@ def render(rec: dict) -> str:
         L.append(t("verify.counts", rec.get("passed") or 0, rec.get("failed_count") or 0, rec.get("format") or "?"))
     if rec.get("failed"):
         L.append(t("verify.failed", len(rec["failed"]), ", ".join(rec["failed"][:10]) + (" ..." if len(rec["failed"]) > 10 else "")))
+    if rec.get("ue_tests"):
+        L.append(uecrash.render_tests(rec["ue_tests"]))
     fe = rec.get("first_error")
     if fe:
         L.append(t("verify.first", fe["line"], rec["lines"]))

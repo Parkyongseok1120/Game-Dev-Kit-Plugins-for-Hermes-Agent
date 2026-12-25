@@ -4,8 +4,9 @@ requires_hermes: ">=1.0.0"
 description: >-
   Non-overlapping mechanical checks and game-dev safety rails for local-LLM coding: commit gate,
   write_file truncation/placeholder & game-engine asset guard, game-dev quicklint (.uproject/.uplugin,
-  C++/C#/GDScript brackets, .ps1), local-LLM terminal output trimming with C++/UBT/MSVC/C# compiler
-  error summaries and API-mismatch hints, Unreal crash/log extractor (ue_log_tail / /dev crash),
+  C++/C#/GDScript brackets, .ps1, Unreal includes that do not exist), a question before a script on the command
+  line deletes a whole folder, trimming of long build logs with C++/UBT/MSVC/C# compiler error and failed Unreal
+  automation test summaries and API-mismatch hints, Unreal crash/log extractor (ue_log_tail / /dev crash),
   session handoff notes (/dev handoff), task anchoring, repo_map, code_impact, plan_check, and evidence-based
   code review (code-review skill with symbol_refs and shared_state: "unused" claims and shared-variable writers verified by tools).
   State lives in ~/.dev-kit (DEVKIT_HOME), never in the repository.
@@ -34,22 +35,26 @@ config_schema:
     type: string
     default: "block"
     description: "Guard against write_file truncation/placeholders and game-engine asset overwrites: off, warn, approve, or block."
+  delete_guard:
+    type: string
+    default: "approve"
+    description: "A script on the command line (python -c, here-document, node -e, execute_code) deletes a whole folder: off, warn, approve (a person decides), or block. Not every bypass can be seen."
   output_trim:
     type: string
     default: "on"
-    description: "Compact long terminal logs and summarize C++/UBT/MSVC/C# compiler errors: on or off."
+    description: "Cut long build logs down (code and search results stay) and summarize C++/UBT/MSVC/C# compiler errors and failed Unreal tests: on or off."
   output_trim_chars:
     type: integer
     default: 8000
-    description: "Character threshold before trimming terminal output."
+    description: "Terminal output up to this many characters is never trimmed."
   output_trim_lines:
     type: integer
     default: 120
-    description: "Line threshold before trimming terminal output."
+    description: "The most lines that stay of a trimmed build or test log."
   quicklint:
     type: string
     default: "on"
-    description: "Fast post-edit check for .uproject/.uplugin, C++/C#/GD brackets, and .ps1: on or off."
+    description: "Fast post-edit check for .uproject/.uplugin, C++/C#/GD brackets, .ps1, and Unreal includes that do not exist: on or off."
   answer_check:
     type: string
     default: "on"

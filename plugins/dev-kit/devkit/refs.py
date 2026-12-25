@@ -2,6 +2,7 @@
 
     python -m devkit refs <symbol>             every place a name is referred to: code, tests, file names, and the
                                                binary assets of the engine (.uasset/.umap, Unity .asset, Godot .tscn ...)
+    python -m devkit refs <symbol> <symbol>... one line per name, with one pass over the code and the assets for all
     python -m devkit refs <folder or file>     what outside that path uses the definitions inside it
     python -m devkit state <variable> [file]   who reads and who writes one variable, function by function
 
@@ -9,18 +10,21 @@ Both save their result under the kit's state folder so that `review check` can t
 (`[refs Name]` and `[state Name]` in a review refer to those records).
 
 Uses in code come from `git grep -w` over the working tree (hits inside comments and strings left out); asset hits
-from a byte search of the files git does not read as text. An approximation from patterns, not a compiler.
+from the names in the header of Unreal packages (assetindex) and from a byte search of the other asset files. An
+approximation from patterns, not a compiler.
 """
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import re
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import config, folder, impact, profiles, repomap
+from . import assetindex, config, folder, impact, profiles, repomap
 from .gitio import run_git, state_dir
 from .lang import SKIP_DIRS, Lang, chain_at, code_mask, units_of
 from .msg import t
@@ -90,48 +94,118 @@ def asset_words(words: list) -> list:
     return out
 
 
-def _asset_hits(repo: Path, files: list, words: list) -> dict:
-    """Byte search of the words in asset files -> {path: count}; also how many files were skipped (too big, time)."""
-    words = asset_words(words)
-    needles = [w.encode("utf-8") for w in words]
-    wide = [w.encode("utf-16-le") for w in words]           # some editors store names as UTF-16
-    hits: dict = {}
-    skipped, checked = 0, 0
-    started = time.time()
-    for rel in files:
+def is_asset(rel: str) -> bool:
+    ext = os.path.splitext(rel)[1].lower()
+    if ext not in ASSET_EXTS:
+        return False
+    parts = [p.lower() for p in rel.split("/")[:-1]]
+    if ext in assetindex.PACKAGE_EXTS and "content" in parts:       # Content/Build, Content/Temp ... are ordinary folders
+        parts = parts[:parts.index("content")]
+    return not any(p in ASSET_SKIP for p in parts)
+
+
+def _count(data, needles: list) -> int:
+    return sum(len(re.findall(re.escape(nd), data)) if isinstance(data, mmap.mmap) else data.count(nd) for nd in needles)
+
+
+def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, exact: bool = False,
+                 seconds: float | None = None) -> dict:
+    """Where the assets among `files` name something, for several names in one pass.
+
+    groups: {key: [spelling]} -> {key: {"hits": {path: count}, "via": {path: [the strings that hold it]}, "checked": n,
+    "skipped": n}}. Unreal packages are looked up in the index of their headers (assetindex); text assets, packages
+    without a readable header and, with full=True, every package are read whole. exact: whole names only."""
+    deadline = time.time() + (ASSET_BUDGET_SECONDS if seconds is None else seconds)
+    out: dict = {key: {"hits": {}, "via": {}, "checked": 0, "skipped": 0, "packages": 0} for key in groups}
+    assets = [f for f in files if is_asset(f)]
+    packages = [f for f in assets if f.lower().endswith(assetindex.PACKAGE_EXTS)]
+    if not groups or not assets:
+        return out
+    whole = [f for f in assets if not f.lower().endswith(assetindex.PACKAGE_EXTS)]
+    skipped = 0
+    if full:
+        whole += packages
+    elif packages:
+        index = assetindex.Index(repo)
+        index.update(packages, deadline)
+        found, lost = index.search(groups, exact)
+        odd = index.odd()
+        skipped += len(index.left) + len(lost) + sum(1 for f in index.gone if os.path.lexists(repo / f))   # not the deleted ones
+        for f in odd:
+            if assetindex.is_pointer(repo / f):          # Git LFS: only the pointer is here
+                skipped += 1
+            else:
+                whole.append(f)
+        for key, hits in found.items():
+            for path, strings in hits.items():
+                out[key]["hits"][path] = len(strings)
+                out[key]["via"][path] = sorted(strings, key=len)[:3]
+            out[key]["packages"] = len(packages) - len(odd)
+    needles = {key: ([w.encode("utf-8") for w in words], [w.encode("utf-16-le") for w in words]) for key, words in groups.items()}
+    exact_re = {key: re.compile(rb"(?<![A-Za-z0-9_])(?:Default__)?(?:" + b"|".join(re.escape(n) for n in nd[0]) + rb")(?:_C)?(?![A-Za-z0-9_])")
+                for key, nd in needles.items()} if exact else {}
+
+    def read(rel: str):
+        """-> {key: count}, or None when the file was not looked at"""
+        if time.time() > deadline:
+            return None
         ext = os.path.splitext(rel)[1].lower()
-        if ext not in ASSET_EXTS or any(part.lower() in ASSET_SKIP for part in rel.split("/")[:-1]):
-            continue
-        if time.time() - started > ASSET_BUDGET_SECONDS:
-            skipped += 1
-            continue
-        full = repo / rel
         try:
-            size = full.stat().st_size
+            size = (repo / rel).stat().st_size
+            if size > MAX_ASSET_BYTES and ext not in assetindex.PACKAGE_EXTS:
+                return None
             if size > MAX_ASSET_BYTES:
+                with open(repo / rel, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    return counts(data, ext)
+            return counts((repo / rel).read_bytes(), ext)
+        except FileNotFoundError:                        # deleted, and not committed yet
+            return {}
+        except (OSError, ValueError):
+            return None
+
+    def counts(data, ext: str) -> dict:
+        got = {}
+        for key, (plain, wide) in needles.items():
+            if exact:
+                n = len(exact_re[key].findall(data))
+            else:
+                n = _count(data, plain)
+            if n == 0 and ext not in TEXT_ASSET:         # some editors store names as UTF-16
+                n = _count(data, wide)
+            if n:
+                got[key] = n
+        return got
+
+    with ThreadPoolExecutor(4) as pool:
+        for rel, got in zip(whole, pool.map(read, whole)):
+            if got is None:
                 skipped += 1
                 continue
-            data = full.read_bytes()
-        except OSError:
-            skipped += 1
-            continue
-        checked += 1
-        n = sum(data.count(nd) for nd in needles)
-        if n == 0 and ext not in TEXT_ASSET:
-            n = sum(data.count(wd) for wd in wide)
-        if n:
-            hits[rel] = n
-    return {"hits": hits, "checked": checked, "skipped": skipped}
+            for key, n in got.items():
+                out[key]["hits"][rel] = n
+    for res in out.values():
+        res["checked"], res["skipped"] = len(assets) - skipped, skipped
+    return out
 
 
-def symbol_refs(repo: Path, cfg: dict, symbol: str, assets: bool = True) -> dict:
-    data = repomap.load(repo, cfg)
-    res = impact.symbol_impact(repo, cfg, data, symbol)
+def _asset_hits(repo: Path, files: list, words: list, full: bool = False) -> dict:
+    """The same for one name and its spellings."""
+    return asset_search(repo, files, {"": asset_words(words)}, full=full)[""]
+
+
+NO_ASSETS = {"hits": {}, "via": {}, "checked": 0, "skipped": 0, "packages": 0}
+
+
+def symbol_refs(repo: Path, cfg: dict, symbol: str, assets: bool = True, full: bool = False, shared: dict | None = None) -> dict:
+    """shared: what several names have in common (the files, the map, one grep, one asset pass); see many()."""
+    shared = shared or {}
+    data = shared.get("data") or repomap.load(repo, cfg)
+    res = impact.symbol_impact(repo, cfg, data, symbol, hits=shared.get("grep"), masks=shared.get("masks"), around=not shared)
     word = res["word"]
-    files = _files(repo)
+    files = shared.get("files") or _files(repo)
     low = word.lower()
     named = [f for f in files if low in os.path.basename(f).lower() and not repomap._skipped(f)]
-    asset = _asset_hits(repo, files, res["words"]) if assets else {"hits": {}, "checked": 0, "skipped": 0}
+    asset = dict(NO_ASSETS) if not assets else shared["assets"][symbol] if shared else _asset_hits(repo, files, res["words"], full)
     def_files = set(res["def_files"])
     member = re.compile(r"(?<![\w$])%s\s*::\s*~?\w+\s*\(" % re.escape(word))
     code, inside, members = [], [], []
@@ -156,7 +230,14 @@ def symbol_refs(repo: Path, cfg: dict, symbol: str, assets: bool = True) -> dict
 
 
 # ------------------------------------------------------------------ refs: a folder or a file
-def path_refs(repo: Path, cfg: dict, target: str) -> dict:
+def path_refs(repo: Path, cfg: dict, target: str, assets: bool = True, full: bool = False) -> dict:
+    out, probe = _path_facts(repo, cfg, target)
+    found = _asset_hits(repo, _files(repo), probe, full) if probe and assets else None
+    return _path_result(repo, out, found)
+
+
+def _path_facts(repo: Path, cfg: dict, target: str) -> tuple:
+    """(the result without its assets, the names to look for in the assets)"""
     data = repomap.load(repo, cfg)
     rel = target.replace("\\", "/").strip("/")
     files = _files(repo)
@@ -194,25 +275,155 @@ def path_refs(repo: Path, cfg: dict, target: str) -> dict:
                         else "fwd" if re.match(r"\s*(?:class|struct|enum)\s+\w+\s*;", code) else "code")
                 outside[path].append({"line": no, "kind": kind, "names": found[:3], "text": short(text.strip(), 140)})
     probe = list(dict.fromkeys(names[:40] + related + [s for s in stems if len(s) > 3]))
-    asset = _asset_hits(repo, [f for f in files if f not in inside_set], probe) if probe else {"hits": {}, "checked": 0, "skipped": 0}
-    out = {"mode": "path", "target": rel, "files": len(inside), "names": names, "stems": stems, "shared": shared, "outside": dict(outside),
-           "dropped": dropped, "assets": asset, "rev": data["rev"]}
-    out["none"] = not (outside or asset["hits"])
+    return {"mode": "path", "target": rel, "files": len(inside), "names": names, "stems": stems, "shared": shared, "outside": dict(outside),
+            "dropped": dropped, "rev": data["rev"]}, probe
+
+
+def _path_result(repo: Path, out: dict, asset: dict | None) -> dict:
+    """With what the assets say; the assets below the path itself are no use from outside."""
+    rel = out["target"]
+    asset = dict(asset or NO_ASSETS)
+    asset["hits"] = {p: n for p, n in asset["hits"].items() if p != rel and not p.startswith(rel + "/")}
+    out["assets"] = asset
+    out["none"] = not (out["outside"] or asset["hits"])
     out["missed"] = folder.missed(repo)
     out["unsaved"] = _save(repo, "refs", rel.rstrip("/").split("/")[-1], out)
     _save(repo, "refs", rel, out)
     return out
 
 
-def refs(repo: Path, cfg: dict, target: str, assets: bool = True) -> dict:
-    target = target.strip()
+def _as_path(repo: Path, target: str) -> str | None:
+    """The path inside the repository that this target names, or None: a symbol."""
     as_path = folder.rel(repo, target)
     if not as_path or os.path.isabs(as_path):
         raise Fail(t("refs.nopath", target))
     if "/" in as_path or os.path.splitext(as_path)[1] or (repo / as_path).is_dir():
         if (repo / as_path).exists():
-            return path_refs(repo, cfg, as_path)
-    return symbol_refs(repo, cfg, target, assets)
+            return as_path
+    return None
+
+
+def refs(repo: Path, cfg: dict, target: str, assets: bool = True, full: bool = False) -> dict:
+    target = target.strip()
+    path = _as_path(repo, target)
+    if path is not None:
+        return path_refs(repo, cfg, path, assets, full)
+    return symbol_refs(repo, cfg, target, assets, full)
+
+
+# ------------------------------------------------------------------ refs: several names at once
+MAX_TARGETS = 40
+
+
+def targets_of(repo: Path, *values) -> list:
+    """The names a caller gave, as a list: ["A", "B"], "A, B", "A B" or '["A", "B"]'. A path with a space stays whole."""
+    out: list = []
+    for value in values:
+        if isinstance(value, str) and value.strip().startswith("["):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                value = value.strip().strip("[]")
+        if isinstance(value, (list, tuple)):
+            out += targets_of(repo, *value)
+        elif isinstance(value, str) and value.strip():
+            value = value.strip().strip("\"'`")
+            parts = [value] if (repo / value).exists() else [p.strip("\"'`") for p in re.split(r"[,;\s]+", value)]
+            out += [p for p in parts if p]
+    return list(dict.fromkeys(out))
+
+
+def many(repo: Path, cfg: dict, targets: list, assets: bool = True, full: bool = False) -> dict:
+    """The result of refs() for each target. The names share the map, one `git grep` and one pass over the assets."""
+    left = targets[MAX_TARGETS:]
+    rows: dict = {}
+    symbols, words = [], {}
+    paths: dict = {}                                     # target -> (result without its assets, names to look for)
+    data: dict = {}
+    prof_files = None
+    for target in targets[:MAX_TARGETS]:
+        try:
+            path = _as_path(repo, target)
+            if path is not None:
+                paths[target] = _path_facts(repo, cfg, path)
+                continue
+            if prof_files is None:
+                data = repomap.load(repo, cfg)
+                prof_files = list(data["files"])
+            words[target] = impact.words_of(cfg, prof_files, target)
+            symbols.append(target)
+        except Fail as exc:
+            rows[target] = {"mode": "error", "error": str(exc)}
+    files = _files(repo) if symbols or paths else []
+    groups = {s: asset_words(words[s]) for s in symbols}
+    groups.update({p: asset_words(probe) for p, (_, probe) in paths.items() if probe})
+    found = asset_search(repo, files, groups, full=full) if assets and groups else {}
+    for p, (facts, _) in paths.items():
+        rows[p] = _path_result(repo, facts, found.get(p))
+    if symbols:
+        shared = {"data": data, "files": files, "masks": {}, "assets": found,
+                  "grep": impact._grep(repo, *dict.fromkeys(w for s in symbols for w in words[s]))}
+        for s in symbols:
+            rows[s] = symbol_refs(repo, cfg, s, assets, full, shared)
+    return {"mode": "many", "rows": [[x, rows[x]] for x in targets[:MAX_TARGETS]], "left": left}
+
+
+def _some(items: list, n: int) -> str:
+    return ", ".join(items[:n]) + (" ..." if len(items) > n else "")
+
+
+def _defined(res: dict) -> str:
+    """Where a name is defined, rather than one of its forward declarations or a constructor."""
+    def rank(p):
+        text = p["text"].rstrip()
+        return (text.endswith(";"), not re.match(r"(?:template\b.*>\s*)?(?:class|struct|enum|union|interface|def|func|fn|type|public|export)\b", text))
+    if not res["defs"]:
+        return t("refs.row.nodef")
+    best = min(res["defs"], key=rank)
+    return "%s:%d" % (best["path"], best["line"]) + (t("refs.row.fwd") if re.match(r"(?:class|struct|enum)\s[^{(]*;", best["text"]) else "")
+
+
+def render_many(res: dict) -> str:
+    """One line per name and which of them nothing refers to."""
+    used, free, unsure, bad = [], [], [], []
+    body, notes = [], []
+    for name, r in res["rows"]:
+        if r["mode"] == "error":
+            bad.append(name)
+            body.append("- %s: %s" % (name, r["error"]))
+            continue
+        a = r["assets"]
+        hits = [p for p, _ in sorted(a["hits"].items(), key=lambda kv: -kv[1])]
+        partial = r["none"] and (a["skipped"] or r.get("missed"))
+        (unsure if partial else free if r["none"] else used).append(name)
+        if r["mode"] == "path":
+            n = sum(len(v) for v in r["outside"].values())
+            body.append(t("refs.row.path", name, len(r["names"]), n, _some(sorted(r["outside"]), 3) or "-", len(hits), _some(hits, 2) or "-"))
+        else:
+            where = _defined(r)
+            uses = ["%s:%d" % (p["path"], p["line"]) for p in r["code"]]
+            row = t("refs.row", name, where, len(uses), len({p["path"] for p in r["code"]}), len(r["tests"]), len(hits))
+            more = [_some(uses, 3)] if uses else []
+            if hits:
+                more.append(_some(hits, 2))
+            if r["docs"]:
+                more.append(t("impact.docs", sum(r["docs"].values()), _some(sorted(r["docs"]), 2)))
+            body.append(row + (": " + "; ".join(more) if more else ""))
+        for x in _limits(r):
+            if x not in notes:
+                notes.append(x)
+        if a["skipped"] and not any(n.startswith(t("refs.assets.skipped", a["skipped"])) for n in notes):
+            notes.append(t("refs.assets.skipped", a["skipped"]))
+    L = [t("refs.many.head", len(res["rows"]), len(used), len(free) + len(unsure)), t("impact.approx")] + body + ["  " + x for x in notes]
+    if res["left"]:
+        L.append(t("refs.many.left", MAX_TARGETS, _some(res["left"], 10)))
+    if free:
+        L.append(t("refs.many.none", ", ".join(free)))
+    if unsure:
+        L.append(t("refs.many.unsure", ", ".join(unsure)))
+    if used:
+        L.append(t("refs.many.some", ", ".join(used), json.dumps({"target": used[0]}, ensure_ascii=False)))
+    return "\n".join(L)
 
 
 ASKS_USES = re.compile(r"쓰는\s*곳|쓰이는|쓰이나|쓰고\s*있|사용처|사용하는\s*곳|참조\s*(?:하는|되|가|있|없|찾|검색)|부르는\s*곳|호출하는\s*곳|호출되|안\s*쓰|미사용|"
@@ -220,14 +431,67 @@ ASKS_USES = re.compile(r"쓰는\s*곳|쓰이는|쓰이나|쓰고\s*있|사용처
 A_NAME = re.compile(r"(?<![\w./\\:-])([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z0-9_]+)?)(?![A-Za-z0-9_/\\:-]|\.[A-Za-z0-9])")   # ASCII: a Korean particle may follow
 
 
-def hint(message: str) -> str | None:
-    """The ready call for a question about the uses of a name (the tool is behind tool_search, so it is easily passed over)."""
-    if not ASKS_USES.search(message or ""):
+# A request to plan a change, to look for structural problems, or to remove code. The model then searches file by file
+# unless it is told which calls answer the first questions. A word for the work and a word for code must both be there:
+# "여행 계획 세워줘" and "로그 파일 지워줘" get nothing.
+CODE_WORD = re.compile(r"코드|소스|클래스|구조체|함수|메서드|모듈|컴포넌트|서브시스템|헤더|리팩[터토]링|구현|버그|저장소|언리얼|유니티|고도\s*엔진|블루프린트|플러그인|"
+                       r"아키텍처|\b(?:code|codebase|source|class(?:es)?|structs?|functions?|methods?|modules?|components?|subsystems?|headers?|"
+                       r"refactor\w*|implement\w*|bugs?|repo(?:sitory)?|unreal|unity|godot|blueprints?|plugins?|architecture)\b|"
+                       r"[\w/\\]\.(?:cpp|cc|h|hpp|cs|py|gd|ts|tsx|js|rs|go|java|kt)\b", re.I)
+ASKS_PLAN = re.compile(r"(?:계획|설계안?|방안)(?:을|를|도|부터|만)?\s*(?:먼저\s*|좀\s*|한번\s*)?(?:세우|세워|짜|만들|작성|수립|잡아|정리|제안|제시|알려|내\s*줘|부탁|해\s*[줘봐])|"
+                       r"어떻게\s*(?:고칠|바꿀|나눌|옮길|합칠)지|\b(?:plan|design|propose|outline|draft)\b[^.?!\n]{0,60}\b(?:change|changes|refactor\w*|fix(?:es)?|"
+                       r"migration|implementation|feature|split|cleanup|rework|restructur\w*)\b|\b(?:make|write|create|draft|give me|need|come up with)\b[^.?!\n]{0,30}\bplan\b", re.I)
+ASKS_STRUCTURE = re.compile(r"구조(?:적|상|적인|상의|에서|를|가|의)?[^.?!\n]{0,20}(?:문제|결함|개선|분석|파악|검토|점검|살펴|훑어|봐\s*줘|설명)|아키텍처|순환\s*(?:참조|의존)|"
+                            r"의존\s*(?:성|관계|방향)|결합도|기술\s*부채|중복(?:된|되는)?\s*(?:코드|구현|클래스|로직|정의)|"
+                            r"\b(?:structural|architectur\w+|design)\s+(?:problems?|issues?|flaws?|review|weakness\w*)|\b(?:code|project|module)\s+structure\b|"
+                            r"\b(?:circular|cyclic)\s+(?:dependenc\w+|includes?|imports?)|\bdependency\s+(?:cycles?|graph)|\b(?:technical|tech)\s+debt|"
+                            r"\bcode\s+smells?|\bduplicate[ds]?\s+(?:code|class\w*|implementation\w*|logic)", re.I)
+_REMOVE = r"(?:삭제|제거|지우|지워|없애|없앨|정리|걷어|치우|치워|들어내)"
+ASKS_REMOVE = re.compile(r"(?:코드|소스|클래스|구조체|함수|메서드|모듈|컴포넌트|서브시스템|헤더|플러그인|타입|구현|변수)[^.?!\n]{0,25}" + _REMOVE + r"|"
+                         r"(?:안\s*쓰(?:는|이는)|쓰지\s*않는|사용하지\s*않는|미사용|죽은|레거시|legacy|옛|낡은|중복(?:된)?)[^.?!\n]{0,25}" + _REMOVE + r"|"
+                         r"\b(?:delete|remove|removing|deleting|clean(?:ing)?\s*up|get\s+rid\s+of|prune|strip\s+out|drop)\b[^.?!\n]{0,50}\b(?:code|class(?:es)?|structs?|"
+                         r"functions?|methods?|modules?|components?|subsystems?|headers?|plugins?|types?|legacy|unused|dead|duplicates?|duplicated)\b|"
+                         r"\bdead\s+code\b|\bcode\s+clean-?\s?up\b", re.I)
+
+
+PROJECT_WORD = re.compile(r"프로젝트|\bproject\b", re.I)            # enough beside a structural problem, too little beside a plan
+NAME_REMOVED = re.compile(r"([A-Za-z_][\w:]*)\s*(?:을|를)?\s*(?:다|모두|전부|좀|이제|완전히)?\s*" + _REMOVE + r"|"
+                          r"\b(?:delete|remove|get\s+rid\s+of|drop)\s+(?:the\s+)?([A-Za-z_][\w:]*)", re.I | re.A)
+
+
+def _names_in(message: str, most: int) -> list:
+    return [n for n in dict.fromkeys(A_NAME.findall(message)) if re.search(r"[a-z0-9][A-Z]|[A-Za-z0-9]_[A-Za-z0-9]|::|^[UAFEI][A-Z][a-z]", n)][:most]
+
+
+def call_text(*calls) -> str:
+    return "tool_call " + json.dumps({"calls": [{"name": n, "arguments": a} for n, a in calls]}, ensure_ascii=False)
+
+
+def hint(message: str, seen: set | None = None) -> str | None:
+    """The ready calls for a question about the uses of a name, for a plan, for structural problems and for removing code
+    (the tools are behind tool_search, so they are easily passed over). seen: the kinds this session has had already;
+    the general ones are shown once per session, the one with the names of this message every time."""
+    message = message or ""
+    if message.lstrip().startswith("/"):              # a skill or a command: it brings its own instructions
         return None
-    names = [n for n in dict.fromkeys(A_NAME.findall(message)) if re.search(r"[a-z0-9][A-Z]|[A-Za-z0-9]_[A-Za-z0-9]|::", n)][:4]
-    if not names:
+    seen = set() if seen is None else seen
+    names = _names_in(message, 12)
+    if names and ASKS_USES.search(message):
+        args = {"target": names[0]} if len(names) == 1 else {"targets": names}
+        return t("refs.hint", call_text(("symbol_refs", args)))
+    if not (names or CODE_WORD.search(message) or PROJECT_WORD.search(message) and ASKS_STRUCTURE.search(message)):
         return None
-    return t("refs.hint", json.dumps({"calls": [{"name": "symbol_refs", "arguments": {"target": n}} for n in names]}, ensure_ascii=False))
+    remove = bool(ASKS_REMOVE.search(message) or any(a in names or b in names for a, b in NAME_REMOVED.findall(message)))
+    look = bool(ASKS_STRUCTURE.search(message) or ASKS_PLAN.search(message))
+    sample = names or [t("refs.hint.name", 1), t("refs.hint.name", 2)]
+    if look and "structure" not in seen:
+        seen.update(("structure", "remove"))          # its text covers removing too
+        return t("refs.hint.structure", call_text(("repo_map", {})), call_text(("symbol_refs", {"targets": sample})),
+                 call_text(("code_impact", {"target": sample[0]})))
+    if remove and "remove" not in seen:
+        seen.add("remove")
+        return t("refs.hint.remove", call_text(("symbol_refs", {"targets": sample})), call_text(("symbol_refs", {"target": t("refs.hint.folder")})))
+    return None
 
 
 def render_refs(res: dict, limit: int = 40) -> str:
@@ -277,11 +541,12 @@ def render_refs(res: dict, limit: int = 40) -> str:
     if a["hits"]:
         L.append("  " + t("refs.assets", len(a["hits"]), a["checked"]))
         for path, n in sorted(a["hits"].items(), key=lambda kv: -kv[1])[:20]:
-            L.append("    %s (%d)" % (path, n))
+            via = (a.get("via") or {}).get(path)
+            L.append("    %s (%s)" % (path, ", ".join(short(x, 90) for x in via) if via else n))
         if len(a["hits"]) > 20:
             L.append("    " + t("map.more", len(a["hits"]) - 20))
     elif a["checked"]:
-        L.append("  " + t("refs.assets.none", a["checked"]))
+        L.append("  " + t("refs.assets.none", a["checked"]) + (" " + t("refs.assets.header") if a.get("packages") else ""))
     if a["skipped"]:
         L.append("  " + t("refs.assets.skipped", a["skipped"]))
     key = res["word"] if res["mode"] == "symbol" else res["target"].rstrip("/").split("/")[-1]
@@ -408,8 +673,9 @@ def render_state(res: dict, limit: int = 60) -> str:
 # ------------------------------------------------------------------ command line
 def add_parser(sub) -> None:
     p = sub.add_parser("refs", help="every place a symbol is referred to (code, tests, file names, binary assets), or what uses a folder")
-    p.add_argument("target", help="a symbol, or a folder/file inside the repository")
-    p.add_argument("--no-assets", action="store_true", help="skip the byte search of asset files")
+    p.add_argument("target", nargs="+", help="a symbol, or a folder/file inside the repository; several give one line each")
+    p.add_argument("--no-assets", action="store_true", help="skip the search of asset files")
+    p.add_argument("--full-assets", action="store_true", help="read Unreal packages whole instead of the names in their header (slow)")
     p.add_argument("--limit", type=int, default=40)
     p.add_argument("--repo", default=".")
     s = sub.add_parser("state", help="who reads and who writes one variable, function by function")
@@ -422,7 +688,11 @@ def run(args) -> int:
     repo = folder.find_root(args.repo)
     cfg = config.load(repo)
     if args.cmd == "refs":
-        say(render_refs(refs(repo, cfg, args.target, assets=not args.no_assets), args.limit))
+        names = [args.target] if isinstance(args.target, str) else list(args.target)
+        if len(names) == 1:
+            say(render_refs(refs(repo, cfg, names[0], not args.no_assets, args.full_assets), args.limit))
+        else:
+            say(render_many(many(repo, cfg, names, not args.no_assets, args.full_assets)))
     else:
         say(render_state(shared_state(repo, cfg, args.name, args.where)))
     return 0
