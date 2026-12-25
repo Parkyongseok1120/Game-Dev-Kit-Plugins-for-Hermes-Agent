@@ -785,12 +785,16 @@ M = {
                   "with a conclusion line, answer from it and do not search for the same names again. If the tool is not there in this conversation, search as usual."),
     "refs.hint.name": ("이름%d", "Name%d"),
     "refs.hint.folder": ("폴더/경로", "path/to/folder"),
-    "refs.hint.structure": ("[dev-kit] 구조를 볼 때는 파일을 하나씩 훑기 전에 이 도구들을 쓴다. (1) 전체 구조(모듈, 의존, 순환, 허브, 함께 바뀌는 파일, 테스트, 빌드 명령): %s. "
-                            "(2) 여러 이름을 쓰는 곳을 한 번에, 코드·테스트·에셋까지(\"안 쓴다\", \"중복이다\"의 근거. 에셋을 직접 만든 스크립트로 훑는 것보다 훨씬 빠르다): %s. "
-                            "(3) 바꿀 이름 하나의 영향 범위: %s. 이 도구들은 어디를 볼지만 알려 준다. 문제로 적을 파일은 직접 열어 그 코드를 확인한 뒤에 쓴다. 이 대화에 없는 도구라는 오류가 나오면 평소처럼 검색한다.",
-                            "[dev-kit] Before reading files one by one, use these tools. (1) The whole structure (modules, dependencies, cycles, hubs, files that change together, tests, build commands): %s. "
-                            "(2) Every use of several names at once, in code, tests and assets (the evidence for \"unused\" and \"duplicate\"; much faster than a script of your own over the assets): %s. "
-                            "(3) What changing one name touches: %s. These tools only say where to look. Open every file you are going to call a problem and check its code before you write about it. If a tool is not there in this conversation, search as usual."),
+    "refs.hint.structure": ("[dev-kit] 코드 구조를 볼 때의 순서. (1) 전체 구조를 한 번 본다: %s. 이 출력은 어디를 열지 고르는 목록이고, 문제의 근거가 아니다. "
+                            "(2) 거기서 고른 소스 파일을 read_file로 열어 읽는다. 문제로 적을 파일은 빠짐없이 연다. "
+                            "(3) 읽은 코드에서 문제를 찾아 파일:줄과 함께 적는다. 열어 보지 않은 파일은 문제로 적지 않는다. "
+                            "필요할 때 쓰는 도구: 여러 이름을 쓰는 곳을 한 번에, 코드·테스트·에셋까지(\"안 쓴다\", \"중복이다\"의 근거): %s. "
+                            "바꿀 이름 하나의 영향 범위: %s. 이 대화에 없는 도구라는 오류가 나오면 평소처럼 검색한다.",
+                            "[dev-kit] How to look at the structure of the code, in this order. (1) See the whole structure once: %s. Its output is a list to choose from what to open; it is no evidence of a problem. "
+                            "(2) Open the source files you chose with read_file and read them. Open every file you are going to call a problem. "
+                            "(3) Find the problems in the code you read and write them down with file:line. Do not call a file a problem that you have not opened. "
+                            "Tools for when you need them: every use of several names at once, in code, tests and assets (the evidence for \"unused\" and \"duplicate\"): %s. "
+                            "What changing one name touches: %s. If a tool is not there in this conversation, search as usual."),
     "refs.hint.plan": ("[dev-kit] 계획에는 문제마다 고친 뒤 그 피해가 사라졌는지 확인하는 방법을 적는다(로그만 늘리면 피해는 남는다). \"검색해서 0건이면 진행\" 같은 단계를 넣으면, "
                        "있는 게 확실한 이름 하나로 그 검색이 되는지 먼저 보게 한다. 엔진이나 라이브러리 함수의 동작이 근거인 버그는 설치된 소스에서 그 함수를 열어 확인하고, 그 파일의 절대 경로와 줄을 함께 적는다. 확인하지 못했으면 그렇게 적는다.",
                        "[dev-kit] For every problem in the plan, say how to see that its harm is gone after the fix (more logging alone leaves the harm). A step like \"search, and go on when there are 0 hits\" "

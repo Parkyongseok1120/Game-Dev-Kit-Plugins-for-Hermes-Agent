@@ -1796,8 +1796,13 @@ class TestHintsForPlansAndCleanups(_Game):
         self.assertIn('"targets": ["AHero", "FItemRow"]', self.hint("AHero와 FItemRow를 삭제하고 싶어", "b"))
 
     def test_the_tools_do_not_replace_reading_the_code(self):
-        for text, say in zip(self.both(lambda: self.hint("이 프로젝트의 구조적인 문제점을 찾아서 개선 계획을 세워줘", "r" + self.ctx.cfg["lang"])), ("직접 열어", "Open every file")):
-            self.assertIn(say, text)
+        texts = self.both(lambda: self.hint("이 프로젝트의 구조적인 문제점을 찾아서 개선 계획을 세워줘", "r" + self.ctx.cfg["lang"]))
+        for text, says in zip(texts, (("문제로 적을 파일은 빠짐없이 연다", "열어 보지 않은 파일은 문제로 적지 않는다"),
+                                      ("Open every file you are going to call a problem", "Do not call a file a problem that you have not opened"))):
+            for say in says:
+                self.assertIn(say, text)
+            order = [text.index(x) for x in ('"repo_map"', "read_file", '"symbol_refs"', '"code_impact"')]      # look, then open, the rest when needed
+            self.assertEqual(order, sorted(order), text)
 
     def test_folders_of_one_build_module_are_not_a_build_cycle(self):
         self.write("Source/Game/A/One.h", '#include "../B/Two.h"\n')
