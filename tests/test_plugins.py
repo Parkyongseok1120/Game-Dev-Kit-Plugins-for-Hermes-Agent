@@ -2320,6 +2320,28 @@ class TestPlansAgainstTheRecord(_Game):
         scoped = self.told(facts="- `ALamp`는 C++에서 사용되지 않는다")
         self.assertNotIn("기록이 없다", scoped["problems"])
 
+    def test_several_quotes_on_one_line_are_read_one_by_one(self):
+        self.write("Source/Game/Tick.js", "const a = 1;\nconst s = `hi ${name}, bye`;\nconst t = ``;\n")
+        self.save("js")
+        jump, include = "`Source/Game/Hero.cpp:2 >> void AHero::Jump() {}`", "`Source/Game/Hero.cpp:1 >> #include \"Hero.h\"`"
+        lamp = "`Source/Game/Lamp.h:3 >> class GAME_API ALamp : public AActor`"
+        lamp_h = "Source/Game/Lamp.h:3 >> class GAME_API ALamp"
+        jump = "`Source/Game/Lamp.h:6 >> void Glow();`"
+        for line in ("- 점프와 헤더: %s 와 %s" % (jump, include), "- %s, %s" % (include, jump), "- %s 및 %s, %s" % (jump, include, lamp), "- Two: %s and %s." % (jump, include),
+                     "- %s 와 Source/Game/Lamp.h:6 >> void Glow();" % lamp_h, "- **Source/Game/Lamp.h:3** >> `class GAME_API ALamp` 와 `Source/Game/Lamp.h:6` >> `void Glow();`",
+                     "- `Source/Game/Tick.js:2 >> const s = `hi ${name}, bye`;`", "- ``Source/Game/Tick.js:2 >> const s = `hi ${name}, bye`;`` 와 %s" % jump,
+                     "- %s (Source/Game/Hero.cpp:2에서도 쓴다)" % jump, "- `Source/Game/Lamp.h:3 >> class GAME_API ALamp ... AActor` 와 %s" % jump):
+            self.assertNotIn("인용", self.told(facts=line)["problems"], line)
+        for line, n in (("- %s 와 `Source/Game/Lamp.h:6 >> void Shine();`" % include, 1), ("- `Source/Game/Lamp.h:6 >> void Shine();` 와 %s" % include, 1),
+                        ("- `Source/Game/Lamp.h:6 >> void Shine();` 와 `Source/Game/Hero.cpp:1 >> #include \"Lamp.h\"`", 2), ("- %s 와 Source/Game/Lamp.h:6 >> void Shine();" % lamp_h, 1),
+                        ("- `Source/Game/Lamp.h:6 >> void Glow()` 와 `Source/Game/Gone.h:6 >> void Glow();`", 1), ("- `Source/Game/Lamp.h:6`", 1), ("- `Source/Game/Lamp.h:6 >> void` 와 %s" % include, 1)):
+            self.assertEqual(self.told(facts=line)["problems"].count("번째 줄의 인용"), n, line)
+        cite = self.dk._m("cite")
+        t0 = time.monotonic()
+        for text in ("`a.cpp:3 >> x` " * 5000, "a.cpp:3 >> " * 5000, "`" * 50000 + "a.cpp:3 >> `", "a.cpp:3 >> " + "`" * 50000, "a.cpp:1\n" * 9000):
+            cite.cites(text)
+        self.assertLess(time.monotonic() - t0, 3)
+
     def test_several_names_in_one_call_leave_a_record_each(self):
         self.dk._symbol_refs({"targets": ["AHero", "ALamp"], "repo": str(self.r)}, session_id="m")
         refs, repo = self.dk._m("refs"), self.dk._repo_of(str(self.r))

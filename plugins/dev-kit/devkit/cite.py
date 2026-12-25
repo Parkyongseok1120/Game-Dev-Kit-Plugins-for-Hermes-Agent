@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 from . import folder
 from .gitio import WORKTREE, file_at, git
@@ -14,6 +15,45 @@ CITE_RE = re.compile(
     r"(?<![\w/\\:.])(?P<old>(?:이전|old):)?"
     r"(?P<path>(?:[A-Za-z]:[\\/][^:*?\"<>|\n]+?|[\w./\\+@-]+)(?:\.[A-Za-z0-9]{1,8}|Makefile|Dockerfile|Jenkinsfile))"
     r":(?P<line>\d+)(?:-(?P<end>\d+))?(?:[`*\s]*>>\s*(?P<quote>.+))?")
+
+_JOIN = re.compile(r"(?:\s+(?:와|과|및|그리고|또는|and|or)|\s*[,;/|·]|[`*\s]+)+$")
+
+
+class Cite(NamedTuple):
+    old: bool                              # "이전:": as it was before the change
+    path: str
+    line: int
+    end: int
+    quotes: tuple                          # the ways to read the quote, the closest first; () without one
+
+
+def cites(text: str) -> list:
+    """Every citation of a text. A quote in backticks ends at the closing one and several can stand on a line. Code can
+    hold backticks itself, so the rest of the line is kept as a second way to read the quote: one of them has to fit."""
+    out, at = [], 0
+    while True:
+        m = CITE_RE.search(text, at)
+        if not m:
+            return out
+        quote = m.group("quote")
+        if quote is None:
+            if not (out and out[-1].quotes and "\n" not in text[at:m.start()]):    # behind a quote on the same line: a remark
+                out.append(Cite(bool(m.group("old")), m.group("path"), int(m.group("line")), int(m.group("end") or m.group("line")), ()))
+            at = m.end()
+            continue
+        start = m.start("quote")
+        own = re.match(r"`+", quote)
+        before = re.search(r"`+$", text[max(0, m.start() - 4):m.start()])
+        fence = own.group(0) if own else before.group(0) if before and "`" not in text[m.end("line"):start] else ""
+        skip = len(fence) if own else 0
+        close = re.search(r"(?<!`)" + fence + r"(?!`)", quote[skip:]) if fence else None
+        if close:
+            short, at = quote[skip:skip + close.start()], start + skip + close.end()
+        else:                                              # no backticks: up to the next citation that has a quote
+            following = next((n for n in CITE_RE.finditer(quote) if n.group("quote")), None)
+            short, at = (_JOIN.sub("", quote[:following.start()]), start + following.start()) if following else (quote, m.end())
+        out.append(Cite(bool(m.group("old")), m.group("path"), int(m.group("line")), int(m.group("end") or m.group("line")),
+                        tuple(dict.fromkeys((short, quote)))))
 
 
 def resolve_cite(repo: Path, revision: str | None, path: str, cache: dict):
@@ -39,23 +79,33 @@ def resolve_cite(repo: Path, revision: str | None, path: str, cache: dict):
     return None, tr("이 폴더에 이 파일이 없다") if revision == WORKTREE else tr("그 커밋에 이 파일이 없다")
 
 
-def check_cite(repo: Path, saved: dict, m, cache: dict) -> tuple[bool, str]:
-    revision = saved["old"] if m.group("old") else saved["new"]
-    label = "%s%s:%s" % (tr("이전:") if m.group("old") else "", m.group("path"), m.group("line"))
-    lines, where = resolve_cite(repo, revision, m.group("path"), cache)
+def check_cite(repo: Path, saved: dict, c: Cite, cache: dict) -> tuple[bool, str]:
+    revision = saved["old"] if c.old else saved["new"]
+    label = "%s%s:%s" % (tr("이전:") if c.old else "", c.path, c.line)
+    lines, where = resolve_cite(repo, revision, c.path, cache)
     if lines is None:
         return False, "%s: %s" % (label, where)
-    first, last = int(m.group("line")), int(m.group("end") or m.group("line"))
-    if first < 1 or last > len(lines) or last < first:
+    if c.line < 1 or c.end > len(lines) or c.end < c.line:
         return False, tr("%s: 줄 번호가 파일 길이(%d줄)를 벗어난다") % (label, len(lines))
-    if not m.group("quote"):
+    if not c.quotes:
         return False, tr("%s: 인용이 없다. 뒤에 `>> 그 줄의 내용`을 붙인다") % label
-    probe = max((norm(p).strip("`\"' ") for p in re.split(r"\.\.\.|…", m.group("quote"))), key=len)
+    whys = []
+    for quote in c.quotes:
+        why = _misquoted(lines, c, quote, label)
+        if why is None:
+            return True, label
+        whys.append(why)
+    return False, whys[0]
+
+
+def _misquoted(lines: list, c: Cite, quote: str, label: str) -> str | None:
+    """Why the quote is not what the cited lines say, None when it is."""
+    probe = max((norm(p).strip("`\"' ") for p in re.split(r"\.\.\.|…", quote)), key=len)
     if sum(2 if ord(ch) > 0x2E7F else 1 for ch in probe) < 6:      # a Korean, Japanese or Chinese character counts as two
-        return False, tr("%s: 인용이 너무 짧다 (영문 6자, 한글 3자 이상)") % label
-    if probe in norm(" ".join(lines[max(0, first - 4): last + 3])):
-        return True, label
+        return tr("%s: 인용이 너무 짧다 (영문 6자, 한글 3자 이상)") % label
+    if probe in norm(" ".join(lines[max(0, c.line - 4): c.end + 3])):
+        return None
     for i in range(len(lines)):
         if probe in norm(" ".join(lines[i: i + 3])):
-            return False, tr("%s: 인용한 내용은 이 줄 근처에 없고 %d줄 근처에 있다") % (label, i + 1)
-    return False, tr("%s: 인용한 내용이 이 파일에 없다") % label
+            return tr("%s: 인용한 내용은 이 줄 근처에 없고 %d줄 근처에 있다") % (label, i + 1)
+    return tr("%s: 인용한 내용이 이 파일에 없다") % label

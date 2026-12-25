@@ -29,7 +29,7 @@ import re
 import sys
 from pathlib import Path
 
-from .cite import CITE_RE, check_cite, resolve_cite
+from .cite import check_cite, cites as read_cites, resolve_cite
 from .gitio import (branch_tip, commits_in, default_base, find_repo, first_parent, git, git_ok, read_diff, repo_state,
                     rev)
 from .logs import log_files, read_logs
@@ -510,7 +510,7 @@ def cmd_check(args) -> int:
         verdict = inside(v.group(1) or "") if v else ""
         e = re.search(r"(?i)-\s*(?:증거|evidence)\s*:(.*)", body, re.S)
         reason = norm(e.group(1)) if e else ""
-        cites = [check_cite(repo, saved, c, cache) for c in CITE_RE.finditer(body)]
+        cites = [check_cite(repo, saved, c, cache) for c in read_cites(body)]
         facts = [int(n) for n in re.findall(r"(?i)(?:사실|facts?)\s*\[\s*(\d+)\s*\]", body)]
         bad_facts = [n for n in facts if not 1 <= n <= FACT_SECTIONS]
         bad = sum(1 for ok, _ in cites if not ok) + len(bad_facts)
@@ -535,7 +535,7 @@ def cmd_check(args) -> int:
         body = "\n".join(blocks[key]["lines"])
         c = re.search(r"(?i)-\s*(?:확신도|confidence)\s*:\s*[*`\s]*(?:(%s)(?![A-Za-z]))?" % CONFIDENCE_RE, body)
         conf = inside(c.group(1) or "") if c else ""
-        cites = [check_cite(repo, saved, cm, cache) for cm in CITE_RE.finditer(body)]
+        cites = [check_cite(repo, saved, cm, cache) for cm in read_cites(body)]
         if not conf:
             problems.append(tr("%s: 확신도가 비었거나 형식이 다르다. 확실, 가능성 있음, 추측 중 하나를 쓴다") % key)
         else:

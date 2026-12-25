@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 from . import anchor, config, folder, gate
-from .cite import CITE_RE, check_cite
+from .cite import check_cite, cites as read_cites
 from .gitio import WORKTREE, Timeout, find_repo, git, head, left, run_git, state_dir, tracked
 from .msg import lang, t
 from .util import Fail, decode, native_path, read_json, say, short, strip_dot
@@ -439,7 +439,7 @@ def check(repo: Path, cfg: dict, path: Path, opened=None) -> dict:
     top = WORKTREE if folder.is_plain(repo) else head(repo)
     cites = []
     for no, line in p["sections"].get(2, {}).get("rows", []):
-        for m in CITE_RE.finditer(line):
+        for m in read_cites(line):
             ok, why = check_cite(repo, {"old": None, "new": top}, m, {})
             if not ok:
                 ok2, _ = check_cite(repo, {"old": None, "new": None}, m, {})

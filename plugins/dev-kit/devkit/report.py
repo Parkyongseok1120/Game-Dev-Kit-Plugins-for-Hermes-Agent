@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 from . import anchor, config, gate, verify
-from .cite import CITE_RE, check_cite
+from .cite import check_cite, cites as read_cites
 from .gitio import current_branch, default_base, find_repo, git, head, state_dir
 from .lang import kind_of
 from .msg import lang, t
@@ -221,7 +221,7 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
         if verdict not in VERDICTS:
             problems.append(t("report.p.verdict", cid, verdict))
             continue
-        cites = [c for part in (re.findall(r"`([^`\n]+)`", evidence) or [evidence]) for c in CITE_RE.finditer(part)]
+        cites = read_cites(evidence)
         fact = bool(re.search(r"사실\[검증\]|facts\[verify\]", evidence))
         bad = []
         for c in cites:

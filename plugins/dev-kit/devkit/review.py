@@ -25,7 +25,7 @@ from pathlib import Path
 
 from . import config, folder, refs, repomap
 from .claims import NEGATIVE
-from .cite import CITE_RE, check_cite
+from .cite import check_cite, cites as read_cites
 from .en import inside
 from .gitio import WORKTREE, current_branch, git, head, state_dir
 from .msg import lang, names as in_language, t, tr
@@ -269,7 +269,7 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
         if PLACEHOLDER.search(it["title"]) or it["title"].strip() in ("한 줄 요약", "one-line summary"):
             problems.append(t("review.p.title", key))
         cites = []
-        for c in CITE_RE.finditer(body):
+        for c in read_cites(body):
             ok, why = check_cite(repo, {"old": None, "new": None}, c, cache)
             if not ok and top:
                 ok, why2 = check_cite(repo, {"old": None, "new": top}, c, cache)
