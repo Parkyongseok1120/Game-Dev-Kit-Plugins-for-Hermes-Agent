@@ -2419,10 +2419,21 @@ class TestPlansAgainstTheRecord(_Game):
         engine = self.box / "Epic Games" / "UE_5.8" / "Engine" / "Source" / "Runtime" / "AssetManager.cpp"      # and such a quote is accepted
         engine.parent.mkdir(parents=True)
         engine.write_text("// engine\nUAssetManager* UAssetManager::GetIfValid()\n{\n    return nullptr;\n}\n", encoding="utf-8")
-        for path in (str(engine), engine.as_posix()):
+        rooted = engine.as_posix()[len(engine.drive):]                     # "/…/Epic Games/…", as on Linux and macOS
+        for path in (str(engine), engine.as_posix(), rooted):
             self.assertNotIn("인용", self.told(facts="- 없으면 null이다: `%s:2 >> UAssetManager* UAssetManager::GetIfValid()`" % path)["problems"])
             self.assertIn("인용", self.told(facts="- 없으면 null이다: `%s:2 >> UAssetManager* UAssetManager::GetIfGone()`" % path)["problems"])
-        self.assertNotIn("AssetManager", self.answer("eng", "- 버그: `UAssetManager::GetIfValid`는 null을 돌려준다 (%s:4)." % engine.as_posix()))
+        for i, path in enumerate((engine.as_posix(), rooted)):
+            self.assertNotIn("AssetManager", self.answer("eng%d" % i, "- 버그: `UAssetManager::GetIfValid`는 null을 돌려준다 (%s:4)." % path))
+        cite = self.dk._m("cite")
+        for text, found in (("`/opt/Epic Games/a.cpp:3 >> int x;`", ["/opt/Epic Games/a.cpp"]), ("- /Users/Shared/Epic Games/a.cpp:3 >> int x;", ["/Users/Shared/Epic Games/a.cpp"]),
+                            ("- /Game/BP_Hero 와 Source/Game/Lamp.h:6 >> void Glow();", ["Source/Game/Lamp.h"]), ("- `/Game/BP_Hero`, `Source/Game/Lamp.h:6 >> void Glow();`", ["Source/Game/Lamp.h"]),
+                            ("`x` / Source/Game/Lamp.h:6 >> void Glow();", ["Source/Game/Lamp.h"])):
+            self.assertEqual([c.path for c in cite.cites(text)], found, text)
+        t0 = time.monotonic()
+        for text in ("/home/ " * 5000, "`/a b " * 5000, "/tmp/a b.c " * 3000):
+            cite.cites(text)
+        self.assertLess(time.monotonic() - t0, 3)
 
     def test_several_names_in_one_call_leave_a_record_each(self):
         self.dk._symbol_refs({"targets": ["AHero", "ALamp"], "repo": str(self.r)}, session_id="m")

@@ -11,9 +11,11 @@ from .gitio import WORKTREE, file_at, git
 from .msg import tr
 from .util import norm, read_file
 
+# "/Users/Shared/Epic Games/x.cpp": spaces are read right behind a quote mark or in a usual top folder; "/Game/BP_Hero and a.h:3" is two things
+_UNIX = r"(?:(?<=[`\"'])/(?=[\w.@+-])|/(?:home|Users|opt|mnt|media|usr|srv|root|tmp|var|private|data|workspaces?|Applications|Volumes)/)[^:*?\"<>|\n`]{1,300}?"
 CITE_RE = re.compile(
     r"(?<![\w/\\:.])(?P<old>(?:이전|old):)?"
-    r"(?P<path>(?:[A-Za-z]:[\\/][^:*?\"<>|\n]+?|[\w./\\+@-]+)(?:\.[A-Za-z0-9]{1,8}|Makefile|Dockerfile|Jenkinsfile))"
+    r"(?P<path>(?:[A-Za-z]:[\\/][^:*?\"<>|\n]+?|" + _UNIX + r"|[\w./\\+@-]+)(?:\.[A-Za-z0-9]{1,8}|Makefile|Dockerfile|Jenkinsfile))"
     r":(?P<line>\d+)(?:-(?P<end>\d+))?(?:[`*\s]*>>\s*(?P<quote>.+))?")
 
 _JOIN = re.compile(r"(?:\s+(?:와|과|및|그리고|또는|and|or)|\s*[,;/|·]|[`*\s]+)+$")
