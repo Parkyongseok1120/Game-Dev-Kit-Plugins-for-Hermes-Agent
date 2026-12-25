@@ -235,10 +235,13 @@ def removed_in(step: dict, files: list, data: dict) -> tuple:
     if marked:
         gone = {f for f in files if any(_is(f, w) for w in marked)}
         return gone, set(files) - gone
-    whole, gone, changed, types = False, set(), set(), set()
+    whole, gone, changed, types, within = False, set(), set(), set(), False
     title = step["title"]
     for s in [s for s, _ in claims.sentences(step["change"])] + [title]:
         for part in _parts(s):
+            if s is title and within:                      # "HP 파일 삭제 준비" over "호출 3개를 지운다": the text says what goes
+                continue
+            within = within or _edits(part) and bool(re.search(claims._PART, part, re.I))
             written = claims._files(part)
             named = {f for f in files for w in written if _is(f, w)}
             if claims._removes(part):

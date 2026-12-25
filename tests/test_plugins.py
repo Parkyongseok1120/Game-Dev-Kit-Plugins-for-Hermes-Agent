@@ -2552,6 +2552,10 @@ class TestOrderOfRemovals(_Game):
         for change in ("`Key.h`의 include를 제거한다", "주석 삭제", "`Room.cpp`에서 `Key.h` include 제거", "파일을 삭제하지 않는다", "파일 이름을 바꾼다", "Remove the include of `Key.h`", "Remove the `Key.h` include", "호출 3개 삭제", "`FKey::Use` 호출을 지운다"):
             self.assertEqual(gone(change), [], change)
         self.assertEqual(gone("`FTwo`를 지운다", listed=["a/Two.h"]), [])                 # the header holds another type
+        for title in ("Key 파일 삭제", "Delete the Key files"):                            # the title counts when the text names no part
+            self.assertEqual(gone("더는 쓰는 곳이 없다", title), sorted(files), title)
+            self.assertEqual(gone("호출 3개를 지운다", title), [], title)
+            self.assertEqual(gone("`Room.cpp`의 include를 제거한다", title), [], title)
 
     def test_which_checks_build(self):
         for check in ("`python ../build.py`", "빌드 통과", "`cmake --build build`", "컴파일이 된다", "`dotnet build`와 `git status`", "the build passes", "`npm test`", "`Build.bat GameEditor Win64 Development`",
