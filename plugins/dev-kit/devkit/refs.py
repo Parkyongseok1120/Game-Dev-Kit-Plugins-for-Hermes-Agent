@@ -412,7 +412,7 @@ def _as_file(repo: Path, data: dict, files: list, target: str, defined) -> list:
     got = fileuse.called(files, target)
     if not got and with_ext and re.split(r"\.", target)[-1] not in known:
         raise Fail(t("refs.nopath", target))             # else it would be a search for "h"
-    return got if got and (with_ext or "/" in target or not defined()) else []
+    return got if got and (re.search(r"[./]", target) or not defined()) else []      # Game.Target.cs is Game.Target, not some Target
 
 
 def _not_a_module(data: dict, target: str) -> None:

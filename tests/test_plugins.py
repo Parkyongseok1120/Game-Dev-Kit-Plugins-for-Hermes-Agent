@@ -2524,6 +2524,10 @@ class TestNamesOfFiles(_Game):
             self.assertRegex(out, r"심볼이 아니라 파일 이름이다: Source/Game/Tags\.h|no symbol but the name of a file: Source/Game/Tags\.h")
             self.assertIn("Source/Game/Hero.cpp:2 [include] Tags >> #include\"Tags.h\"", out)
         self.assertRegex(self.ask("Source/Game/Lost.h")["text"], "결론: Lost.h 참조 없음")
+        self.write("Source/Game.Target.cs", "public class GameTarget : TargetRules\n{\n    public GameTarget(TargetInfo Target) : base(Target) { }\n}\n")
+        self.save("target")
+        self.assertRegex(self.ask("Game.Target")["text"], r"파일 이름이다: Source/Game\.Target\.cs")
+        self.assertRegex(self.said("Game.Target", self.ask("Game.Target", "Tags")["text"])[0], r"파일 이름이다: Source/Game\.Target\.cs")
         self.assertRegex(self.ask("Source/Game/Marks.h")["text"], r"Marks\.cpp:1 \[include\]")     # the header alone: its .cpp needs it
         self.assertIn("Gone.h", self.ask("Gone.h")["error"])                                      # not a search for "h"
 
