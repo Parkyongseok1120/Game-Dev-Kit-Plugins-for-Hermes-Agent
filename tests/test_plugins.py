@@ -2451,6 +2451,166 @@ class TestPlansAgainstTheRecord(_Game):
         self.assertLess(time.monotonic() - t0, 5)
 
 
+class TestNamesOfFiles(_Game):
+    """A header or a script asked for by its name: no name in the code, but lines include or import it."""
+    LANGS = {      # language: (files, names something uses, names nothing uses)
+        "ts": ({"src/lib/used.ts": "export default () => 1;\n", "src/lib/dead.ts": "export default () => 1;\n", "src/alias.ts": "export default 3;\n",
+                "src/react.ts": "export default 3;\n", "src/lib/same.ts": "export default 1;\n", "src/ui/same.ts": "export default 2;\n",
+                "src/ui/index.ts": "export * from './same';\n",
+                "src/app.ts": "import u from './lib/used';\nimport x from '@/alias';\nimport React from 'react';\nimport * as ui from './ui';\n// import d from './lib/dead';\n"
+                              "const index = 2;\nconsole.log(u, x, React, ui, index, 'dead');\n"},
+               {"used": 1, "alias": 1, "src/ui/same.ts": 1, "index": 1, "src/ui/index.ts": 1}, ("dead", "react", "src/lib/same.ts")),
+        "py": ({"tools/used.py": "A = 1\n", "tools/dead.py": "B = 1\n", "tools/__init__.py": "", "other/__init__.py": "", "other/used.py": "C = 1\n",
+                "main.py": "from tools.used import A\nprint(A)\n"}, {"tools/used.py": 1}, ("dead", "other/used.py")),
+        "cs": ({"Game/Used.cs": "namespace G {\n    public class Helper { }\n}\n", "Game/Dead.cs": "namespace G {\n    public class Unused { }\n}\n",
+                "Game/Main.cs": "using G;\nnamespace M {\n    class P { Helper h; }\n}\n"}, {"Used": 0, "Game/Used.cs": 0}, ("Dead", "Game/Dead.cs")),
+        "go": ({"go.mod": "module x\n", "items/used.go": "package items\n\nfunc Fire() int { return 1 }\n", "items/dead.go": "package items\n\nfunc Rest() int { return 1 }\n",
+                "items/b.go": "package items\n\nfunc Gain() int { return Fire() }\n", "main.go": "package main\n\nimport \"x/items\"\n\nfunc main() { items.Gain() }\n"},
+               {"used": 0, "items/b.go": 0}, ("dead",)),
+        "kt": ({"a/Used.kt": "package a\nfun fire() = 1\n", "a/Dead.kt": "package a\nfun rest() = 1\n", "a/M.kt": "package a\nfun main() { fire() }\n"}, {"Used": 0}, ("Dead",)),
+        "gd": ({"project.godot": "", "used.gd": "extends Node\nvar a = 1\n", "dead.gd": "extends Node\nvar b = 1\n",
+                "main.gd": "extends Node\nconst U = preload(\"res://used.gd\")\n"}, {"used": 1, "used.gd": 1}, ("dead",)),
+        "rs": ({"Cargo.toml": "[package]\nname = 'x'\n", "src/used.rs": "pub const A: i32 = 1;\n", "src/dead.rs": "pub const B: i32 = 1;\n",
+                "src/main.rs": "mod used;\nfn main() { println!(\"{}\", used::A); }\n"}, {"used": 1}, ("dead",)),
+        "lua": ({"game/used.lua": "return {}\n", "game/dead.lua": "return {}\n", "main.lua": "local u = require(\"game.used\")\n-- require(\"game.dead\")\n"},
+                {"used": 1, "game/used.lua": 1}, ("dead",)),
+        "rb": ({"lib/used.rb": "X = 1\n", "lib/dead.rb": "Y = 1\n", "main.rb": "require_relative 'lib/used'\n"}, {"used": 1}, ("dead",)),
+        "php": ({"inc/used.php": "<?php $a = 1;\n", "inc/dead.php": "<?php $b = 1;\n", "main.php": "<?php\nrequire_once __DIR__ . '/inc/used.php';\n"}, {"used": 1}, ("dead",)),
+        "dart": ({"lib/used.dart": "int one() => 1;\n", "lib/dead.dart": "int two() => 2;\n", "lib/main.dart": "import 'used.dart';\n"}, {"used": 1}, ("dead",)),
+        "sh": ({"tools/used.sh": "X=1\n", "tools/dead.sh": "Y=1\n", "run.sh": "source \"$HERE/tools/used.sh\"\necho \"dead\"\n"}, {"used": 1}, ("dead",)),
+    }
+
+    def ask(self, *names, **k):
+        args = {"target": names[0]} if len(names) == 1 else {"targets": list(names)}
+        return json.loads(self.dk._symbol_refs(dict(args, repo=str(self.r), **k)))
+
+    def said(self, name, text):
+        """(the row of a name in the answer for several, its conclusion: "used", "none", "named" or "unsure")"""
+        row = next(x for x in text.splitlines() if x.startswith("- " + name))
+        ends = {"used": "결론: 참조 있음|Conclusion: referenced", "none": "결론: 참조 없음|Conclusion: no references",
+                "named": "결론: 쓰는 곳은 없고|Conclusion: nothing uses", "unsure": "결론: 찾지 못했지만|Conclusion: nothing found"}
+        got = [k for k, rx in ends.items() for x in text.splitlines() if re.match(rx, x) and re.search(r"[:,] %s(?=[,.]|$)" % re.escape(name), x)]
+        self.assertEqual(len(got), 1, text)
+        return row, got[0]
+
+    def headers(self):
+        self.write("Source/Game/Tags.h", "#pragma once\n#define TAG_A 1\n")
+        self.write("Source/Game/Marks.h", "#pragma once\n#define MARK_A 1\n")
+        self.write("Source/Game/Marks.cpp", '#include "Marks.h"\n')
+        self.write("Source/Game/Lost.h", "#pragma once\n#define LOST_A 1\n")
+        self.write("Source/Game/Hero.cpp", '\ufeff#include "Hero.h"\n#include"Tags.h"\n// #include "Lost.h"\nvoid AHero::Jump() { int Lost = 1; }\n')
+        self.save("headers")
+
+    def test_a_header_asked_for_by_name_says_who_includes_it(self):
+        self.headers()
+        for out in self.both(lambda: self.ask("Tags", "Lost", "Marks", "Hero", "Nowhere", "Tags.h", "Source/Game/Tags.h")["text"]):
+            for name in ("Tags", "Tags.h", "Source/Game/Tags.h"):
+                row, end = self.said(name, out)
+                self.assertRegex(row, r"1곳, 그중 include·import 1곳 \(Source/Game/Hero\.cpp\)|1 uses outside, 1 of them includes or imports \(Source/Game/Hero\.cpp\)")
+                self.assertEqual(end, "used")
+            self.assertRegex(self.said("Tags", out)[0], r"파일 이름이다: Source/Game/Tags\.h|the name of a file: Source/Game/Tags\.h")
+            for name in ("Lost", "Marks", "Nowhere"):            # Marks.cpp belongs to Marks.h; a comment and a variable are no include
+                self.assertEqual(self.said(name, out)[1], "none", name)
+            self.assertRegex(out, "AHero \\((?:Hero로 물음|asked as Hero)\\)")                 # still the class
+        for out in self.both(lambda: self.ask("Tags")["text"]):
+            self.assertRegex(out, r"심볼이 아니라 파일 이름이다: Source/Game/Tags\.h|no symbol but the name of a file: Source/Game/Tags\.h")
+            self.assertIn("Source/Game/Hero.cpp:2 [include] Tags >> #include\"Tags.h\"", out)
+        self.assertRegex(self.ask("Source/Game/Lost.h")["text"], "결론: Lost.h 참조 없음")
+        self.assertRegex(self.ask("Source/Game/Marks.h")["text"], r"Marks\.cpp:1 \[include\]")     # the header alone: its .cpp needs it
+        self.assertIn("Gone.h", self.ask("Gone.h")["error"])                                      # not a search for "h"
+
+    def test_a_header_counts_its_class_although_the_constructor_is_in_the_source_file(self):
+        self.write("Source/Game/Public/Lamp.h", "#pragma once\nUCLASS()\nclass GAME_API ULamp : public UObject\n{\npublic:\n    ULamp();\n};\n")
+        self.write("Source/Game/Private/Lamp.cpp", '#include "Lamp.h"\nULamp::ULamp()\n{\n}\n')
+        self.write("Source/Game/Private/Hall.cpp", "void Light(class ULamp* L)\n{\n    L->AddToRoot();\n}\n")
+        self.write("Content/BP_Lamp.uasset", _package(["/Script/Game", "Lamp", "/Script/Game.Lamp"]))
+        self.save("lamp")
+        for name in ("Source/Game/Public/Lamp.h", "Source/Game/Public"):
+            for out in self.both(lambda: self.ask(name)["text"]):
+                self.assertIn("ULamp", out.split("Private/", 1)[0])
+                self.assertIn("Private/Hall.cpp:1 [code] ULamp", out)
+                self.assertIn("Content/BP_Lamp.uasset", out)
+            self.assertRegex(self.said(name, self.ask(name, "FItemRow")["text"])[0], "안의 정의 1개.*에셋 2개")
+
+    def test_every_name_of_a_large_folder_is_looked_for(self):
+        for i in range(90):
+            self.write("Source/Game/Old/Thing%02d.h" % i, "#pragma once\nclass GAME_API UThing%02d : public UObject\n{\n};\n" % i)
+        self.write("Source/Game/Uses.cpp", "void Light(class UThing89* L)\n{\n    L->AddToRoot();\n}\n")
+        self.write("Content/BP_Last.uasset", _package(["/Script/Game", "Thing88", "/Script/Game.Thing88"]))
+        self.save("many")
+        out = self.ask("Source/Game/Old")["text"]
+        self.assertIn("Uses.cpp:1 [code] UThing89", out)
+        self.assertIn("BP_Last.uasset", out)
+        self.assertIn("위 목록이 전부다", out)
+        (self.r / "Content/BP_Last.uasset").unlink()
+        refs, most = self.dk._m("refs"), self.dk._m("refs").MAX_NAMES
+        try:
+            refs.MAX_NAMES = 50
+            for out in self.both(lambda: self.ask("Source/Game/Old", "FItemRow")["text"]):
+                self.assertEqual(self.said("Source/Game/Old", out)[1], "unsure")
+                self.assertRegex(out, "이름 90개 가운데 50개만|holds 90 names, and only 50")
+        finally:
+            refs.MAX_NAMES = most
+
+    def test_a_file_that_is_only_named_alike_is_no_use(self):
+        self.write("Source/Game/Room.h", "#pragma once\nclass FRoom {};\nvoid Knock();\n")
+        self.write("Source/Game/KnockSound.h", "#pragma once\nclass FSound {};\n")
+        self.write("Tools/Plain.cs", "public class Plain { }\n")
+        self.write("Tools/Plain.cs.meta", "guid: 1\n")
+        self.save("alike")
+        for out in self.both(lambda: self.ask("Knock", "Plain", "FItemRow")["text"]):
+            row, end = self.said("Knock", out)
+            self.assertIn("Source/Game/KnockSound.h", row)
+            self.assertEqual(end, "named")
+            self.assertEqual(self.said("Plain", out)[1], "none")               # its own file, and the .meta beside it
+        for out in self.both(lambda: self.ask("Knock")["text"]):
+            self.assertRegex(out, "결론: Knock를 쓰는 곳은 없다|Conclusion: nothing uses Knock")
+
+    def test_the_same_holds_in_languages_that_import_files_or_names(self):
+        first = self.r
+        for lang, (files, used, dead) in self.LANGS.items():
+            self.r = first.parent / lang
+            for rel, text in files.items():
+                self.write(rel, text)
+            _git(self.r, "init", "-b", "main")
+            for k, v in (("user.email", "t@example.com"), ("user.name", "T"), ("core.autocrlf", "false")):
+                _git(self.r, "config", k, v)
+            self.save(lang)
+            out = self.ask(*used, *dead)["text"]
+            for name in (*used, *dead):
+                with self.subTest(lang=lang, name=name):
+                    row, end = self.said(name, out)
+                    self.assertEqual(end, "used" if name in used else "none", out)
+                    if used.get(name):
+                        self.assertIn("include·import %d곳" % used[name], row)
+                    one = self.ask(name)["text"]
+                    self.assertRegex(one, "참조 있음" if name in used else "참조 없음")
+                    cut = json.loads(self.dk._code_impact({"remove": [name], "repo": str(self.r)}))["text"]
+                    (self.assertNotIn if name in used else self.assertIn)("목록 밖에서 쓰는 코드: 없음", cut)
+        self.r = first
+
+    def test_a_file_without_readable_names_is_not_called_unused(self):
+        self.write("Tools/Odd.cs", "// nothing here\n")
+        self.save("odd")
+        for out in self.both(lambda: self.ask("Tools/Odd.cs", "FItemRow")["text"]):
+            self.assertEqual(self.said("Tools/Odd.cs", out)[1], "unsure")
+
+    def test_the_map_is_of_the_last_commit_but_the_answer_of_the_files_as_they_are(self):
+        self.headers()
+        self.write("Source/Game/Hero.cpp", '#include "Hero.h"\n#include "Lost.h"\nvoid AHero::Jump() {}\n')      # not committed
+        out = self.ask("Tags", "Lost")["text"]
+        self.assertEqual([self.said(n, out)[1] for n in ("Tags", "Lost")], ["none", "used"])
+
+    def test_code_impact_takes_the_name_of_a_file(self):
+        self.headers()
+        for out in self.both(lambda: json.loads(self.dk._code_impact({"target": "Tags", "repo": str(self.r)}))["text"]):
+            self.assertRegex(out, r"파일 이름이다: Source/Game/Tags\.h|the name of a file: Source/Game/Tags\.h")
+            self.assertIn("Source/Game/Hero.cpp:2 → Source/Game/Tags.h", out)
+        for out in self.both(lambda: json.loads(self.dk._code_impact({"remove": ["Tags", "Marks"], "repo": str(self.r)}))["text"]):
+            self.assertIn("Source/Game/Marks.cpp, Source/Game/Marks.h", out)
+            self.assertIn("Source/Game/Hero.cpp:2", out)
+
+
 class TestOrderOfRemovals(_Game):
     """Removing several files: which steps a build would stop at, what outside still uses them, and an order that works."""
     H = "#pragma once\n%sclass GAME_API %s\n{\n    void Use();\n};\n"

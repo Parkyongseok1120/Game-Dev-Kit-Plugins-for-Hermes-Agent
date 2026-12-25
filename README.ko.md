@@ -95,6 +95,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
 
 `symbol_refs`는 `.uasset`/`.umap`의 헤더에서 클래스·속성·함수 이름을 찾습니다. 데이터 안의 글자(문자열 값, HLSL 코드)는 찾지 않습니다. `full_assets: true`를 넘기면 파일 전체도 읽지만 훨씬 오래 걸립니다. 클래스를 쓰는 에셋을 찾는 데는 필요 없습니다. 언리얼 타입은 `U`, `A` 같은 앞 글자를 빼고 물어도 찾고, 어떤 이름으로 찾았는지 적습니다.
 
+헤더나 스크립트의 파일 이름(`CombatLog`, `CombatLog.h`)으로 물으면 파일 이름이라고 밝히고, 그 파일을 include·import하는 곳과 안의 정의를 쓰는 곳을 셉니다. C#, Java, Kotlin, Go, Swift처럼 파일이 아니라 네임스페이스나 패키지를 import하는 언어에서는 안의 정의를 쓰는 곳으로 셉니다.
+
 ### 여러 파일 지우기
 
 `code_impact`에 `remove: [지울 파일, 폴더, 타입]`을 넘기면 목록 밖에서 아직 쓰는 곳, 그 타입을 쓰는 에셋, 단계마다 빌드해도 깨지지 않는 삭제 순서를 알려 줍니다. `plan_check`는 단계마다 빌드로 확인하는 계획이 그 빌드를 깨뜨리는 순서로 지우면 문제로 알립니다. 둘 다 include·import를 기준으로 셉니다. 다른 헤더를 거쳐 들어온 이름, 링크 오류, 리플렉션·문자열로 쓰는 곳은 잡지 못합니다.

@@ -233,7 +233,12 @@ def file_impact(repo: Path, cfg: dict, data: dict, path: str) -> dict:
         pat = re.compile(r"(?<![\w])%s(?![\w])" % re.escape(word))
         mine = [p for p, text in hits if pat.search(text)]
         uses.append([name, len(mine), len(set(mine)), len(same.get(word, set()) - {name, word})])
-    return {"file": path, "defs": defs, "uses": uses, **_around(data, {path})}
+    from . import fileuse
+    res = {"file": path, "defs": defs, "uses": uses, **_around(data, {path})}
+    if repomap.language(path) and fileuse.ext(path) not in fileuse.BY_NAME:      # with the lines the map could not resolve
+        calls = fileuse.lines_naming(repo, data, list(data["files"]), [path], _grep(repo, *fileuse.names(path)))
+        res["includers"] = [[p, no, path] for p, rows in sorted(calls.items()) for no in sorted(rows)]
+    return res
 
 
 def impact(repo: Path, cfg: dict, target: str) -> dict:
@@ -249,8 +254,18 @@ def impact(repo: Path, cfg: dict, target: str) -> dict:
             return dict(file_impact(repo, cfg, data, key), mode="file", rev=data["rev"])
         if kind is not None:
             raise module_instead(target)
+    from . import fileuse
+    if fileuse.is_file_name(target) and not any(p.lower().endswith("." + target.rsplit(".", 1)[-1].lower()) for p in data["files"]):
+        raise Fail(t("map.nopath", target))
     real = real_names(repo, cfg, data, [target]).get(target)
-    return dict(symbol_impact(repo, cfg, data, real or target), mode="symbol", rev=data["rev"], given=target if real else "")
+    res = dict(symbol_impact(repo, cfg, data, real or target), mode="symbol", rev=data["rev"], given=target if real else "")
+    called = [] if real or res["defs"] else fileuse.called(list(data["files"]), target)
+    if called and not [p for p in res["places"] if p["role"] == "code"]:            # no name in the code: the file is meant
+        head = next((f for f in called if os.path.splitext(f)[1].lower() in HEADERS), called[0])
+        if any(f != head and not fileuse.pair(f, head) for f in called):
+            raise Fail(t("map.ambiguous", target, ", ".join(called[:6])))
+        return dict(file_impact(repo, cfg, data, head), mode="file", rev=data["rev"], called=target, others=[f for f in called if f != head])
+    return dict(res, same_file=called)
 
 
 # ------------------------------------------------------------------ text
@@ -259,6 +274,8 @@ def render(res: dict, limit: int = 60) -> str:
     if res["mode"] == "file":
         L.append(t("impact.head.file", res["file"], len(res["includers"]), len(res["together"]), len(res["tests"])))
         L.append(t("impact.approx"))
+        if res.get("called"):
+            L.append("- " + t("refs.isfile", res["called"], ", ".join([res["file"]] + res["others"])))
         marked = [d for d in res["defs"] if d["marks"]]
         L.append(t("impact.defs", len(res["defs"])))
         for d in res["defs"][:30]:
@@ -283,6 +300,8 @@ def render(res: dict, limit: int = 60) -> str:
             L.append(t("impact.given", res["given"], res["symbol"]))
         if not res["defs"] and not res["places"]:
             L.append(t("impact.none", res["word"]))
+        if res.get("same_file"):
+            L.append(t("impact.samefile", ", ".join(res["same_file"][:4]), json.dumps({"target": res["same_file"][0]}, ensure_ascii=False)))
         marks = [p for p in res["places"] if p["marks"]]
         if marks:
             L.append(t("impact.surface"))

@@ -20,11 +20,11 @@ import mmap
 import os
 import re
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import assetindex, config, folder, impact, profiles, repomap
+from . import assetindex, config, fileuse, folder, impact, profiles, repomap
 from .gitio import run_git, state_dir
 from .lang import SKIP_DIRS, Lang, chain_at, code_mask, units_of
 from .msg import t
@@ -69,10 +69,18 @@ def _save(repo: Path, kind: str, key: str, data: dict) -> str:
     return ""
 
 
+def _unsure(res: dict) -> bool:
+    """Something was not looked at: "nothing refers to it" and "that is all of it" cannot be said."""
+    return bool(res["assets"]["skipped"] or res.get("missed") or res.get("unread") or res.get("capped"))
+
+
 def _limits(res: dict) -> list:
     """What the reader has to know before trusting "nothing was found"."""
     lost = res.get("missed") or []
-    return ([t("folder.missed", len(lost), ", ".join(lost[:5]))] if lost else []) + (
+    blind = [t("refs.blind", res["target"])] if res.get("unread") else []
+    if res.get("capped"):
+        blind.append(t("refs.capped", res["target"], len(res["names"]) + res["capped"], len(res["names"])))
+    return blind + ([t("folder.missed", len(lost), ", ".join(lost[:5]))] if lost else []) + (
         [t("refs.unsaved", res["unsaved"])] if res.get("unsaved") else [])
 
 
@@ -246,10 +254,18 @@ def symbol_refs(repo: Path, cfg: dict, symbol: str, assets: bool = True, full: b
     out = {"mode": "symbol", "symbol": symbol, "word": word, "words": res["words"], "defs": defs, "code": code, "inside": inside,
            "members": len(members), "tests": tests, "docs": res["docs"], "named": named, "assets": asset, "dropped": res["dropped"],
            "def_files": sorted(def_files), "rev": data["rev"], "type": _is_type(data, word)}
-    out["none"] = not (code or tests or named or asset["hits"] or res["docs"])
+    out["named"] = _named(named, def_files)
+    out["none"] = not (code or tests or asset["hits"] or res["docs"])
     out["missed"] = folder.missed(repo)
     out["unsaved"] = "" if not keep else _save(repo, "refs", word, dict({k: v for k, v in out.items() if k != "defs"}, defs=len(defs)))
     return out
+
+
+def _named(named: list, def_files: set) -> list:
+    """The files with the word in their name, without those that define it, their header or source file, and Foo.cs.meta."""
+    own = [os.path.basename(f) for f in def_files]
+    return [f for f in named if f not in def_files and not any(fileuse.pair(f, d) for d in def_files)
+            and not any(os.path.basename(f).startswith(b + ".") for b in own)]
 
 
 def _is_type(data: dict, word: str) -> bool:
@@ -259,62 +275,98 @@ def _is_type(data: dict, word: str) -> bool:
 
 
 # ------------------------------------------------------------------ refs: a folder or a file
-def path_refs(repo: Path, cfg: dict, target: str, assets: bool = True, full: bool = False) -> dict:
-    out, probe = _path_facts(repo, cfg, target)
-    found = _asset_hits(repo, _files(repo), probe, full) if probe and assets else None
+MAX_NAMES = 400                                          # of the definitions in one folder
+
+
+def path_refs(repo: Path, cfg: dict, target: str, assets: bool = True, full: bool = False, called: list | None = None) -> dict:
+    """called: the files that `target` is the name of, when it is no path."""
+    data, files = repomap.load(repo, cfg), _files(repo)
+    out = _path_names(repo, cfg, data, files, target, called)
+    _path_uses(repo, data, files, out, impact._grep(repo, *out["words"]) if out["words"] else {}, {})
+    found = _asset_hits(repo, files, out["probe"], full) if out["probe"] and assets else None
     return _path_result(repo, out, found)
 
 
-def _path_facts(repo: Path, cfg: dict, target: str) -> tuple:
-    """(the result without its assets, the names to look for in the assets)"""
-    data = repomap.load(repo, cfg)
-    rel = target.replace("\\", "/").strip("/")
-    files = _files(repo)
-    inside = [f for f in files if f == rel or f.startswith(rel + "/")]
+def _path_names(repo: Path, cfg: dict, data: dict, files: list, target: str, called: list | None = None) -> dict:
+    """The result without the uses and the assets. "words": what to look for in the code, "probe": in the assets."""
+    rel = target if called else target.replace("\\", "/").strip("/")
+    inside = called or [f for f in files if f == rel or f.startswith(rel + "/")]
     if not inside:
         raise Fail(t("refs.nopath", target))
     inside_set = set(inside)
-    stems = sorted({os.path.splitext(os.path.basename(f))[0] for f in inside if repomap.language(f)})
+    own = [f for f in inside if repomap.language(f)]
+    stems = sorted({fileuse.stem(f) for f in own if fileuse.spoken(f) == fileuse.stem(f)})
     types, others = [], []
     for f in inside:
         for _, kind, name in data["defs"].get(f, []):
             (types if kind == "type" else others).append(re.split(r"::|\.", name)[-1])
-    elsewhere = {re.split(r"::|\.", name)[-1] for f, rows in data["defs"].items() if f not in inside_set for _, _, name in rows}
+    # a type is defined twice only where another type has its name; its constructor in the .cpp is no second definition
+    outer = [(kind, re.split(r"::|\.", name)[-1]) for f, rows in data["defs"].items() if f not in inside_set for _, kind, name in rows]
+    elsewhere = {n for kind, n in outer if kind == "type"} | {n for _, n in outer} - set(types)
     ordered = sorted(set(types)) + sorted(set(others) - set(types))
     shared = sorted(n for n in set(ordered) if n in elsewhere)
-    names = [n for n in ordered if WORD.fullmatch(n) and len(n) > 2 and n not in elsewhere][:80]
+    every = [n for n in ordered if WORD.fullmatch(n) and len(n) > 2 and n not in elsewhere]
+    names = every[:MAX_NAMES]                             # the types come first, and all of them are looked for in the assets
+    probe = names[:max(40, len(set(types) & set(names)))]
     prof = profiles.active(cfg, list(data["files"]))
-    related = [r for n in names[:40] for r in (prof.related_names(n) if prof is not None and hasattr(prof, "related_names") else [])]
-    hits = impact._grep(repo, *(names + stems)) if (names or stems) else {}
+    related = [r for n in probe for r in (prof.related_names(n) if prof is not None and hasattr(prof, "related_names") else [])]
+    return {"mode": "path", "target": rel, "called": sorted(called or []), "files": len(inside), "inside": sorted(inside_set), "names": names, "capped": len(every) - len(names),
+            "stems": stems, "shared": shared, "rev": data["rev"], "by_file": any(fileuse.ext(f) not in fileuse.BY_NAME for f in own),
+            "words": list(dict.fromkeys(names + stems + [fileuse.spoken(f) for f in own])),
+            "probe": list(dict.fromkeys(probe + related + [s for s in stems if len(s) > 3]))}
+
+
+def _path_uses(repo: Path, data: dict, files: list, out: dict, hits: dict, masks: dict) -> None:
+    """Fill in who uses the files from outside. hits: one _grep for the words of this result, and perhaps of others."""
+    inside, names, stems = set(out["inside"]), out["names"], out["stems"]
+    reader = fileuse.Reader(repo, masks)
+    # the name of a file is a word in the code where the language says so, or where the file has that word itself
+    spoken = {fileuse.stem(f) for f in out["inside"] if fileuse.ext(f) in fileuse.WORD_IS_FILE
+              or repomap.language(f) and fileuse.stem(f) in stems and any(impact._word_in(x, fileuse.stem(f)) for x in reader(f)[1])}
+    stems = [s for s in stems if s in spoken]
+    mine = re.compile(r"(?<![\w$])(?:%s)(?![\w$])" % "|".join(re.escape(w) for w in out["words"])) if out["words"] else None
+    listed = re.compile(r"(?<![\w.-])(?:%s)(?![\w-])" % "|".join(re.escape(w) for w in sorted(
+        {out["target"]} if out["called"] else {os.path.basename(f) for f in inside}))) if inside else None
     outside: dict = defaultdict(list)
+    docs: Counter = Counter()
     dropped = 0
-    for path, rows in hits.items():
-        if path in inside_set or repomap._skipped(path) or not repomap.language(path):
+    importing = fileuse.lines_naming(repo, data, files, inside, hits, apart=bool(out["called"]), reader=reader)
+    for path in sorted(set(hits) | set(importing)):
+        if path in inside and path not in importing or repomap._skipped(path):
             continue
-        lines = impact._read(repo, path)
-        mask = code_mask(lines, Lang(path))
-        for no, text in rows:
+        rows = [(no, text) for no, text in hits.get(path, ()) if mine.search(text)]
+        if not repomap.language(path):
+            docs[path] += sum(1 for _, text in rows if listed.search(text))
+            continue
+        lines, mask = reader(path)
+        calls = importing.get(path, {})
+        for no in sorted(set(calls) | {no for no, _ in rows}):
+            text = lines[no - 1] if 0 < no <= len(lines) else dict(rows).get(no, "")
             code = mask[no - 1] if 0 < no <= len(mask) else text
-            found = [w for w in names + stems if impact._word_in(code, w)]
-            if not found:
-                dropped += 1
+            here = set(WORD.findall(code)) if path not in inside else ()
+            found = [w for w in names if w in here] if here else []
+            found += [w for w in stems if w not in found and path not in inside and impact._word_in(code, w)
+                      and not fileuse.elsewhere(data, path, w, inside)]
+            if no in calls:
+                kind, found = "include", found or sorted({fileuse.stem(f) for f in calls[no]})
+            elif not found:
+                dropped += path not in inside and not mine.search(code)
                 continue
-            if found:
+            else:
                 kind = ("include" if re.match(r"\s*(?:#\s*include|import|using|from)\b", code)
                         else "fwd" if re.match(r"\s*(?:class|struct|enum)\s+\w+\s*;", code) else "code")
-                outside[path].append({"line": no, "kind": kind, "names": found[:3], "text": short(text.strip(), 140)})
-    probe = list(dict.fromkeys(names[:40] + related + [s for s in stems if len(s) > 3]))
-    return {"mode": "path", "target": rel, "files": len(inside), "names": names, "stems": stems, "shared": shared, "outside": dict(outside),
-            "dropped": dropped, "rev": data["rev"]}, probe
+            outside[path].append({"line": no, "kind": kind, "names": found[:3], "text": short(text.strip(), 140)})
+    out.update(outside=dict(outside), docs={p: n for p, n in docs.items() if n}, dropped=dropped)
 
 
 def _path_result(repo: Path, out: dict, asset: dict | None) -> dict:
     """With what the assets say; the assets below the path itself are no use from outside."""
     rel = out["target"]
     asset = dict(asset or NO_ASSETS)
-    asset["hits"] = {p: n for p, n in asset["hits"].items() if p != rel and not p.startswith(rel + "/")}
+    asset["hits"] = {p: n for p, n in asset["hits"].items() if p != rel and not p.startswith(rel + "/") and p not in out["inside"]}
     out["assets"] = asset
-    out["none"] = not (out["outside"] or asset["hits"])
+    out["none"] = not (out["outside"] or asset["hits"] or out["docs"])
+    out["unread"] = not out["by_file"] and not out["names"] and any(repomap.language(f) for f in out["inside"])
     out["missed"] = folder.missed(repo)
     out["unsaved"] = _save(repo, "refs", rel.rstrip("/").split("/")[-1], out)
     _save(repo, "refs", rel, out)
@@ -332,6 +384,20 @@ def _as_path(repo: Path, target: str) -> str | None:
     return None
 
 
+def _as_file(repo: Path, data: dict, files: list, target: str, defined) -> list:
+    """The files that a target is the name of, when it is no name in the code: "CombatLog.h", "CombatLog", "ui/helpers".
+
+    defined: tells whether the code defines the name (asked last, it takes a search)."""
+    with_ext = fileuse.is_file_name(target)
+    known = {re.split(r"::|\.", name)[-1] for rows in data["defs"].values() for _, _, name in rows}
+    if not with_ext and re.split(r"::|\.", target)[-1] in known:
+        return []
+    got = fileuse.called(files, target)
+    if not got and with_ext and re.split(r"\.", target)[-1] not in known:
+        raise Fail(t("refs.nopath", target))             # else it would be a search for "h"
+    return got if got and (with_ext or "/" in target or not defined()) else []
+
+
 def _not_a_module(data: dict, target: str) -> None:
     """"Game/Items" is what the map calls a folder: no path and no symbol. Say which call takes it."""
     if "/" in target and target.strip("/") in data["modules"]:
@@ -346,6 +412,9 @@ def refs(repo: Path, cfg: dict, target: str, assets: bool = True, full: bool = F
     data = repomap.load(repo, cfg)
     _not_a_module(data, target)
     real = impact.real_names(repo, cfg, data, [target]).get(target)
+    called = [] if real else _as_file(repo, data, _files(repo), target, lambda: impact.symbol_impact(repo, cfg, data, target, around=False)["defs"])
+    if called:
+        return path_refs(repo, cfg, target, assets, full, called)
     return dict(symbol_refs(repo, cfg, real or target, assets, full), given=target if real else "")
 
 
@@ -376,39 +445,43 @@ def many(repo: Path, cfg: dict, targets: list, assets: bool = True, full: bool =
     left = targets[MAX_TARGETS:]
     rows: dict = {}
     symbols, words = [], {}
-    paths: dict = {}                                     # target -> (result without its assets, names to look for)
-    data: dict = {}
-    prof_files = None
-    for target in targets[:MAX_TARGETS]:
+    paths: dict = {}                                     # target -> the result without its uses and assets
+    data, files = repomap.load(repo, cfg), _files(repo)
+    masks, read = {}, {}                                 # two: a symbol leaves the strings of some languages in
+    prof_files = list(data["files"])
+    asked = targets[:MAX_TARGETS]
+    real = impact.real_names(repo, cfg, data, [x for x in asked if re.fullmatch(r"\w+", x)])
+    maybe = [x for x in asked if x not in real and re.fullmatch(r"[\w$]+", x) and fileuse.called(files, x)]
+    seen = impact._grep(repo, *maybe) if maybe else {}
+    for target in asked:
         try:
             path = _as_path(repo, target)
             if path is not None:
-                paths[target] = _path_facts(repo, cfg, path)
+                paths[target] = _path_names(repo, cfg, data, files, path)
                 continue
-            if prof_files is None:
-                data = repomap.load(repo, cfg)
-                prof_files = list(data["files"])
             _not_a_module(data, target)
-            words[target] = impact.words_of(cfg, prof_files, target)
+            called = [] if target in real else _as_file(
+                repo, data, files, target, lambda: impact.symbol_impact(repo, cfg, data, target, hits=seen, masks=masks, around=False)["defs"])
+            if called:
+                paths[target] = _path_names(repo, cfg, data, files, target, called)
+                continue
+            words[target] = impact.words_of(cfg, prof_files, real.get(target, target))
             symbols.append(target)
         except Fail as exc:
             rows[target] = {"mode": "error", "error": str(exc)}
-    real = impact.real_names(repo, cfg, data, symbols) if symbols else {}
-    for s, name in real.items():
-        words[s] = impact.words_of(cfg, prof_files, name)
-    files = _files(repo) if symbols or paths else []
     groups = {s: asset_words(words[s]) for s in symbols}
-    groups.update({p: asset_words(probe) for p, (_, probe) in paths.items() if probe})
+    groups.update({p: asset_words(r["probe"]) for p, r in paths.items() if r["probe"]})
     found = asset_search(repo, files, groups, full=full) if assets and groups else {}
-    for p, (facts, _) in paths.items():
-        rows[p] = _path_result(repo, facts, found.get(p))
-    if symbols:
-        shared = {"data": data, "files": files, "masks": {}, "assets": found,
-                  "grep": impact._grep(repo, *dict.fromkeys(w for s in symbols for w in words[s]))}
-        for s in symbols:
-            rows[s] = symbol_refs(repo, cfg, real.get(s, s), assets, full, dict(shared, assets={real.get(s, s): found.get(s)}) if found else shared)
-            rows[s]["given"] = s if s in real else ""
-    return {"mode": "many", "rows": [[x, rows[x]] for x in targets[:MAX_TARGETS]], "left": left}
+    every = dict.fromkeys([w for s in symbols for w in words[s]] + [w for r in paths.values() for w in r["words"]])
+    hits = impact._grep(repo, *every) if every else {}
+    for p, r in paths.items():
+        _path_uses(repo, data, files, r, hits, read)
+        rows[p] = _path_result(repo, r, found.get(p))
+    shared = {"data": data, "files": files, "masks": masks, "assets": found, "grep": hits}
+    for s in symbols:
+        rows[s] = symbol_refs(repo, cfg, real.get(s, s), assets, full, dict(shared, assets={real.get(s, s): found.get(s)}) if found else shared)
+        rows[s]["given"] = s if s in real else ""
+    return {"mode": "many", "rows": [[x, rows[x]] for x in asked], "left": left}
 
 
 def _some(items: list, n: int) -> str:
@@ -426,9 +499,20 @@ def _defined(res: dict) -> str:
     return "%s:%d" % (best["path"], best["line"]) + (t("refs.row.fwd") if re.match(r"(?:class|struct|enum)\s[^{(]*;", best["text"]) else "")
 
 
+def _importing_first(res: dict) -> list:
+    """The files that use a path: those that include or import it before those that only use a name of it."""
+    return sorted(res["outside"], key=lambda p: (not any(r["kind"] == "include" for r in res["outside"][p]), p))
+
+
+def _imports(res: dict) -> str:
+    """How many of the uses include or import the file. C#, Java, Go ... have no such line for a file: the names inside count."""
+    n = sum(r["kind"] == "include" for rows in res["outside"].values() for r in rows)
+    return t("refs.row.imports", n) if res["by_file"] else ""
+
+
 def render_many(res: dict) -> str:
     """One line per name and which of them nothing refers to."""
-    used, free, unsure, bad = [], [], [], []
+    used, free, unsure, bad, alike = [], [], [], [], []
     body, notes = [], []
     for name, r in res["rows"]:
         if r["mode"] == "error":
@@ -438,11 +522,13 @@ def render_many(res: dict) -> str:
         given, name = r.get("given"), r["symbol"] if r.get("given") else name
         a = r["assets"]
         hits = [p for p, _ in sorted(a["hits"].items(), key=lambda kv: -kv[1])]
-        partial = r["none"] and (a["skipped"] or r.get("missed"))
-        (unsure if partial else free if r["none"] else used).append(name)
+        partial = r["none"] and _unsure(r)
+        (unsure if partial else alike if r["none"] and r.get("named") else free if r["none"] else used).append(name)
         if r["mode"] == "path":
-            n = sum(len(v) for v in r["outside"].values())
-            body.append(t("refs.row.path", name, len(r["names"]), n, _some(sorted(r["outside"]), 3) or "-", len(hits), _some(hits, 2) or "-"))
+            n, first = sum(len(v) for v in r["outside"].values()), _importing_first(r)
+            body.append(t("refs.row.path", t("refs.row.file", name, _some(r["called"], 3)) if r["called"] else name, len(r["names"]), n,
+                          _imports(r), _some(first, 3) or "-", len(hits), _some(hits, 2) or "-")
+                        + ("; " + t("impact.docs", sum(r["docs"].values()), _some(sorted(r["docs"]), 2)).lstrip("- ") if r["docs"] else ""))
         else:
             where = _defined(r)
             uses = ["%s:%d" % (p["path"], p["line"]) for p in r["code"]]
@@ -451,7 +537,9 @@ def render_many(res: dict) -> str:
             if hits:
                 more.append(_some(hits, 2))
             if r["docs"]:
-                more.append(t("impact.docs", sum(r["docs"].values()), _some(sorted(r["docs"]), 2)))
+                more.append(t("impact.docs", sum(r["docs"].values()), _some(sorted(r["docs"]), 2)).lstrip("- "))
+            if r["named"] and r["none"]:
+                more.append(t("refs.named", len(r["named"])) + ": " + _some(r["named"], 3))
             body.append(row + (": " + "; ".join(more) if more else ""))
         for x in _limits(r):
             if x not in notes:
@@ -460,11 +548,13 @@ def render_many(res: dict) -> str:
             notes.append(t("refs.assets.skipped", a["skipped"]))
         if a.get("unread") and not any(n.startswith(t("refs.assets.unread", a["bodies"], a["unread"])) for n in notes):
             notes.append(t("refs.assets.unread", a["bodies"], a["unread"]))
-    L = [t("refs.many.head", len(res["rows"]), len(used), len(free) + len(unsure)), t("impact.approx")] + body + ["  " + x for x in notes]
+    L = [t("refs.many.head", len(res["rows"]), len(used), len(free) + len(alike) + len(unsure)), t("impact.approx")] + body + ["  " + x for x in notes]
     if res["left"]:
         L.append(t("refs.many.left", MAX_TARGETS, _some(res["left"], 10)))
     if free:
         L.append(t("refs.many.none", ", ".join(free)))
+    if alike:
+        L.append(t("refs.many.named", ", ".join(alike)))
     if unsure:
         L.append(t("refs.many.unsure", ", ".join(unsure)))
     if used:
@@ -587,21 +677,27 @@ def render_refs(res: dict, limit: int = 40) -> str:
         n_out = sum(len(v) for v in res["outside"].values())
         L.append(t("refs.head.path", res["target"], res["files"], len(res["names"]), n_out, len(res["outside"]), len(a["hits"])))
         L.append(t("impact.approx"))
+        if res["called"]:
+            L.append("  " + t("refs.isfile", res["target"], ", ".join(res["called"][:6]) + (" ..." if len(res["called"]) > 6 else "")))
+        if not res["by_file"]:
+            L.append("  " + t("refs.byname"))
         if res["names"]:
             L.append("  " + t("refs.defs.inside", ", ".join(res["names"][:12]) + (" ..." if len(res["names"]) > 12 else "")))
         if res.get("shared"):
             L.append("  " + t("refs.shared", len(res["shared"]), ", ".join(res["shared"][:6])))
         if res["outside"]:
-            L.append("  " + t("refs.outside"))
+            L.append("  " + t("refs.outside") + _imports(res))
             shown = 0
-            for path, rows in sorted(res["outside"].items()):
-                for r in rows:
+            for path in _importing_first(res):
+                for r in res["outside"][path]:
                     if shown >= limit:
                         break
                     L.append("    %s:%d [%s] %s >> %s" % (path, r["line"], r["kind"], "/".join(r["names"]), r["text"]))
                     shown += 1
             if n_out > shown:
                 L.append("    " + t("map.more", n_out - shown))
+        if res["docs"]:
+            L.append("  " + t("impact.docs", sum(res["docs"].values()), ", ".join(sorted(res["docs"])[:6])))
     if res.get("dropped"):
         L.append("  " + t("refs.dropped", res["dropped"]))
     if a["hits"]:
@@ -622,8 +718,10 @@ def render_refs(res: dict, limit: int = 40) -> str:
         L.append("  " + t("refs.assets.unread", a["bodies"], a["unread"]))
     key = res["word"] if res["mode"] == "symbol" else res["target"].rstrip("/").split("/")[-1]
     L += ["  " + x for x in _limits(res)]
-    partial = res["none"] and (a["skipped"] or res.get("missed"))
-    L.append(t("refs.none.partial" if partial else "refs.none" if res["none"] else "refs.some", key))
+    if res["none"]:
+        L.append(t("refs.none.partial" if _unsure(res) else "refs.none.named" if res.get("named") else "refs.none", key))
+    else:
+        L.append(t("refs.some.partial" if _unsure(res) else "refs.some", key))
     return "\n".join(L)
 
 

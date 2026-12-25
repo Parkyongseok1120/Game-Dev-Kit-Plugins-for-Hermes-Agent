@@ -14,14 +14,14 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from . import claims, deltypes, folder, impact, profiles, refs, repomap
+from . import claims, deltypes, fileuse, folder, impact, profiles, refs, repomap
 from .lang import Lang, code_mask
 from .msg import t
 from .util import Fail
 
 BODIES = (".c", ".cc", ".cpp", ".cxx", ".m", ".mm")
 C_FAMILY = impact.HEADERS + BODIES + (".inl",)
-BY_NAME = (".cs", ".java", ".kt", ".go", ".swift", ".scala")      # these use a type of their own package without an import
+BY_NAME = fileuse.BY_NAME                                       # these use a type of their own package without an import
 MODULE = ".build.cs"
 MODULE_LISTS = (MODULE, ".target.cs", ".uplugin", ".uproject")
 MAX_TYPES = 200
@@ -57,21 +57,32 @@ def needs(repo: Path, data: dict, gone) -> list:
                 hit = [d for d in hit if os.path.basename(d) in texts[user]]
             if hit:
                 out.append((user, no, hit, whole))
-    return out + _by_name(repo, data, gone)
+    return out + _unresolved(repo, data, gone) + _by_name(repo, data, gone)
+
+
+def _unresolved(repo: Path, data: dict, gone: set) -> list:
+    """The same for imports that the map could not resolve: an alias like "@/lib/x", Lua, Ruby, PHP, Dart, a shell script."""
+    ours = [f for f in gone if _ext(f) not in C_FAMILY + BY_NAME and repomap.language(f)]
+    if not ours:
+        return []
+    known = {(user, no) for user, outs in data["edges"].items() for _, no in outs}
+    hits = impact._grep(repo, *sorted({n for f in ours for n in fileuse.names(f)})[:400])
+    calls = fileuse.lines_naming(repo, data, list(data["files"]), ours, hits, apart=True)
+    return [(user, no, sorted(set(deps)), True) for user, rows in sorted(calls.items()) for no, deps in sorted(rows.items()) if (user, no) not in known]
 
 
 def _by_name(repo: Path, data: dict, gone: set) -> list:
-    """The same for what is used without naming its file: types in BY_NAME languages, Unreal modules."""
+    """The same for what is used without naming its file: types and free functions in BY_NAME languages, Unreal modules."""
     where: dict = {}                                       # name -> the files that define it
     for f in gone:
         if f.lower().endswith(MODULE):
             where[os.path.basename(f)[:-len(MODULE)]] = [f]
-    modules = set(where)
+    modules, free = set(where), _free_functions(repo, data, gone)
     if any(_ext(f) in BY_NAME and f in data["defs"] for f in gone):
         homes = defaultdict(set)
         for f, rows in data["defs"].items():
             for _, kind, name in rows:
-                if kind == "type":
+                if kind == "type" or _last(name) in free:
                     homes[_last(name)].add(f)
         for name, files in homes.items():
             if len(name) > 2 and name not in modules and files <= gone and any(_ext(f) in BY_NAME for f in files):
@@ -87,10 +98,30 @@ def _by_name(repo: Path, data: dict, gone: set) -> list:
         for no, text in rows:
             code = mask[no - 1] if 0 < no <= len(mask) else text
             for name in where:
-                if name not in seen and (name in modules) == listing and path not in where[name] and impact._word_in(code, name):
+                if name not in seen and (name in modules) == listing and path not in where[name] and impact._word_in(code, name) \
+                        and (name not in free or _calls(code, name, path, where[name])):
                     seen.add(name)
                     out.append((path, no, where[name], True))
     return out
+
+
+def _free_functions(repo: Path, data: dict, gone: set) -> set:
+    """Functions outside any type in Go, Kotlin, Swift: defined at the left edge, and no method (`func (r *T) Name`)."""
+    out = set()
+    for f in gone:
+        rows = [(no, name) for no, kind, name in data["defs"].get(f, ()) if kind != "type"] if _ext(f) in BY_NAME else []
+        lines = impact._read(repo, f) if rows else []
+        out |= {_last(name) for no, name in rows if 0 < no <= len(lines) and re.match(r"(?:[a-z]+\s+)*fun[c]?\s+(?!\()", lines[no - 1])}
+    return out
+
+
+def _calls(code: str, name: str, user: str, homes: list) -> bool:
+    """In the same folder the bare name; from another package `items.Fire` (Go) or a call."""
+    if any(os.path.dirname(user) == os.path.dirname(h) for h in homes):
+        return bool(re.search(r"(?<![\w$.])%s(?![\w$])" % re.escape(name), code))
+    if _ext(user) == ".go":
+        return any(re.search(r"\b%s\.%s(?![\w$])" % (re.escape(os.path.basename(os.path.dirname(h))), re.escape(name)), code) for h in homes)
+    return bool(re.search(r"(?<![\w$])%s\s*[({]" % re.escape(name), code))
 
 
 def broken(rows: list, gone: set, handled=()) -> dict:
@@ -332,6 +363,12 @@ def expand(repo: Path, cfg: dict, data: dict, given: list) -> tuple:
         if not got and g not in bad:
             name = real.get(g, _last(g))
             at = sorted(set(homes.get(name, ())))
+            named = [] if at else fileuse.called(listed, g)            # "CombatLog": the name of a header, not of a type
+            if named and all(f == named[0] or fileuse.pair(f, named[0]) or _module(data, f) == _module(data, named[0]) and {_ext(f), _ext(named[0])} <= set(C_FAMILY)
+                             for f in named):
+                got = types[g] = named
+            elif named:
+                bad[g] = t("map.ambiguous", g, ", ".join(named[:4]))
             if len(at) == 1:
                 stem = os.path.splitext(os.path.basename(at[0]))[0]
                 got = [at[0]] + [f for f in listed if f != at[0] and _ext(f) in C_FAMILY and os.path.splitext(os.path.basename(f))[0] == stem

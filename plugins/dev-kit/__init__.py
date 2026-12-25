@@ -828,8 +828,8 @@ SYMBOL_REFS = {
     "name": "symbol_refs",
     "description": (
         "Every place a name is referred to, so that 'unused', 'never called' and 'nothing references it' are checked, "
-        "not guessed: definitions, uses in code and in tests (comments and strings left out), files with the name in "
-        "their file name, and engine assets and data files (.uasset/.umap, Unity .prefab/.asset, Godot .tscn/.tres, "
+        "not guessed: definitions, uses in code and in tests (comments and strings left out), lines that include or import "
+        "a file, and engine assets and data files (.uasset/.umap, Unity .prefab/.asset, Godot .tscn/.tres, "
         "json/ini/yaml). Several names in `targets` cost about as much as one and give one line each: use that instead of "
         "a loop or a script of your own. Give a folder or file as target to see what outside it uses the definitions "
         "inside (before deleting a Legacy folder). Ends with a conclusion. The result is recorded for review check. Read-only."
@@ -837,7 +837,7 @@ SYMBOL_REFS = {
     "parameters": {
         "type": "object",
         "properties": {
-            "target": {"type": "string", "description": "A symbol (Name, Class::Name) or a folder/file path inside the repository. Lists every place."},
+            "target": {"type": "string", "description": "A symbol (Name, Class::Name), the name of a header or script (Name, Name.h), or a folder/file path inside the repository. Lists every place."},
             "targets": {"type": "array", "items": {"type": "string"},
                         "description": "Several symbols or paths at once (up to 40): one line per name. Use this or target."},
             "assets": {"type": "boolean", "description": "Also search asset and data files (default true)."},
