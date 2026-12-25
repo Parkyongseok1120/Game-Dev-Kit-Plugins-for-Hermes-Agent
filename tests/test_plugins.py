@@ -1659,6 +1659,14 @@ class TestOutputKeepsWhatIsNeeded(_Game):
     def test_an_ensure_is_named_and_plain_text_is_no_test_run(self):
         log = "LogInit: Display: ready\n" * 20 + "LogOutputDevice: Error: Ensure condition failed: Party.Num() > 0 [File:C:\\Game\\Party.cpp] [Line: 7]\n" + self.LOG
         self.assertIn("Party.Num() > 0", self.shown("run tests", log, 3).split("LogInit")[0])
+        begin = "[2026.12.25-10.00.00:900][  0]LogAutomationCommandLine: Display: Found %d automation tests based on 'Game.'\n"
+        for run, part, lost in ((begin % 3 + self.LOG, "통과 1, 실패 1|passed 1, failed 1", False), (begin % 7 + self.LOG, r"테스트 7개 중 3개가 보인다|7 tests were to run, 3 of them", True),
+                                (self.LOG, r"보이는 부분 기준|counted in the part shown", True),      # sed, tail or grep: only a part of the log
+                                (self.LOG[self.LOG.index("[2026.12.25-10.00.02:003]"):], r"보이는 부분 기준|counted in the part shown", True)):
+            for out in self.both(lambda: self.shown("sed -n 100,140p Saved/Logs/Game.log", "LogInit: Display: ready\n" * 30 + run, code=0)):
+                head = next(x for x in out.splitlines() if re.search("언리얼 테스트 요약|Unreal test summary", x))
+                self.assertRegex(head, part)
+                self.assertEqual(bool(re.search("보이는 부분|part shown", head)), lost, head)
         for plain in ('TEXT("Test Completed. Result={Fail} Name={%s}")\n', "all tests passed\n"):
             self.assertEqual(self.shown("cat a.cpp", plain), plain)
 

@@ -39,6 +39,7 @@ _T_START = re.compile(r"^LogAutomationController:.*?Test Started\. Name=\{(.*?)\
 _T_DONE = re.compile(r"^LogAutomationController:.*?Test Completed\. Result=\{(\w+)\} Name=\{(.*?)\} Path=\{(.*?)\}")
 _T_EVENTS = re.compile(r"^LogAutomationController:(?: \w+:)? (Begin|End)Events: (.+?)\s*$")
 _T_ERROR = re.compile(r"^LogAutomationController: Error: (.+)$")
+_T_FOUND = re.compile(r"^LogAutomationCommandLine:.*?(?:Found (\d+) automation tests based on '(.*)'|Running (\d+) Automation Tests)")     # before the first one
 _UE_CAT = re.compile(r"^(Log\w+): (?:(?:Error|Fatal|Warning|Display): )?(.*)$")
 _CRASH = re.compile(r"^(?:Log\w+: (?:Error|Fatal): )?(?:appError called: )?((?:Assertion failed|Fatal error|Unhandled Exception)\b.*)$")
 _ENSURE = re.compile(r"^(?:Log\w+: (?:Error|Warning): )?(Ensure condition failed: .*)$")
@@ -55,12 +56,14 @@ def _brief(text: str, limit: int = 300) -> str:
 def test_report(lines: list, ended: bool = True) -> dict | None:
     """Which automation tests failed and why, from the lines of a log or of a command's output. None when they hold no
     failed test, no crash and no failed ensure. ended: the program is no longer running, so that a test without a
-    result did not finish."""
+    result did not finish. "found": how many tests the engine was about to run, None when that line is not among them (a part
+    of a log, from sed, tail or grep)."""
     state: dict = {}                               # path -> "run" | "ok" | "fail"
     errors: dict = {}                              # path -> [message]
     crashes: list = []                             # [text, the test that was running]
     ensures: dict = {}                             # text -> None, in order
     running = events = None
+    found: dict = {}                               # what was asked for -> number of tests
     clean = [_STAMP.sub("", _GREP_NO.sub("", ln)) for ln in lines]
 
     def reason(i: int, text: str) -> str:
@@ -100,6 +103,9 @@ def test_report(lines: list, ended: bool = True) -> dict | None:
             if m and events:
                 errors.setdefault(events, []).append(m.group(1))
                 continue
+        m = _T_FOUND.match(ln) if ln.startswith("LogAutomationCommandLine:") else None
+        if m:
+            found[m.group(2) or ""] = int(m.group(1) or m.group(3))
         m = _CRASH.match(ln)
         if m and (ln.startswith("Log") or "[File:" in ln):
             crashes.append([reason(i, m.group(1)), running])
@@ -121,12 +127,16 @@ def test_report(lines: list, ended: bool = True) -> dict | None:
     return {"passed": sum(1 for s in state.values() if s == "ok"),
             "failed": [{"test": p, "errors": list(dict.fromkeys(_brief(e) for e in errors.get(p, ())))[:20]} for p in failed[:50]],
             "open": [{"test": p, "crash": p in crashed} for p in still],
-            "crashes": list(seen.values()), "ensures": list(ensures), "tests": len(state)}
+            "crashes": list(seen.values()), "ensures": list(ensures), "tests": len(state),
+            "found": sum(found.values()) if found else None}
 
 
 def render_tests(rep: dict, max_tests: int = 12) -> str:
     """A few lines: every failed test with its first messages, the test during which the editor crashed, ensures."""
     L = [t("uetest.head", rep["passed"], len(rep["failed"]), len(rep["open"])) if rep["tests"] else t("uetest.head.notests")]
+    found = rep.get("found")
+    if rep["tests"] and "found" in rep and (found is None or found > rep["tests"]):       # never let the numbers of a part pass for the whole run
+        L[0] += " " + (t("uetest.part") if found is None else t("uetest.part.of", found, rep["tests"]))
     for item in rep["failed"][:max_tests]:
         L.append(t("uetest.failed", item["test"]))
         L += ["      " + e for e in item["errors"][:3]] or [t("uetest.noreason")]

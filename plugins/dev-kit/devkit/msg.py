@@ -607,6 +607,8 @@ M = {
     # ---- failed Unreal automation tests
     "uetest.head": ("[dev-kit 언리얼 테스트 요약] 통과 %d, 실패 %d, 끝나지 않음 %d",
                     "[dev-kit Unreal test summary] passed %d, failed %d, not finished %d"),
+    "uetest.part": ("(이 출력에 보이는 부분 기준. 전체 결과는 전체 로그에서 확인한다)", "(counted in the part shown here; see the whole log for the full result)"),
+    "uetest.part.of": ("(이 출력에 보이는 부분 기준. 실행하려던 테스트 %d개 중 %d개가 보인다)", "(counted in the part shown here: %d tests were to run, %d of them appear)"),
     "uetest.head.notests": ("[dev-kit 언리얼 로그 요약] 어서션·크래시", "[dev-kit Unreal log summary] assertions and crashes"),
     "uetest.failed": ("  실패: %s", "  Failed: %s"),
     "uetest.open": ("  시작했지만 끝나지 않음: %s", "  Started but not finished: %s"),
