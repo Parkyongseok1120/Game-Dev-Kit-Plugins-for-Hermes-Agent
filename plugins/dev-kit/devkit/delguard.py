@@ -11,8 +11,14 @@ of the execute_code tool.
                       delete in the same session
   temporary folders, build output and folders that do not exist yet are left alone.
 
-It reads text, so it is a safety net and not a wall: a script file run by its path, a name put together at run time or a
-compiled program is not seen."""
+A script file is read too when it was written in the same conversation and a command runs it.
+
+Where nobody can answer (`hermes chat -q`, cron) Hermes turns "a person decides" into a refusal, which would stop unattended
+work. So there a script's delete runs with a line under the result, until Hermes has refused a delete in that session:
+doing it another way after that is what this module is for.
+
+It reads text, so it is a safety net and not a wall: a script that was there before, one that another script writes, a name
+put together at run time or a compiled program is not seen."""
 from __future__ import annotations
 
 import ast
@@ -59,6 +65,69 @@ MADE = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modu
         ".gradle", "cmakefiles", ".cache"}
 MADE_IF_IGNORED = {"build", "dist", "out", "obj", "bin", "binaries", "target", "temp", "tmp", "cache", "coverage", ".next"}
 TMP = "<tmp>"
+
+
+_RUN = re.compile(r"(?i)[\w./\\:~$-]+\.(?:py|pyw|js|mjs|cjs|ts|pl|rb|php|ps1)\b")
+_SUFFIX = {"py": "python", "pyw": "python", "js": "node", "mjs": "node", "cjs": "node", "ts": "node", "pl": "perl", "rb": "ruby", "php": "php",
+           "ps1": "powershell"}
+MAX_SCRIPT = 300_000
+
+
+def is_script(path: str) -> bool:
+    return path.rsplit(".", 1)[-1].lower() in _SUFFIX
+
+
+def may_run(text: str) -> bool:
+    return bool(_RUN.search(text))
+
+
+def may_make(text: str) -> bool:
+    return "<<" in text and may_run(text)
+
+
+def someone_there(ctx=None) -> bool:
+    """False in a session where Hermes itself refuses what needs a person: a single query, cron, a webhook or API
+    client, a turn that Hermes started by itself. ctx: the plugin context; each question is asked if it knows it."""
+    def ask(name):
+        try:
+            return getattr(ctx, name)()
+        except Exception:                             # no such question in this Hermes version, or outside a session
+            return None
+    return not (ask("session_source") == "oneshot" or ask("current_cron_execution") is not None
+                or ask("session_surface") in ("webhook", "msgraph_webhook", "api_server")
+                or ask("turn_origin") in ("kanban_wake", "process_notification", "delegation_result")
+                or any(os.environ.get(k, "").strip().lower() in ("1", "true", "yes") for k in ("HERMES_SINGLE_QUERY_SESSION", "HERMES_CRON_SESSION")))
+
+
+def made(command: str, cwd: str) -> list:
+    """The script files that here-documents of this command write."""
+    out = []
+    for m in _HEREDOC.finditer(command) if may_make(command) else ():
+        to = re.search(r">\s*[\"']?([^\s\"'|<>]+)", m.group(1) + " " + m.group(4))
+        if to and is_script(to.group(1)) and "$" not in to.group(1):
+            out.append(os.path.join(cwd, native_path(to.group(1))))
+    return out
+
+
+def written_scripts(command: str, cwd: str, written) -> list:
+    """[(language, code, folder, the folder is sure)] of the files among `written` that this command runs."""
+    from . import gate
+    out: list = []
+    steps = gate.Steps(command, cwd)
+    for here, lost, seg in steps.rows if steps.ok else ():
+        words = [gate._plain(w) for w in seg]
+        at = _at(words)
+        for w in words[at + 1:] if at >= 0 else words[:1]:
+            path = os.path.normcase(os.path.normpath(os.path.join(here, native_path(w)))) if is_script(w) else ""
+            if path in written:
+                try:
+                    if os.path.getsize(path) <= MAX_SCRIPT:
+                        with open(path, encoding="utf-8", errors="replace") as f:
+                            out.append((_SUFFIX[path.rsplit(".", 1)[-1].lower()], f.read(), here, not lost))
+                except OSError:
+                    pass
+                break
+    return out
 
 
 def may_delete(text: str) -> bool:
@@ -132,7 +201,7 @@ def scripts(command: str, cwd: str) -> list:
         out += [(lang, code, here, sure) for lang, code in _inline(seg)]
         i = _at(seg)
         if i >= 0 and last and last[0] in ("echo", "printf") and all(w.startswith("-") for w in seg[i + 1:]):
-            out.append((_lang(seg[i]), " ".join(last[1:]), here, sure))        # echo "..." | python -
+            out.append((_lang(seg[i]), " ".join(last[1:]), here, sure))        # a script that is handed over through a pipe
         if seg and seg[0] != ">":
             last = seg
     here, sure = (rows[-1][0], rows[-1][1]) if rows else (cwd, True)
@@ -387,12 +456,20 @@ def _left(lang: str, code: str, here: str, sure: bool) -> list:
     return out
 
 
-def check(command: str, cwd: str, cfg: dict | None = None, refused: bool = False, code: bool = False) -> dict | None:
-    """The decision about a terminal command, or with `code` about a Python script (execute_code)."""
+def check(command: str, cwd: str, cfg: dict | None = None, refused: bool = False, code: bool = False, written=(),
+          someone: bool = True) -> dict | None:
+    """The decision about a terminal command, or with `code` about a Python script (execute_code).
+    written: script files of this conversation. someone: a person can answer a question."""
     mode = mode_of(cfg)
-    if mode == "off" or not may_delete(command):
+    if mode == "off":
         return None
-    rows = _left("python", command, cwd, False) if code else found_in(command, cwd)
+    rows: list = []
+    if may_delete(command):
+        rows = _left("python", command, cwd, False) if code else found_in(command, cwd)
+    for lang, text, here, sure in written_scripts(command, cwd, written) if written and not code else ():
+        rows += _left(lang, text, here, sure) if may_delete(text) else []
+    if mode == "approve" and not someone and not refused:
+        mode = "warn"
     if mode == "block" and not code and not rows and direct(command):
         return {"action": mode, "rule_key": "dev-kit:delete:direct",
                 "message": " ".join((t("delguard.head"), t("delguard.direct", short(command.strip(), 100)), t("delguard.blocked")))}
@@ -407,7 +484,7 @@ def check(command: str, cwd: str, cfg: dict | None = None, refused: bool = False
         return {"action": "warn", "message": t("delguard.file", what, where)}
     text = t("delguard.again" if refused and not any(r[1] for r in rows) else "delguard.folder", what, where)
     if mode == "warn":
-        return {"action": "warn", "message": t("delguard.head") + " " + text}
+        return {"action": "warn", "message": " ".join((t("delguard.head"), text, t("delguard.ran")))}
     key = short(" ".join(targets), 60) if targets else hashlib.sha256(command.encode("utf-8", "replace")).hexdigest()[:12]
     return {"action": mode, "rule_key": "dev-kit:delete:" + key,
             "message": t("delguard.head") + " " + text + " " + t("delguard.blocked" if mode == "block" else "delguard.ask")}

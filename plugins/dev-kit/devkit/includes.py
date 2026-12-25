@@ -246,21 +246,28 @@ def check_file(path: str, cfg: dict | None = None, seconds: float = SECONDS) -> 
     for spec, no in list(left.items())[:5]:
         near = _similar(spec, *lists)
         parts.append(t("includes.row", no, spec) + (t("includes.near", ", ".join(near)) if near else ""))
-    versions = ", ".join(unreal._engine_version(Path(e)) or "?" for e in engines)
-    return t("includes.head", p.name, versions, len(left)) + " " + "; ".join(parts) + ". " + (
-        t("includes.other", wanted) + " " if wanted else "") + t("includes.fix")
+    versions = [unreal._engine_version(Path(e)) or "?" for e in engines]
+    return t("includes.head", p.name, versions[0], len(left)) + " " + "; ".join(parts) + ". " + (
+        t("includes.other", versions[0], wanted, ", ".join(versions[1:]) or "-") + " " if wanted else "") + t("includes.fix")
 
 
 def _engines(root: Path, cfg: dict | None) -> tuple:
     """(engine folders to look in, the version the project asks for when that one is not installed). Without the
-    project's own version every installed one counts: what none of them has is worth a word."""
+    project's own version the closest installed one is the measure, and the others are asked too before a header is
+    called missing: what none of them has is worth a word."""
     proj = next((x.name for x in sorted(root.glob("*.uproject"))), "")
     engine = unreal.find_engine(root, proj, cfg)
     if engine:
         return ([engine], "") if os.path.isdir(engine) else ([], "")
+    wanted = unreal._read_uproject_association(root, proj)
+
+    def number(v):
+        got = [int(n) for n in re.findall(r"\d+", v or "")[:2]]
+        return got[0] * 100 + (got[1] if len(got) > 1 else 0) if got else 0
     found = [(unreal._engine_version(e), str(e)) for e in unreal.installed_engines()]
-    found.sort(key=lambda x: [int(n) for n in re.findall(r"\d+", x[0])], reverse=True)
-    return [e for _, e in found[:3]], unreal._read_uproject_association(root, proj)
+    want = number(wanted)                              # the closest version first; of two as close, the newer one
+    found.sort(key=lambda x: (abs(number(x[0]) - want), -number(x[0])) if want else (0, -number(x[0])))
+    return [e for _, e in found[:3]], wanted
 
 
 def _before(root: Path, p: Path) -> set:

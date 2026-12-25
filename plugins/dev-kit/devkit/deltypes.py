@@ -197,29 +197,12 @@ def gate_check(repo, cfg, *, files=None, target=None, old=None, new=None, top=No
     if not check:
         return []
     # ---- who still names them
-    packages = [p for p in listed if p.lower().endswith(assetindex.PACKAGE_EXTS) and refs.is_asset(p) and p not in deleted]
     rest = left()
-    index = assetindex.Index(repo)
-    late = False
-    try:
-        index.update(packages, time.time() + (60.0 if rest is None else max(0.0, rest - RESERVE)))
-        late = bool(index.left)
-        groups = {n: [v[0]] for n, v in check.items()}
-        modules_named = {v[1] for v in check.values() if v[1]} | {v[2] for v in check.values() if v[2]}
-        found, lost = index.search({**groups, **{"/Script/" + m: ["/Script/" + m] for m in modules_named}}, exact=True)
-    except Timeout:
-        found, lost, late = {}, [], True
+    got = asset_users(repo, [p for p in listed if p not in deleted], check, time.time() + (60.0 if rest is None else max(0.0, rest - RESERVE)))
     out = []
     for name, (short_name, module, moved) in sorted(check.items()):
-        users = []
         mark = "/Script/" + module
-        for path, strings in found.get(name, {}).items():
-            full = any(mark + "." + short_name in s for s in strings) if module else False
-            named = any(s in (short_name, "Default__" + short_name) for s in strings)
-            if full or named and (not module or path in found.get(mark, {})):
-                if moved and not full and path in found.get("/Script/" + moved, {}):
-                    continue                           # it names both modules: the type may be the one that stays
-                users.append(path)
+        users = list(got["users"].get(name, []))
         users += [p for p, text in texts.items() if module and re.search(re.escape(mark + "." + short_name) + r"(?!\w)", _no_redirects(text))]
         if users:
             detail = t("gate.deltype.moved", name, module, moved, len(users), _few(users), module, short_name, moved, short_name) if moved else \
@@ -229,13 +212,40 @@ def gate_check(repo, cfg, *, files=None, target=None, old=None, new=None, top=No
         more = out[MAX_ROWS:]
         names = ", ".join(f["key"].split(":", 1)[1] for f in more[:12]) + (" ..." if len(more) > 12 else "")
         out = out[:MAX_ROWS] + [gate._finding(ITEM, "warn", "", 0, "", t("gate.deltype.more", len(more), names), t("gate.deltype.fix"), "more")]
-    unread = len(index.left) + len(index.gone) + len(lost) + sum(1 for p in index.odd())
-    if late or unread:
+    if got["late"]:
         warm(repo, 0)
         names = sorted(check)
         out.append(gate._finding(ITEM, "warn", "", 0, "", t("gate.deltype.late", ", ".join(names[:6]) + (" ..." if len(names) > 6 else ""),
-                                 unread, len(packages), refs.call_text(("symbol_refs", {"targets": names[:40]}))), "", "late"))
+                                 got["unread"], got["of"], refs.call_text(("symbol_refs", {"targets": names[:40]}))), "", "late"))
     return out
+
+
+def asset_users(repo, listed: list, types: dict, until: float) -> dict:
+    """Which Unreal packages use these types, from the index of their headers.
+
+    types: {key: (name in assets, its module or "", the module it moved to or "")}
+    -> {"users": {key: [paths]}, "of": packages, "unread": n, "late": some were not looked at}"""
+    packages = [p for p in listed if p.lower().endswith(assetindex.PACKAGE_EXTS) and refs.is_asset(p)]
+    index = assetindex.Index(repo)
+    late = False
+    modules = {x for v in types.values() for x in v[1:] if x}
+    try:
+        index.update(packages, until)
+        found, lost = index.search({**{k: [v[0]] for k, v in types.items()}, **{"/Script/" + m: ["/Script/" + m] for m in modules}}, exact=True)
+    except Timeout:
+        found, lost, late = {}, [], True
+    users: dict = {}
+    for key, (name, module, moved) in types.items():
+        mark = "/Script/" + module
+        for path, strings in found.get(key, {}).items():
+            full = any(mark + "." + name in s for s in strings) if module else False
+            named = any(s in (name, "Default__" + name) for s in strings)
+            if full or named and (not module or path in found.get(mark, {})):
+                if moved and not full and path in found.get("/Script/" + moved, {}):
+                    continue                           # it names both modules: the type may be the one that stays
+                users.setdefault(key, []).append(path)
+    unread = len(index.left) + len(index.gone) + len(lost) + sum(1 for _ in index.odd())
+    return {"users": users, "of": len(packages), "unread": unread, "late": late or unread > 0}
 
 
 def _few(paths: list) -> str:

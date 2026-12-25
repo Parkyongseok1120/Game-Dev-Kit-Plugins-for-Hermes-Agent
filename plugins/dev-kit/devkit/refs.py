@@ -196,8 +196,10 @@ def _asset_hits(repo: Path, files: list, words: list, full: bool = False) -> dic
 NO_ASSETS = {"hits": {}, "via": {}, "checked": 0, "skipped": 0, "packages": 0}
 
 
-def symbol_refs(repo: Path, cfg: dict, symbol: str, assets: bool = True, full: bool = False, shared: dict | None = None) -> dict:
-    """shared: what several names have in common (the files, the map, one grep, one asset pass); see many()."""
+def symbol_refs(repo: Path, cfg: dict, symbol: str, assets: bool = True, full: bool = False, shared: dict | None = None,
+                keep: bool = True) -> dict:
+    """shared: what several names have in common (the files, the map, one grep, one asset pass); see many().
+    keep: save the result as the record that `review check` looks for."""
     shared = shared or {}
     data = shared.get("data") or repomap.load(repo, cfg)
     res = impact.symbol_impact(repo, cfg, data, symbol, hits=shared.get("grep"), masks=shared.get("masks"), around=not shared)
@@ -225,7 +227,7 @@ def symbol_refs(repo: Path, cfg: dict, symbol: str, assets: bool = True, full: b
            "def_files": sorted(def_files), "rev": data["rev"]}
     out["none"] = not (code or tests or named or asset["hits"] or res["docs"])
     out["missed"] = folder.missed(repo)
-    out["unsaved"] = _save(repo, "refs", word, dict({k: v for k, v in out.items() if k != "defs"}, defs=len(defs)))
+    out["unsaved"] = "" if not keep else _save(repo, "refs", word, dict({k: v for k, v in out.items() if k != "defs"}, defs=len(defs)))
     return out
 
 
@@ -467,6 +469,17 @@ def call_text(*calls) -> str:
     return "tool_call " + json.dumps({"calls": [{"name": n, "arguments": a} for n, a in calls]}, ensure_ascii=False)
 
 
+def about(message: str) -> dict:
+    """What a message asks for: {"plan", "structure", "remove"}, all False when it is not about code."""
+    message = message or ""
+    names = _names_in(message, 12)
+    structure = bool(ASKS_STRUCTURE.search(message))
+    if not (names or CODE_WORD.search(message) or PROJECT_WORD.search(message) and structure):
+        return {"plan": False, "structure": False, "remove": False}
+    return {"plan": bool(ASKS_PLAN.search(message)), "structure": structure,
+            "remove": bool(ASKS_REMOVE.search(message) or any(a in names or b in names for a, b in NAME_REMOVED.findall(message)))}
+
+
 def hint(message: str, seen: set | None = None) -> str | None:
     """The ready calls for a question about the uses of a name, for a plan, for structural problems and for removing code
     (the tools are behind tool_search, so they are easily passed over). seen: the kinds this session has had already;
@@ -479,19 +492,23 @@ def hint(message: str, seen: set | None = None) -> str | None:
     if names and ASKS_USES.search(message):
         args = {"target": names[0]} if len(names) == 1 else {"targets": names}
         return t("refs.hint", call_text(("symbol_refs", args)))
-    if not (names or CODE_WORD.search(message) or PROJECT_WORD.search(message) and ASKS_STRUCTURE.search(message)):
-        return None
-    remove = bool(ASKS_REMOVE.search(message) or any(a in names or b in names for a, b in NAME_REMOVED.findall(message)))
-    look = bool(ASKS_STRUCTURE.search(message) or ASKS_PLAN.search(message))
+    asks = about(message)
     sample = names or [t("refs.hint.name", 1), t("refs.hint.name", 2)]
-    if look and "structure" not in seen:
+    plan = t("refs.hint.plan") if asks["plan"] and "plan" not in seen else ""
+    if plan:
+        seen.add("plan")
+    if (asks["structure"] or asks["plan"]) and "structure" not in seen:
         seen.update(("structure", "remove"))          # its text covers removing too
-        return t("refs.hint.structure", call_text(("repo_map", {})), call_text(("symbol_refs", {"targets": sample})),
-                 call_text(("code_impact", {"target": sample[0]})))
-    if remove and "remove" not in seen:
+        return _lines(t("refs.hint.structure", call_text(("repo_map", {})), call_text(("symbol_refs", {"targets": sample})),
+                 call_text(("code_impact", {"target": sample[0]}))), plan)
+    if asks["remove"] and "remove" not in seen:
         seen.add("remove")
-        return t("refs.hint.remove", call_text(("symbol_refs", {"targets": sample})), call_text(("symbol_refs", {"target": t("refs.hint.folder")})))
-    return None
+        return _lines(t("refs.hint.remove", call_text(("symbol_refs", {"targets": sample})), call_text(("symbol_refs", {"target": t("refs.hint.folder")}))), plan)
+    return plan or None
+
+
+def _lines(*parts) -> str:
+    return "\n".join(p for p in parts if p)
 
 
 def render_refs(res: dict, limit: int = 40) -> str:

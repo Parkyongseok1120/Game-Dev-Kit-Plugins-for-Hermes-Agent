@@ -66,6 +66,7 @@ editguard, delguard = _m("editguard"), _m("delguard")
 trim = _m("trim")
 rootfinder = _m("folder")
 answercheck = _m("answercheck")
+claims = _m("claims")
 quicklint = _m("quicklint")
 handoff = _m("handoff")
 refs = _m("refs")
@@ -81,6 +82,8 @@ _pending = {}            # tool_call_id -> [(repo, gate result, decision)]: read
 _edit_paths = {}         # tool_call_id -> (repo, path, optional warn text): post-edit quicklint/warn
 _fresh = set()           # conversations that just started
 _refused = {}            # session id -> True: Hermes refused a delete in it
+_opened = {}             # session id -> claims.Opened: the files this conversation has looked into
+_scripts = {}            # session id -> script files written in it
 _hinted = {}             # session id -> the kinds of hints it has had
 _errors = []             # the kit's own recent errors: (time, hook, text)
 _cwd_of = {}             # session_id -> workspace seen during a turn: /dev commands get no cwd scope from Hermes
@@ -196,6 +199,7 @@ def on_pre_tool_call(tool_name="", args=None, task_id="", session_id="", tool_ca
             folder = os.path.dirname(target) if target else base_dir
             repo = _repo_of(folder) if folder and os.path.isdir(folder) else _repo_of(base_dir)
             cfg = _load_cfg(repo)
+            _script_written(target, session_id)
             eg = editguard.check_edit(tool_name, args, base_dir, cfg)
             ewarn = None
             if eg is not None:
@@ -225,7 +229,7 @@ def on_pre_tool_call(tool_name="", args=None, task_id="", session_id="", tool_ca
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         return None
-    note = _delete_check(command, lambda: _command_folder(args, task_id), session_id)
+    note = _delete_check(command, lambda: _command_folder(args, task_id), session_id, task_id=task_id)
     if note and note["action"] != "warn":
         return note
     if note:
@@ -251,14 +255,27 @@ def on_pre_tool_call(tool_name="", args=None, task_id="", session_id="", tool_ca
         return None
 
 
-def _delete_check(text, folder_of, session_id, code=False):
-    if not delguard.may_delete(text):
+def _script_written(path, session_id):
+    """A script file that was written in this conversation: it is read when a command runs it."""
+    if path and delguard.is_script(path):
+        with _lock:
+            _scripts.setdefault(session_id, set()).add(os.path.normcase(os.path.normpath(path)))
+            while len(_scripts) > 50:
+                _scripts.pop(next(iter(_scripts)))
+
+
+def _delete_check(text, folder_of, session_id, code=False, task_id=""):
+    with _lock:
+        written = set(_scripts.get(session_id, ())) if not code else set()
+    if not delguard.may_delete(text) and not (written and delguard.may_run(text)) and not (not code and delguard.may_make(text)):
         return None
     try:
         folder = folder_of()
         with _lock:
             refused = session_id in _refused
-        return delguard.check(text, folder, _load_cfg(_repo_of(folder)), refused, code)
+        for path in delguard.made(text, folder) if not code else ():
+            _script_written(path, session_id)
+        return delguard.check(text, folder, _load_cfg(_repo_of(folder)), refused, code, written, delguard.someone_there(_ctx))
     except Exception as exc:
         _note_error("pre_tool_call delete", exc)
         return None
@@ -266,14 +283,19 @@ def _delete_check(text, folder_of, session_id, code=False):
 
 def _delete_refused(tool_name, args, result, session_id):
     """Hermes refused a delete: its own message asks for "an alternative approach", which a model reads as another way to delete."""
-    if tool_name != TERMINAL or not isinstance(args, dict) or not isinstance(result, str) or '"blocked"' not in result:
+    if tool_name not in (TERMINAL, "execute_code") or not isinstance(args, dict) or not isinstance(result, str) or "BLOCKED" not in result[:4000]:
         return None
-    if not delguard.direct(str(args.get("command") or "")) or delguard.mode_of(_load_cfg(None)) == "off":
+    if delguard.mode_of(_load_cfg(None)) == "off":
         return None
     try:
-        if json.loads(result).get("status") != "blocked":
-            return None
+        data = json.loads(result)
+        error = str(data.get("error") or "")
     except (ValueError, AttributeError):
+        return None
+    if not error.startswith("BLOCKED"):
+        return None                                   # the word came from the output of a command that ran
+    ours = "dev-kit:delete:" in error or t("delguard.head") in error
+    if not ours and not (data.get("status") == "blocked" and delguard.direct(str(args.get("command") or ""))):
         return None
     with _lock:
         _refused[session_id] = True
@@ -339,6 +361,8 @@ def _exit_code(result):
 
 
 REVIEW_CHECK = re.compile(r"(?:review_facts\.py[\"']?\s+|\breview\s+)check\s+\S")
+PLAN_SKILL = re.compile(r"(?:^|[:/])dev-plan$")
+INVOKED_PLAN = re.compile(r"The user has invoked the [^\n]{0,40}dev-plan\b|^Skills loaded:[^\n]*\bdev-plan\b", re.M)
 REVIEW_SKILL = re.compile(r"(?:^|[:/])code-review$")
 INVOKED_REVIEW = re.compile(r"The user has invoked the [^\n]{0,40}code-review\b|^Skills loaded:[^\n]*\bcode-review\b", re.M)
 SHELL_CD = re.compile(r"(?:^|[;&|\n(]\s*)cd\s+(?:/d\s+)?(\"[^\"\n]+\"|'[^'\n]+'|[^\s;&|]+)|--repo[ =](\"[^\"\n]+\"|'[^'\n]+'|[^\s;&|]+)|-C\s+(\"[^\"\n]+\"|'[^'\n]+')")
@@ -351,10 +375,33 @@ def _begin_turn(key, user_message, session_id=""):
     with _lock:
         before = next((x["folders"] for x in reversed(list(_turns.values())) if session_id and x["session"] == session_id), [])
         _turns.pop(key, None)
+        asks = refs.about(text[:20000])
         _turns[key] = {"review": bool(INVOKED_REVIEW.search(text[:4000])), "checked": "", "folders": before[-20:],
-                       "session": session_id}
+                       "session": session_id, "plan": any(asks.values()) or bool(INVOKED_PLAN.search(text[:4000])),
+                       "whole": asks["structure"], "edited": False}
         while len(_turns) > 200:
             _turns.pop(next(iter(_turns)))
+
+
+def _opened_of(session_id):
+    with _lock:
+        got = _opened.setdefault(session_id or "", claims.Opened())
+        while len(_opened) > 100:
+            _opened.pop(next(iter(_opened)))
+        return got
+
+
+def _follow_files(tool_name, args, task_id, session_id):
+    """Which files this conversation opened, and whether this turn changed code: what a plan is compared with at its end."""
+    base = _session_folder(task_id, session_id)
+    _opened_of(session_id).call(tool_name, args, base)
+    if tool_name in EDIT_TOOLS:
+        path = _target_path(args, task_id, session_id)
+        if path and path.lower().endswith(claims.SOURCE) and _repo_of(os.path.dirname(path)) is not None:
+            with _lock:
+                for turn in _turns.values():
+                    if turn["session"] == session_id:
+                        turn["edited"] = True
 
 
 def _native(path):
@@ -379,6 +426,8 @@ def _follow_turn(tool_name, args, result, key):
     if tool_name == "skill_view":
         if REVIEW_SKILL.search(str(args.get("name") or "").strip()):
             turn["review"] = True
+        if PLAN_SKILL.search(str(args.get("name") or "").strip()):
+            turn["plan"] = True
         if turn["review"] and not args.get("file_path"):
             note = t("answer.skill")          # also under a skill opened after it: that is where "read-only" rules come from
     elif tool_name == TERMINAL:
@@ -447,6 +496,10 @@ def on_transform_tool_result(tool_name="", args=None, result=None, tool_call_id=
     except Exception as exc:
         _note_error("follow turn", exc)
     try:
+        _follow_files(tool_name, args, kwargs.get("task_id") or "", session_id)
+    except Exception as exc:
+        _note_error("follow files", exc)
+    try:
         note = "\n".join(x for x in (note, _delete_refused(tool_name, args, result, session_id)) if x)
     except Exception as exc:
         _note_error("delete refused", exc)
@@ -457,6 +510,9 @@ def on_transform_tool_result(tool_name="", args=None, result=None, tool_call_id=
     return text + "\n\n" + note
 
 
+PLAN_LETTERS = 600       # a shorter answer to a planning question is no plan
+
+
 def on_transform_llm_output(response_text="", session_id="", turn_id="", **kwargs):
     """Adds a short note under the final answer; the answer itself is never changed."""
     try:
@@ -465,12 +521,15 @@ def on_transform_llm_output(response_text="", session_id="", turn_id="", **kwarg
         with _lock:
             turn = dict(_turns.get(turn_id or session_id) or {})
         review = bool(turn.get("review"))
-        if not review and len(answercheck.citations(response_text)) < answercheck.MIN_CITES:
+        plan = bool(turn.get("plan")) and not turn.get("edited") and len(response_text) >= PLAN_LETTERS
+        if not review and not plan and len(answercheck.citations(response_text)) < answercheck.MIN_CITES:
             return None                               # the common case: plain string checks only
         base = _session_folder("", session_id)
         cfg = _load_cfg(None)
         if cfg.get("answer_check") in ("off", False):       # YAML reads a bare off as false
             return None
+
+        notes = []
 
         def work():
             folders = []
@@ -479,10 +538,17 @@ def on_transform_llm_output(response_text="", session_id="", turn_id="", **kwarg
                     f = os.path.dirname(f)
                 if f and f not in folders:
                     folders.append(f)
-            return answercheck.note(response_text, folders[:20], review, turn.get("checked") or "")
-        note, err = gate.run_budgeted(work, _budget(cfg))
+            started = time.monotonic()
+            notes.append(answercheck.note(response_text, folders[:20], review, turn.get("checked") or ""))
+            if plan:
+                repo = _repo_of(base) or answercheck.pick_repo(folders[:20], answercheck.citations(response_text))[0]
+                if repo is not None:
+                    notes.append(claims.note(response_text, repo, cfg, _opened_of(session_id), bool(turn.get("whole")),
+                                             _budget(cfg) - (time.monotonic() - started) - 0.3))
+        _, err = gate.run_budgeted(work, _budget(cfg))
         if err:
             _note_error("transform_llm_output", err)
+        note = "\n\n".join(x for x in list(notes) if x)
         return response_text.rstrip() + "\n\n---\n" + note if note else None
     except Exception as exc:
         _note_error("transform_llm_output", exc)
@@ -596,8 +662,24 @@ def _hints_of(session_id):
         return seen
 
 
+def _know_files(session_id, task_id, user_message, history):
+    """A conversation that this process has not seen before: the files it opened come from its own tool calls."""
+    with _lock:
+        new = (session_id or "") not in _opened
+    got = _opened_of(session_id)
+    folder = _session_folder(task_id, session_id)
+    if new and isinstance(history, list):
+        got.replay(history[-2000:], folder)
+    if isinstance(user_message, str) and "```" in user_message:
+        got.pasted(user_message, folder)              # code that came with the question
+
+
 def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=False, turn_id="", **kwargs):
     try:
+        try:
+            _know_files(session_id, task_id, user_message, kwargs.get("conversation_history"))
+        except Exception as exc:
+            _note_error("know files", exc)
         _begin_turn(turn_id or session_id, user_message, session_id)
         first = bool(is_first_turn)
         with _lock:
@@ -618,11 +700,12 @@ def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=Fa
             if started:
                 box["started"] = t("hook.started", started["id"], started["sheet"])
             box["refs"] = refs.hint(user_message, _hints_of(session_id)) if isinstance(user_message, str) else None
+            asks = refs.about(user_message) if isinstance(user_message, str) else {}
             if first:
                 box["handoff"] = handoff.take_for_new_session(repo)
-                if uecrash.find_ue_project_root(folder) is not None:      # so that the first commit and the first edit need not wait
-                    _m("deltypes").warm(repo)
-                    includes.warm(folder, cfg)
+            if (first or any(asks.values())) and uecrash.find_ue_project_root(folder) is not None:
+                _m("deltypes").warm(repo)              # so that the first commit, edit or plan need not wait
+                includes.warm(folder, cfg)
         _, err = gate.run_budgeted(lambda: work(), min(_budget(cfg), 2.0))
         if err:
             _note_error("pre_llm_call", err)
@@ -894,7 +977,9 @@ def _plan_check(params=None, task_id="", session_id="", **kwargs):
         def work():
             path = pl.locate(repo, str(params.get("plan") or "").strip() or "?")
             label = path.name[:-len(".plan.md")] if path.name.endswith(".plan.md") else path.stem
-            return pl.check(repo, cfg, path), label
+            with _lock:
+                opened = _opened.get(session_id or "")
+            return pl.check(repo, cfg, path, opened), label
         out, err = gate.run_budgeted(work, 90.0)
         if out is None:
             return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)

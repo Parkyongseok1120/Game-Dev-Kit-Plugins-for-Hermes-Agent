@@ -19,7 +19,7 @@ Hermes 코어가 이미 제공하는 기능(파일 체크포인트 `/rollback`·
 | **`dev-kit`** (`0.4.1`) | 커밋 전 게이트(에셋이 아직 쓰는 언리얼 타입의 삭제 포함), **`write_file` 생략·잘림 및 게임 에셋(`.uasset`/`.umap`/`.prefab`/`.meta`/`*.generated.h`) 보호 가드**, **게임 개발용 초경량 구문 검사(`quicklint`: `.uproject`/`.uplugin`, C++/C#/GDScript 괄호·`UPROPERTY` 매크로, `.ps1`)**, **프로젝트에도 설치된 엔진에도 없는 언리얼 `#include` 경고**, **명령줄 스크립트가 폴더를 통째로 지우기 전 확인**, **긴 빌드 로그 압축(코드와 검색 결과는 남김) + C++/UBT/MSVC/C# 컴파일 에러 요약 + 실패한 언리얼 자동화 테스트와 이유 + API 환각·반복 에러 힌트**, **언리얼 크래시·로그 핵심 추출(`ue_log_tail` / `/dev crash`)**, **세션 인계 노트(`/dev handoff`)**, 언리얼 엔진 경로 자동 탐색, OS 로케일 자동 언어 선택, 과제 고정, `repo_map`, `code_impact`, `plan_check`, **증거 기반 코드 검토(`symbol_refs`: 이름을 쓰는 모든 곳을 코드·테스트·파일 이름·바이너리 에셋에서 찾고(언리얼 패키지는 헤더만 한 번 읽어 색인에 둠, 이름 여러 개를 한 번에) 주석·문자열 안의 것은 걸러냄, `shared_state`: 변수를 읽는 함수와 바꾸는 함수 표, `review new/check`: 인용·확신도·"안 쓰인다" 주장을 스크립트가 다시 확인하는 검토문 틀)** + 스킬 4종(`bug-verdict`, `code-review`, `dev-plan`, `plan-preview`) | Windows, macOS, Linux |
 | **`calculator`** (`1.0`) | 오프라인 공학용 계산기 도구(삼각함수 도/라디안, 로그, 복소수, 통계, 공학 표기). 로컬 모델의 암산 실수 방지. | Windows, macOS, Linux |
 | **`fresh-facts`** (`1.0`) | 매 턴 오늘 날짜·웹 검색 우선·계산/수식 포맷 리마인더 주입. 첨부 문서 본문은 제외해 무관한 오발동을 막습니다. | Windows, macOS, Linux |
-| **`unreal-autoindex`** (`2.1`) | 언리얼 프로젝트 자동 감지·다중 엔진(예: UE 5.3 / UE 5.8)별 독립 인덱싱·`unreal-rag` 인자 보정. Hermes 프로젝트 폴더(`session_cwd`)를 2단계로 확인해 언리얼 폴더 안에서 잡담해도 인덱싱이 튀지 않고, 비-언리얼 폴더에서는 전역 프로젝트로 폴백하지 않습니다. | Windows(전체 모드) / 전 OS(lite 모드) |
+| **`unreal-autoindex`** (`2.1`) | 언리얼 프로젝트 자동 감지·다중 엔진(예: UE 5.3 / UE 5.8)별 독립 인덱싱·`unreal-rag` 인자 보정. Hermes 프로젝트 폴더(`session_cwd`)를 2단계로 확인해 언리얼 폴더 안에서 잡담해도 인덱싱이 튀지 않고, 비-언리얼 폴더에서는 전역 프로젝트로 폴백하지 않습니다. 이름이 같은 복사본이 여럿이면 지금 작업 폴더의 것을 고릅니다. | Windows(전체 모드) / 전 OS(lite 모드) |
 
 4개 플러그인 모두 `hermes plugins validate` 경고 0건을 충족하며, `dev-kit`과 `unreal-autoindex`는 `config_schema`를 선언해 Hermes Desktop 설정 화면에서 직접 옵션을 바꿀 수 있습니다.
 
@@ -81,10 +81,10 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
 - `/dev config <키> <값>` — 저장소별 동작 설정
   - `gate`: `off | warn | block` (기본 `warn` — git 별칭, 같은 명령 안의 변수, `cd`로 옮겨 간 다른 저장소의 커밋도 검사)
   - `edit_guard`: `off | warn | approve | block` (기본 `block` — `write_file` 생략·잘림 덮어쓰기 및 `.uasset`/`.umap`/`.prefab`/`.meta`/`*.generated.h` 보호. 터미널에서 `>`, `tee`, `sed -i`, `Set-Content`로 이 파일에 쓰는 명령도 막습니다. `python -c`처럼 스크립트 안에서 쓰는 것은 알 수 없습니다)
-  - `delete_guard`: `off | warn | approve | block` (기본 `approve` — 명령줄의 스크립트가 폴더를 통째로 지우려 할 때. `python -c "shutil.rmtree(...)"`, here-document, `fs.rm`을 쓰는 `node -e`, `rimraf`, 인코딩된 PowerShell 명령, `execute_code`. Hermes가 `rm -rf`처럼 사용자에게 묻습니다. 임시 폴더와 빌드 산출물은 그냥 두고, 파일 하나를 지우는 것은 메모만 붙입니다. **모든 우회를 막지는 못합니다.** 경로로 실행한 스크립트 파일, 실행 중에 만들어지는 이름, 컴파일된 프로그램은 알 수 없습니다)
-  - `output_trim`: `on | off` (기본 `on` — `output_trim_chars`(8,000자)까지는 자르지 않습니다. 더 긴 빌드·테스트 로그는 앞부분, 첫 오류 부근, 끝부분만 남기고(최대 `output_trim_lines` 120줄), 파일 내용·검색 결과·diff는 그 두 배쯤까지 남깁니다. 첫 줄에 빠진 줄 번호와 읽는 방법이 나옵니다. 전체 출력은 키와 비밀번호를 가린 채 `~/.dev-kit`에 저장하고 14일 뒤 지웁니다)
+  - `delete_guard`: `off | warn | approve | block` (기본 `approve` — 명령줄의 스크립트가 폴더를 통째로 지우려 할 때. `python -c "shutil.rmtree(...)"`, here-document, `fs.rm`을 쓰는 `node -e`, `rimraf`, 인코딩된 PowerShell 명령, `execute_code`. Hermes가 `rm -rf`처럼 사용자에게 묻습니다. 임시 폴더와 빌드 산출물은 그냥 두고, 파일 하나를 지우는 것은 메모만 붙입니다. 같은 대화에서 쓴 스크립트 파일은 실행할 때 내용을 읽어 봅니다. 물어볼 사람이 없는 실행(`hermes chat -q`, cron)은 멈추지 않고 메모만 붙이며, 그 대화에서 Hermes가 삭제를 거절한 뒤에만 막습니다. 항상 막으려면 `block`. **모든 우회를 막지는 못합니다.** 전부터 있던 스크립트 파일, 실행 중에 만들어지는 이름, 컴파일된 프로그램은 알 수 없습니다)
+  - `output_trim`: `on | off` (기본 `on` — `output_trim_chars`(8,000자)까지는 자르지 않습니다. 더 긴 빌드·테스트 로그는 앞부분, 첫 오류 부근, 끝부분만 남기고(최대 `output_trim_lines` 120줄), 파일 내용·검색 결과·diff는 그 두 배쯤까지 남깁니다. 첫 줄에 빠진 줄 번호와 읽는 방법이 나옵니다. 전체 출력은 키와 비밀번호를 가린 채 `~/.dev-kit`에 저장하고 14일 뒤 지웁니다. Hermes가 플러그인에 모델의 문맥 크기를 알려 주지 않아 값은 고정입니다. 문맥이 큰 모델을 쓰면 `/dev config output_trim_chars 20000`처럼 늘리세요)
   - `quicklint`: `on | off` (기본 `on` — `.uproject`/`.uplugin`, C++/C#/GDScript 괄호·매크로, `.ps1`, 언리얼 C++의 없는 include 검사)
-  - `answer_check`: `on | off` (기본 `on` — 답에 적힌 `파일:줄`을 지금 파일과 대조해 맞지 않는 위치를 답 밑에 적고, code-review 검사를 건너뛴 답이면 그렇게 표시. 답 내용은 바꾸지 않음)
+  - `answer_check`: `on | off` (기본 `on` — 답에 적힌 `파일:줄`을 지금 파일과 대조해 맞지 않는 위치를 답 밑에 적고, code-review 검사를 건너뛴 답이면 그렇게 표시. 계획, 구조 점검, 삭제를 물은 답에는 사실 몇 줄을 더 붙임: 안 쓴다고 했거나 지우겠다고 한 언리얼 타입을 쓰는 에셋, 고치겠다고 했지만 이 대화에서 열어 보지 않은 파일, 가장 큰 소스 10개 중 열어 본 수. 답 내용은 바꾸지 않음)
   - `lang`: `auto | ko | en` (기본 `auto` — 설치할 때 고른 언어, 없으면 OS 언어)
 
 ### git이 없는 프로젝트

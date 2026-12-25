@@ -1023,14 +1023,18 @@ def _catalog() -> list[Path]:
         return list(state["value"] if state["value"] is not None else (state["live"] or []))
 
 
-def _projects_by_name(text: str, *, has_ue_context: bool = False) -> list[Path]:
-    """Projects whose name or folder name appears in the text; for several copies with the same
-    name, only the first one found (configured roots and Documents come first).
+def _projects_by_name(text: str, *, has_ue_context: bool = False, prefer: Path | None = None) -> list[Path]:
+    """Projects whose name or folder name appears in the text. Of several copies with the same project
+    name one is taken: the copy whose own folder name the text has, else *prefer* (the project of the
+    session's folder), else the first one found (configured roots and Documents come first).
     Generic English words (TEST, Main, Game, Server, ...) never match bare words in prose — only
     explicit project references like 'TEST.uproject' or 'TEST 프로젝트' / 'project TEST'."""
-    hits, names = [], set()
-    for p in _catalog():
-        for name in (p.stem, p.parent.name):
+    hits, places, by_folder = [], {}, set()
+    known = _catalog()
+    if prefer is not None and all(str(p).casefold() != str(prefer).casefold() for p in known):
+        known = known + [prefer]                       # a copy outside the scanned folders
+    for p in known:
+        for name in dict.fromkeys((p.parent.name, p.stem)):
             if len(name) < 4:
                 continue
             esc = re.escape(name)
@@ -1044,9 +1048,18 @@ def _projects_by_name(text: str, *, has_ue_context: bool = False) -> list[Path]:
                     continue
             elif not re.search(rf"(?<![A-Za-z0-9_]){esc}(?![A-Za-z0-9_])", text, re.IGNORECASE):
                 continue
-            if p.stem.casefold() not in names:
-                names.add(p.stem.casefold())
+            stem = p.stem.casefold()
+            named = name.casefold() != stem            # "JRPGMainGame", not just "JRPG"
+            if stem not in places:
+                places[stem] = len(hits)
                 hits.append(p)
+            elif stem in by_folder and not named:
+                break
+            elif named and stem not in by_folder or (
+                    named == (stem in by_folder) and prefer is not None and str(p).casefold() == str(prefer).casefold()):
+                hits[places[stem]] = p
+            if named:
+                by_folder.add(stem)
             break
     return hits
 
@@ -1134,7 +1147,8 @@ def detect_projects(
 ) -> tuple[list[Path], bool]:
     """(projects named in the user's prompt, whether the prompt needs Unreal tools).
     Strips attached file bodies and Hermes headers first.
-    1. Explicit project paths/names always win.
+    1. Explicit project paths win, then folder names, then project names; when only the project name
+       matches and the session's folder holds a project of that name, it is that one.
     2. Inside an Unreal Hermes workspace, unrelated prompts (chat, translation, CS study, generic
        job/news queries) stay silent; code/project-lookup or Unreal code prompts automatically bind
        to that workspace's .uproject.
@@ -1149,8 +1163,14 @@ def detect_projects(
     code_intent = bool(_PROJECT_CODE_INTENT.search(prompt))
     any_ue = code_signal or weak_signal
     projects: list[Path] = []
-    for p in _projects_from_paths(prompt) + _projects_by_name(prompt, has_ue_context=any_ue):
+    given = _projects_from_paths(prompt)
+    for p in given:
         if all(str(p).casefold() != str(q).casefold() for q in projects):
+            projects.append(p)
+    for p in _projects_by_name(prompt, has_ue_context=any_ue, prefer=workspace_uproject):
+        # a path already says which copy of that project is meant
+        if all(p.stem.casefold() != q.stem.casefold() for q in given) and all(
+                str(p).casefold() != str(q).casefold() for q in projects):
             projects.append(p)
     if projects:
         return projects[:2], True
@@ -1591,6 +1611,9 @@ def _note_fresh(project: Path) -> str:
 
 
 WAIT_CALL = '{"name": "unreal_project_index", "arguments": {"action": "wait"}}'
+# Hermes tells a hook nothing about the tools of the session (`hermes chat -t ...` leaves some out), so every
+# note that names a tool also says what to do without it, and promises the user nothing that needs it.
+NO_TOOL = "이 대화에 없는 도구라는 오류가 나오면 다시 부르지 말고 search_files/read_file로 파일을 직접 읽어 답한다"
 
 
 def _note_started(project: Path, why: str) -> str:
@@ -1598,10 +1621,10 @@ def _note_started(project: Path, why: str) -> str:
     return (
         f"[unreal-autoindex] 언리얼 프로젝트 '{project.stem}' ({project})의 검색 인덱스가 {why} 방금 이 "
         f"프로젝트 소스만 백그라운드로 인덱싱하기 시작했다(엔진 인덱스 유지, 에디터 실행 없음). 반드시 이 순서로 하라:\n"
-        f"1) 답변 맨 첫 줄에 이렇게 알린다: \"🔧 '{project.stem}' 프로젝트 인덱스가 {why} 지금 인덱싱합니다{eta}. "
-        f"끝나면 이어서 답할게요.\"\n"
+        f"1) 답변 맨 첫 줄에 이렇게 알린다: \"🔧 '{project.stem}' 프로젝트 인덱스가 {why} 백그라운드에서 새로 만드는 "
+        f"중입니다{eta}.\" 기다렸다가 답하겠다는 말은 아직 하지 않는다.\n"
         f"2) 그다음 기다린다: tool_call로 {WAIT_CALL} 을 호출한다(tool_describe 불필요). 결과가 running이면 "
-        f"진행 상황(progress, 경과 초)을 한 줄로 알리고 다시 호출한다. 한 번에 최대 2분씩 기다린다.\n"
+        f"진행 상황(progress, 경과 초)을 한 줄로 알리고 다시 호출한다. 한 번에 최대 2분씩 기다린다. {NO_TOOL}.\n"
         f"3) done이면 원래 질문에 답한다. {_search_hint(project)}. failed면 이유를 한 줄로 알리고 파일을 직접 읽어 답한다."
     )
 
@@ -1610,7 +1633,7 @@ def _note_running(job: dict) -> str:
     el = int(time.time() - float(job.get("startedAt") or time.time()))
     return (f"[unreal-autoindex] '{job.get('projectName')}' 인덱싱이 아직 진행 중이다({el}초 경과, "
             f"{job.get('progress') or ''}). 프로젝트 검색 결과가 불완전할 수 있으니, 프로젝트 코드를 검색해야 하면 먼저 "
-            f"tool_call로 {WAIT_CALL} 을 호출해 기다려라.")
+            f"tool_call로 {WAIT_CALL} 을 호출해 기다려라. {NO_TOOL}.")
 
 
 def _note_engine_started(project: Path, version: str, eta: str) -> str:
@@ -1763,7 +1786,8 @@ def _tool_guide() -> str:
         "owner+sourceMode:\"engine_local\" = 설치된 엔진 헤더 직접 읽기} = 선언 찾기; "
         f"{agent}"
         "project에는 .uproject 전체 경로를 쓴다(이름을 쓰면 자동으로 바뀐다). 결과가 잘리면 같은 호출을 "
-        "detailLevel:\"large\"로 다시 한다. 인덱스 결과보다 파일을 직접 읽은 내용이 우선이다."
+        "detailLevel:\"large\"로 다시 한다. 인덱스 결과보다 파일을 직접 읽은 내용이 우선이다. "
+        f"{NO_TOOL}."
     )
 
 
@@ -1797,7 +1821,8 @@ def _symbol_note(prompt: str) -> str | None:
     calls = [{"name": SYMBOL_TOOL, "arguments": {"query": n, "sourceMode": "engine_local", "top_k": 3}} for n in names]
     return (f"[unreal-tools] 엔진 클래스의 선언 위치는 파일 검색 대신 이 호출 한 번으로 찾는다: tool_call "
             f"{json.dumps({'calls': calls}, ensure_ascii=False)}. resolved로 나온 파일과 줄은 설치된 UE {version} 헤더에서 방금 "
-            "읽은 것이니 다시 확인하지 말고 답하라. not_found이거나 프로젝트의 클래스면 파일 검색으로 찾는다.")
+            "읽은 것이니 다시 확인하지 말고 답하라. not_found이거나 프로젝트의 클래스이거나 이 대화에 없는 도구라는 오류가 나오면 "
+            "파일 검색으로 찾는다.")
 
 
 def _pending_job_notes(session_id: str) -> list[str]:
@@ -1906,7 +1931,7 @@ def _resolve_project(raw: str, session_id: str, *, workspace_uproject: Path | No
                      non_unreal_workspace: bool = False) -> Path | None:
     raw = (raw or "").strip()
     if raw:
-        hits = _projects_from_paths(raw) or _projects_by_name(raw, has_ue_context=True)
+        hits = _projects_from_paths(raw) or _projects_by_name(raw, has_ue_context=True, prefer=workspace_uproject)
         return hits[0] if hits else None
     st = _session(session_id)
     for p in _catalog() + ([workspace_uproject] if workspace_uproject else []) + ([_active_project()] if _active_project() else []):
@@ -2010,8 +2035,9 @@ def _handle_tool(params, session_id: str = "", **kwargs):
 
 
 # ---- A: call correction (full mode) -------------------------------------------------------------
-def _exact_project(selector: str) -> str | None:
-    """A .uproject path for a project name / folder / path selector, only when it is unambiguous."""
+def _exact_project(selector: str, prefer: Path | None = None) -> str | None:
+    """A .uproject path for a project name / folder / path selector, only when it is unambiguous; *prefer* (the
+    project of the session's folder) decides between copies with the same project name."""
     value = selector.strip()
     if not value or value.casefold().endswith(".uproject"):
         return None
@@ -2019,6 +2045,8 @@ def _exact_project(selector: str) -> str | None:
         hits = _projects_from_paths(value)
         return str(hits[0]) if len(hits) == 1 else None
     want = value.casefold()
+    if prefer is not None and prefer.stem.casefold() == want and prefer.is_file():
+        return str(prefer)
     hits = [p for p in _catalog() if want in {p.stem.casefold(), p.parent.name.casefold()}]
     return str(hits[0]) if len(hits) == 1 else None
 
@@ -2033,11 +2061,11 @@ def correct_args(tool_name: str, args: dict, session_id: str = "",
     change: dict = {}
     project = args.get("project")
     if isinstance(project, str):
-        exact = _exact_project(project)
+        exact = _exact_project(project, workspace_uproject)
         if exact:
             change["project"] = exact
     elif isinstance(project, list):
-        mapped = [(_exact_project(v) or v) if isinstance(v, str) else v for v in project]
+        mapped = [(_exact_project(v, workspace_uproject) or v) if isinstance(v, str) else v for v in project]
         if mapped != project:
             change["project"] = mapped
     elif not project:
@@ -2104,7 +2132,8 @@ _HINTS = (
                          "다시 하라."),
     ("PROJECT_SELECTOR_NOT_FOUND", "[unreal-tools] 이 이름으로 인덱스된 프로젝트가 없다. project에 .uproject 전체 경로를 넣어 "
                                    "다시 검색하고, 그래도 없으면 tool_call로 unreal_project_index {\"action\": \"start\", "
-                                   "\"project\": \"<.uproject 경로>\"} 로 인덱싱하라."),
+                                   "\"project\": \"<.uproject 경로>\"} 로 인덱싱하라. 그 도구가 이 대화에 없으면 파일을 직접 읽어 "
+                                   "답하라."),
     ("project_match_unavailable", "[unreal-tools] 이 프로젝트의 인덱스 검색 결과가 0건이다(인덱스가 없거나 오래됐을 수 있다). "
                                   "tool_call로 unreal_project_index {\"action\": \"status\", \"project\": \"<경로>\"} 로 "
                                   "확인하고, 그동안은 파일을 직접 읽어 답하라."),

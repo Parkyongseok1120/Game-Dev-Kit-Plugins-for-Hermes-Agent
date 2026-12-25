@@ -7,7 +7,8 @@ description: >-
   C++/C#/GDScript brackets, .ps1, Unreal includes that do not exist), a question before a script on the command
   line deletes a whole folder, trimming of long build logs with C++/UBT/MSVC/C# compiler error and failed Unreal
   automation test summaries and API-mismatch hints, Unreal crash/log extractor (ue_log_tail / /dev crash),
-  session handoff notes (/dev handoff), task anchoring, repo_map, code_impact, plan_check, and evidence-based
+  session handoff notes (/dev handoff), task anchoring, repo_map, code_impact, plan_check, facts under plans and
+  structure answers (assets that use a type called unused, files never opened), and evidence-based
   code review (code-review skill with symbol_refs and shared_state: "unused" claims and shared-variable writers verified by tools).
   State lives in ~/.dev-kit (DEVKIT_HOME), never in the repository.
 provides_hooks:
@@ -38,7 +39,7 @@ config_schema:
   delete_guard:
     type: string
     default: "approve"
-    description: "A script on the command line (python -c, here-document, node -e, execute_code) deletes a whole folder: off, warn, approve (a person decides), or block. Not every bypass can be seen."
+    description: "A script on the command line (python -c, here-document, node -e, execute_code) deletes a whole folder: off, warn, approve (a person decides; a run where nobody can answer goes on with a note), or block. Not every bypass can be seen."
   output_trim:
     type: string
     default: "on"
@@ -58,7 +59,7 @@ config_schema:
   answer_check:
     type: string
     default: "on"
-    description: "Compare file:line citations in the final answer with the files, and say when the review check was skipped: on or off."
+    description: "Compare file:line citations in the final answer with the files, say when the review check was skipped, and add facts under plans (assets that use a type called unused, files never opened): on or off."
   lang:
     type: string
     default: "auto"

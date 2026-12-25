@@ -24,6 +24,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import config, folder, refs, repomap
+from .claims import NEGATIVE
 from .cite import CITE_RE, check_cite
 from .en import inside
 from .gitio import WORKTREE, current_branch, git, head, state_dir
@@ -38,12 +39,6 @@ FIELDS = {"확신도": "확신도|confidence", "입력": "입력|input", "결과
 UNTOUCHED = {"입력": ("어떤 상황", "in which situation"), "결과": ("지금 무엇이", "what happens now")}     # the skeleton's own text
 ITEM = re.compile(r"#{2,4}\s+([BRDN]\d+)\b[.:]?\s*(.*)")
 TOOL_TOKEN = re.compile(r"\[(refs|state)\s+([^\]\s]+)\]")
-NEGATIVE = re.compile(
-    r"(?:호출|참조|사용|구독|읽|불리|쓰이|쓰는|부르는|등록|연결)[^.\n]{0,12}?(?:없|않|전무|0\s*건|0\s*곳|0건|0곳)|"
-    r"(?:dead|unused|unreferenced|orphan)\b|never\s+(?:called|used|read|invoked|referenced)|no\s+(?:callers?|references?|users?)\b|"
-    r"(?:not|n't)\s+(?:ever\s+)?(?:called|used|read|invoked|referenced)\b|"
-    r"(?:nothing|nobody|no\s+one|no\s+code)\s+(?:ever\s+)?(?:calls|uses|reads|invokes|references)\b|"
-    r"(?:한\s*번도|아무도|어디에도|어디서도)[^.\n]{0,16}?(?:않|없)", re.I)
 BUG_ID = re.compile(r"(?<![A-Za-z0-9])B(\d+)(?!\d)")          # not \b: "B11과" has no word boundary after the number
 PLACEHOLDER = re.compile(r"<[^<>\n]{2,60}>")
 

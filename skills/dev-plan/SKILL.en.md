@@ -49,13 +49,17 @@ Open the plan file and fill every `< >`. Do not change the section titles and nu
 | 2. Current structure | Facts from step 2, each with its source `file:line >> text` |
 | 3. Options | Two or more: `### Option A.`, `### Option B.` with change, pros, cons, risks |
 | 4. Choice and reason | The option chosen and why |
-| 5. Steps | Under `### S1. title`: `- Files:`, `- Change:`, `- Check:`, `- Meets:`. At most 5 files per step |
+| 5. Steps | Under `### S1. title`: `- Files:`, `- Change:`, `- Check:`, `- Harm check:`, `- Meets:`. At most 5 files per step |
 | 6. Not touched | Files and behavior that will not change |
 | 7. What could break and how to check | Look for it in the uses and public surface from `code_impact` |
 | 8. Unknowns, questions | What you could not confirm. If there really is nothing, `none` and why |
 
 - Every criterion needs at least one step that meets it, and that step's `Check:` names a command or a test.
 - Put the command of `Check:` in backticks.
+- `Harm check:` says how to see that **the original harm is gone** after the fix. For a step against "saves are overwritten", look at whether the save survives, not whether a log line appears. Write `none` when the step fixes no harm.
+- Before you write "unused", "no references" or "orphan", look the name up with `symbol_refs`; the check looks for that record. If only code was searched, give the limit: "unused in C++, assets not checked".
+- A step that goes on "when the search finds nothing" first runs the same search for one name that is surely there. Assets store names without the U/A/F prefix, so a search with the prefix always finds nothing.
+- Open the files that will change or go before you write the plan. The check lists the ones you did not open as a note.
 - Separate bug fixes from structural changes into different steps. Mixed in one step, nobody can tell what changed the behavior.
 - If a step or section 6 sets a limit ("values do not change", "bug fix only"), read all steps again at the end to see that they keep it.
 - If a behavior may be intended, ask in section 8. Say also how the feel or the result would change.

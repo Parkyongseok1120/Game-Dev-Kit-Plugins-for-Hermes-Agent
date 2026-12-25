@@ -20,17 +20,18 @@ import json
 import fnmatch
 import os
 import re
+import time
 from pathlib import Path
 
 from . import anchor, config, folder, gate
 from .cite import CITE_RE, check_cite
-from .gitio import WORKTREE, find_repo, git, head, run_git, state_dir, tracked
+from .gitio import WORKTREE, Timeout, find_repo, git, head, left, run_git, state_dir, tracked
 from .msg import lang, t
 from .util import Fail, decode, native_path, read_json, say, short, strip_dot
 
 SECTIONS = 8
-FIELD = re.compile(r"^\s*[-*]\s*(파일|files?|바꾸는\s*것|change|확인|check|충족하는\s*기준|meets|criteria)\s*:\s*(.*)$", re.I)
-FIELD_KEY = {"파일": "files", "file": "files", "files": "files", "바꾸는것": "change", "change": "change",
+FIELD = re.compile(r"^\s*[-*]\s*(파일|files?|바꾸는\s*것|change|피해\s*확인|harm\s*check|확인|check|충족하는\s*기준|meets|criteria)\s*:\s*(.*)$", re.I)
+FIELD_KEY = {"피해확인": "harm", "harmcheck": "harm", "파일": "files", "file": "files", "files": "files", "바꾸는것": "change", "change": "change",
              "확인": "check", "check": "check", "충족하는기준": "meets", "meets": "meets", "criteria": "meets"}
 STEP = re.compile(r"^###\s*(S\d+)\b[.:)]?\s*(.*)$", re.I)
 CRIT = re.compile(r"^\s*(?:[-*]\s*)?(C\d+)\s*[.:)]\s*(.+)$")
@@ -42,7 +43,8 @@ IDENT = re.compile(r"^[A-Za-z_~][\w]*(?:(?:::|\.|->)[A-Za-z_~]\w*)*(?:\(\))?$")
 PLACEHOLDERS = ("<한두 문장>", "<완료 기준>", "<이름>", "<고른 방안과 이유>", "<제목>", "<경로, 새 파일이면 뒤에 (새 파일)>",
                 "<명령이나 테스트>", "<사실 한 줄과 근거>", "<one or two sentences>", "<criterion>", "<name>",
                 "<the option chosen and why>", "<title>", "<path; (new file) after a new one>", "<command or test>",
-                "<a fact and its source>")
+                "<a fact and its source>", "<고친 뒤 원래 피해가 사라졌는지 보는 방법. 피해를 고치는 단계가 아니면 해당 없음>",
+                "<how to see that the harm is gone after the fix; none when the step fixes no harm>")
 SOURCE_GLOBS = ("*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hh", "*.hpp", "*.hxx", "*.inl", "*.m", "*.mm", "*.cs", "*.py",
                 "*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.java", "*.kt", "*.kts", "*.scala", "*.go", "*.rs",
                 "*.gd", "*.swift", "*.rb", "*.php", "*.lua", "*.dart", "*.vue", "*.svelte", "*.usf", "*.ush", "*.hlsl",
@@ -92,6 +94,7 @@ repo_map, code_impact에서 가져온 사실. 한 줄에 하나, 근거는 `파�
 - 파일: <경로, 새 파일이면 뒤에 (새 파일)>
 - 바꾸는 것:
 - 확인: <명령이나 테스트>
+- 피해 확인: <고친 뒤 원래 피해가 사라졌는지 보는 방법. 피해를 고치는 단계가 아니면 해당 없음>
 - 충족하는 기준: C1
 
 ## 6. 건드리지 않는 것
@@ -134,6 +137,7 @@ Facts from repo_map and code_impact, one a line, each with its source as `file:l
 - Files: <path; (new file) after a new one>
 - Change:
 - Check: <command or test>
+- Harm check: <how to see that the harm is gone after the fix; none when the step fixes no harm>
 - Meets: C1
 
 ## 6. Not touched
@@ -224,7 +228,7 @@ def parse(text: str) -> dict:
         m = STEP.match(line)
         if m:
             steps.append({"id": m.group(1).upper(), "title": m.group(2).strip(), "line": no,
-                          "files": "", "change": "", "check": "", "meets": "", "file_lines": []})
+                          "files": "", "change": "", "check": "", "harm": "", "meets": "", "file_lines": []})
             field = None
             continue
         if not steps:
@@ -323,7 +327,8 @@ def _parts(tok: str) -> list:
 
 
 # ------------------------------------------------------------------ checking
-def check(repo: Path, cfg: dict, path: Path) -> dict:
+def check(repo: Path, cfg: dict, path: Path, opened=None) -> dict:
+    """opened: the files this conversation has looked into (claims.Opened), None when that is not known."""
     text = decode(path.read_bytes())
     p = parse(text)
     rows, problems, warnings, notes = [], [], [], []
@@ -390,6 +395,13 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
                     covered[cid].append(s["id"])
             else:
                 problems.append(t("plan.p.unknowncrit", s["id"], cid))
+    no_harm = [s["id"] for s in steps if not _filled(s["harm"])]
+    if no_harm:
+        warnings.append(t("plan.w.harm", ", ".join(no_harm[:8]) + (" ..." if len(no_harm) > 8 else "")))
+    zero = [s["id"] for s in steps if ZERO_PASSES.search(s["change"] + " " + s["check"]) and SEARCHES.search(s["change"] + " " + s["check"])
+            and not CONTROL.search(s["change"] + " " + s["check"])]
+    if zero:
+        notes.append(t("plan.n.zero", ", ".join(zero[:8])))
     problems += bad_files
     row(t("plan.i.files"), not bad_files, t("plan.d.files", len(step_files), len(bad_files)))
     uncovered = [c for c, by in covered.items() if not by]
@@ -404,7 +416,7 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
     file_names = {part for f in files for part in (*f.split("/"), os.path.splitext(f)[0].rsplit("/", 1)[-1])}
     for n in (2, 3, 4, 5, 6, 7):
         for no, line in p["sections"].get(n, {}).get("rows", []):
-            if FIELD.match(line) and FIELD.match(line).group(1).lower() in ("확인", "check"):
+            if FIELD.match(line) and FIELD_KEY.get(re.sub(r"\s+", "", FIELD.match(line).group(1).lower())) in ("check", "harm"):
                 continue
             for m in re.finditer(r"`([^`\n]+)`", line):
                 tok = m.group(1).strip()
@@ -448,6 +460,9 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
         problems.append(t("plan.p.reason"))
     row(t("plan.i.options"), len(real) >= 2 and _filled(_body(p["sections"].get(4))), t("plan.d.options", len(real)))
 
+    # what the plan calls unused or removes, next to the records and the assets; files it changes unseen
+    _claims(repo, cfg, text, opened, [f for _, f in step_files], problems, warnings, notes)
+
     # files tied to the plan's files that the plan never mentions
     try:
         from . import repomap
@@ -479,6 +494,47 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
                                                                 p["sections"].get(6, {}).get("rows", []) if x.strip()))
                           if "/" in fp or "." in fp],
             "text": text}
+
+
+# "0 hits: go on" as a gate, without a look whether that search can find anything at all
+ZERO_PASSES = re.compile(r"(?:0\s*(?:건|곳|개)|없|안\s*나오)\w{0,4}면|\b(?:if|when|once)\b[^.\n]{0,40}\b(?:no|zero|0|nothing|none)\b", re.I)
+SEARCHES = re.compile(r"검색|조회|찾|훑|\bgrep\b|\brg\b|findstr|\bsearch\w*|\blook(?:s|ing)?\s+(?:for|up)|\bscan\w*", re.I)
+CONTROL = re.compile(r"symbol_refs|devkit\s+refs|(?:확실|있는\s*것으로\s*아는|이미\s*쓰는|쓰이는\s*것이\s*확인된)[^.\n]{0,40}(?:먼저|이름|검색)|대조군|\b(?:known|control|sanity)\b", re.I)
+
+
+def _claims(repo: Path, cfg: dict, text: str, opened, step_files: list, problems: list, warnings: list, notes: list) -> None:
+    from . import claims, refs, repomap
+    try:
+        rest = left()
+        until = time.time() + (60.0 if rest is None else max(1.0, rest - 2.0))
+        named = claims.claimed(text)
+        sure = [n for n, v in named.items() if v["unused"] and not v["scoped"]]
+        if sure:
+            known = {re.split(r"::|\.", name)[-1] for rows in repomap.load(repo, cfg)["defs"].values() for _, _, name in rows}
+            sure = [n for n in sure if n.split("::")[-1] in known]
+        state = {n: claims.checked(repo, n) for n in sure}
+        none = [n for n in sure if not state[n]]
+        old = [n for n in sure if state[n] == "old"]
+        for key, rows in (("plan.p.norecord", none), ("plan.p.oldrecord", old)):
+            if rows:
+                problems.append(t(key, ", ".join("`%s`" % n for n in rows[:8]), refs.call_text(("symbol_refs", {"targets": rows[:refs.MAX_TARGETS]}))))
+        facts = claims.asset_facts(repo, text, until)
+        if facts:
+            used = {n: p for n, p in facts["users"].items() if not any(os.path.splitext(os.path.basename(x))[0] in text for x in p)}
+            if used:                                  # the plan does not name these assets
+                warnings.append(t("claims.assets", len(facts["types"]), len(used), "; ".join(
+                    "`%s` %s" % (n, claims._some([os.path.basename(x) for x in sorted(p)], 2)) for n, p in sorted(used.items())[:12])))
+            if facts["late"]:
+                rows = [n for n in facts["types"] if n not in facts["users"]]
+                warnings.append(t("claims.assets.late", facts["unread"], facts["of"], len(rows), refs.call_text(("symbol_refs", {"targets": rows[:refs.MAX_TARGETS]}))))
+        if opened is not None and not opened.unsure:
+            rows = [f for f in dict.fromkeys(step_files) if (repo / f).is_file() and f.lower().endswith(claims.SOURCE) and not opened.has(repo, f)]
+            if rows:
+                notes.append(t("claims.unopened", len(rows), claims._some(rows)))
+    except Timeout:
+        raise
+    except Exception as exc:                          # help beside the check, never a reason that it fails
+        notes.append(t("plan.n.noclaims", exc))
 
 
 def render(res: dict, label: str) -> str:

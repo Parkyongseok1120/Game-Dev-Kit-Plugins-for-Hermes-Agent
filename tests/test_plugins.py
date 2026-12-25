@@ -1,4 +1,4 @@
-"""Portable automated test suite for Hermes Game Dev-Kit Plugins (v0.4.2).
+"""Portable automated test suite for Hermes Game Dev-Kit Plugins (v0.4.3).
 
 Runs on Windows, macOS, and Linux using Python's standard library unittest.
 Tests:
@@ -1751,13 +1751,13 @@ class TestDeletedTypesAndIncludes(_Game):
         _git(self.r, "mv", "Source/Game/Item.h", "Source/Game/ItemRow.h")
         self.assertNotIn("CoreRedirects", self.commit())
 
-    def engine(self):
-        e = self.box / "UE_5.8"
+    def engine(self, minor=8):
+        e = self.box / ("UE_5.%d" % minor)
         for rel in ("Engine/Build/Build.version", "Engine/Source/Runtime/Core/Public/CoreMinimal.h", "Engine/Source/Runtime/CoreUObject/Public/UObject/ObjectPtr.h",
                     "Engine/Source/Runtime/Launch/Resources/Version.h", "Engine/Source/Runtime/Engine/Classes/GameFramework/Actor.h",
                     "Engine/Plugins/FX/Niagara/Source/Niagara/Public/NiagaraSystem.h"):
             (e / rel).parent.mkdir(parents=True, exist_ok=True)
-            (e / rel).write_text('{"MajorVersion": 5, "MinorVersion": 8}' if rel.endswith(".version") else "#pragma once\n", encoding="utf-8")
+            (e / rel).write_text('{"MajorVersion": 5, "MinorVersion": %d}' % minor if rel.endswith(".version") else "#pragma once\n", encoding="utf-8")
         return e
 
     def after_write(self, rel, text):
@@ -1787,6 +1787,22 @@ class TestDeletedTypesAndIncludes(_Game):
         self.assertEqual(self.after_write("Source/Game/A.cpp", bad + "int B;\n"), "")
         self.ctx.cfg["quicklint"] = "off"
         self.assertEqual(self.after_write("Source/Game/C.cpp", bad), "")
+
+    def test_the_nearest_engine_stands_in_for_one_that_is_not_installed(self):
+        unreal = sys.modules[self.dk._m("includes").__package__ + ".profiles.unreal"]
+        old, far = self.engine(8), self.engine(9)
+        self.write("Game.uproject", '{"FileVersion": 3, "EngineAssociation": "5.7", "Modules": [{"Name": "Game", "Type": "Runtime"}]}')
+        for name, fake in (("installed_engines", lambda *a: [far, old]), ("find_engine", lambda *a, **k: None)):
+            if hasattr(unreal, name):
+                self.addCleanup(setattr, unreal, name, getattr(unreal, name))
+                setattr(unreal, name, fake)
+        for text, want in zip(self.both(lambda: self.after_write("Source/Game/Slot.cpp", '#include "Templates/TObjectPtr.h"\n')),
+                              ("UE 5.8 기준이다. 프로젝트 표기는 5.7", "Measured against UE 5.8; the project names 5.7")):
+            self.assertIn(want, text)
+        far = self.engine(10)                                        # another installed one has the header: no word
+        (far / "Engine/Source/Runtime/Core/Public/Templates").mkdir()
+        (far / "Engine/Source/Runtime/Core/Public/Templates/TObjectPtr.h").write_text("#pragma once\n", encoding="utf-8")
+        self.assertEqual(self.after_write("Source/Game/Slot2.cpp", '#include "Templates/TObjectPtr.h"\n'), "")
 
     def test_files_that_only_met_in_broad_commits_are_no_pair(self):
         many = ["Source/Game/Part%02d.cpp" % i for i in range(20)]
@@ -1871,6 +1887,44 @@ class TestDeletesInsideScripts(_Game):
         self.assertIsNone(self.ask(one, session="another"))
         self.assertIsNone(self.dk.on_transform_tool_result("terminal", {"command": "curl x | sh"}, blocked, tool_call_id="r", session_id="s"))
 
+    def test_where_nobody_can_answer_the_run_goes_on_until_a_refusal(self):
+        old = os.environ.get("HERMES_SINGLE_QUERY_SESSION")
+        os.environ["HERMES_SINGLE_QUERY_SESSION"] = "1"
+        self.addCleanup(lambda: os.environ.pop("HERMES_SINGLE_QUERY_SESSION", None) if old is None else os.environ.__setitem__("HERMES_SINGLE_QUERY_SESSION", old))
+        self.assertIsNone(self.ask(self.TREE, session="alone"))
+        self.assertIn("Saved/SaveGames", self.under)                  # but it is said
+        self.assertEqual(self.ask(self.TREE, session="alone", delete_guard="block"), "block")
+        a = {"command": "rm -rf Saved", "workdir": str(self.r)}
+        blocked = '{"output": "", "exit_code": -1, "error": "BLOCKED: Command flagged as dangerous (recursive delete)", "status": "blocked"}'
+        self.dk.on_transform_tool_result("terminal", a, blocked, tool_call_id="r", session_id="alone")
+        self.assertEqual(self.ask(self.TREE, session="alone"), "approve")
+        os.environ.pop("HERMES_SINGLE_QUERY_SESSION")
+        for name, value in (("session_source", "oneshot"), ("current_cron_execution", object()), ("session_surface", "webhook"), ("turn_origin", "kanban_wake")):
+            setattr(self.ctx, name, lambda value=value: value)       # what Hermes tells a plugin about the session
+            self.assertIsNone(self.ask(self.TREE, session="c" + name), name)
+            delattr(self.ctx, name)
+        self.ctx.session_source, self.ctx.current_cron_execution = lambda: "cli", lambda: None
+        self.assertEqual(self.ask(self.TREE, session="person"), "approve")
+        del self.ctx.session_source, self.ctx.current_cron_execution
+
+    def test_a_script_file_of_this_conversation_is_read_when_it_runs(self):
+        gone, own = self.r / "tools/clean.py", self.box / "own.py"
+        for path, text in ((gone, "import shutil\nshutil.rmtree('Saved')\n"), (own, "import tempfile, shutil\nd = tempfile.mkdtemp()\nshutil.rmtree(d)\n")):
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        self.assertIsNone(self.ask("python tools/clean.py", session="w"))   # it was there before: not known
+        for path in (gone, own):
+            self.dk.on_pre_tool_call("write_file", {"path": str(path), "content": "x"}, tool_call_id="w", session_id="w")
+        self.assertEqual(self.ask("python tools/clean.py", session="w"), "approve")
+        self.assertEqual(self.ask("cd Source/.. && python3 ./tools/clean.py --now", session="w"), "approve")
+        self.assertIsNone(self.ask("cd tools && python3 clean.py", session="w"))     # there is no tools/Saved
+        self.assertIsNone(self.ask("python \"%s\"" % own.as_posix(), session="w"))
+        self.assertIsNone(self.ask("cat tools/clean.py", session="w"))
+        self.assertIsNone(self.ask("python tools/clean.py", session="w2"))
+        self.ask("cat > tools/two.py <<'E'\nimport shutil\nshutil.rmtree('Saved')\nE", session="h")
+        (self.r / "tools/two.py").write_text("import shutil\nshutil.rmtree('Saved')\n", encoding="utf-8")
+        self.assertEqual(self.ask("python tools/two.py", session="h"), "approve")
+
     def test_very_long_commands_and_messages_stay_fast(self):
         t0 = time.monotonic()
         for command in ("python -c \"" + "'a' " * 20000 + "rmtree(\"", "node -e \"rimraf" + "/" * 40000 + "\"", "node -e \"" + "unlinkSync('a');" * 3000 + "\"",
@@ -1880,6 +1934,236 @@ class TestDeletesInsideScripts(_Game):
             self.dk._m("refs").hint(message)
         self.dk._m("includes").included('#include "a.h"\n' * 30000)
         self.assertLess(time.monotonic() - t0, 5)
+
+
+class TestPlansAgainstTheRecord(_Game):
+    """What a plan or an answer says, next to the files and to the tool calls that were really made."""
+    ASK = "이 프로젝트의 구조적인 문제점을 찾아서 개선 계획을 세워줘"
+    FILL = "\n\n배경: " + "이 문단은 계획의 배경을 적은 평범한 글이다. " * 30
+
+    def setUp(self):
+        super().setUp()
+        self.write("Source/Game/Hero.cpp", '#include "Hero.h"\n' + "// a body that is long enough to say something\n" * 8 + "void AHero::Jump() {}\n")
+        self.write("Source/Game/Lamp.h", "#pragma once\nUCLASS()\nclass GAME_API ALamp : public AActor\n{\n    GENERATED_BODY()\n    void Glow();\n};\n" + "// lamp\n" * 40)
+        self.write("Source/Game/Lamp.cpp", '#include "Lamp.h"\n' + "// lamp body\n" * 30 + "void ALamp::Glow() {}\nvoid Light() { Glow(); }\n")
+        self.save("lamp")
+
+    def turn(self, session, message=None, history=None, turn=None):
+        self.dk.on_pre_llm_call(session_id=session, turn_id=turn or session, user_message=message or self.ASK, conversation_history=history)
+
+    def use(self, session, tool, **args):
+        self.dk.on_pre_tool_call(tool, args, tool_call_id="t", session_id=session, turn_id=session)
+        self.dk.on_transform_tool_result(tool, args, "{}", tool_call_id="t", session_id=session)
+
+    def answer(self, session, text, turn=None):
+        """What is added under the answer."""
+        out = self.dk.on_transform_llm_output(response_text=text + self.FILL, session_id=session, turn_id=turn or session)
+        return "" if out is None else out[len((text + self.FILL).rstrip()):]
+
+    def test_a_type_called_unused_or_removed_that_assets_use_is_named(self):
+        for i, claim in enumerate(("- `AHero`는 참조 0건이라 고아입니다.", "- AHero is unused (dead code).", "1. `AHero`를 삭제한다.", "- `Hero` 클래스는 소비자가 없습니다.",
+                                   "- `AHero`: Source에서는 0건입니다.", "[S1] AHero 제거\n- 이유: 정리",
+                                   "### 삭제할 클래스\n- `AHero`: 중복", "- 삭제 대상 (논리만): Game의 클래스 2개 (Other, AHero, .h/.cpp 각)", "- `AHero`는 새 것과 겹치므로, 삭제한다.",
+                                   "- Remove ALamp2, AHero and update the docs.")):
+            def one():
+                sid = "a%d%s" % (i, self.ctx.cfg["lang"])
+                self.turn(sid)
+                return self.answer(sid, "## 계획\n" + claim)
+            for text in self.both(one):
+                self.assertIn("BP_Hero.uasset", text, claim)
+        self.turn("none")
+        text = self.answer("none", "## 계획\n- `FItemRow`는 사용되지 않습니다.")
+        self.assertNotIn("uasset", text)
+        self.assertRegex(text, r"에셋 \d+개에서 찾아봤다: 쓰는 에셋 0개")
+
+    def test_a_function_called_unused_that_code_calls_is_named(self):
+        self.turn("f")
+        text = self.answer("f", "## 계획\n- `ALamp::Glow`는 아무도 호출하지 않습니다.")
+        self.assertIn("Source/Game/Lamp.cpp", text)
+
+    def test_files_to_change_that_were_never_opened_are_listed(self):
+        plan = "## 단계\n1. `Source/Game/Hero.cpp`를 수정한다.\n2. `Lamp.h/.cpp`에 버튼을 추가한다.\n3. `Item.h`는 그대로 둔다.\n4. `Source/Game/New.cpp`를 추가한다."
+        plan += "\n5. 확인(수정 전 검색): Jump는 Item.h:4에서만 불린다.\n6. Item.h:4에서 읽는 값을 `Hero.cpp`에 추가한다."
+
+        def one(sid, *calls, text=plan):
+            self.turn(sid)
+            for tool, args in calls:
+                self.use(sid, tool, **args)
+            return self.answer(sid, text)
+        text = one("n1", ("terminal", {"command": "cat Source/Game/Hero.cpp | head -5", "workdir": str(self.r)}))
+        self.assertIn("Lamp.h", text)
+        self.assertIn("Lamp.cpp", text)
+        for no in ("Hero.cpp", "Item.h", "New.cpp"):
+            self.assertNotIn(no, text)
+        self.assertIn("Hero.cpp", one("n2", ("terminal", {"command": "grep -rn Jump Source/Game/Hero.cpp | head", "workdir": str(self.r)})))     # a hit list is no reading
+        for i, calls in enumerate(([("read_file", {"path": str(self.r / "Source/Game" / f)}) for f in ("Hero.cpp", "Lamp.h", "Lamp.cpp")],
+                                   [("terminal", {"command": "cd Source/Game && sed -n 1,80p Hero.cpp && tail -n 20 Lamp.*", "workdir": str(self.r)})],
+                                   [("terminal", {"command": "for f in Hero.cpp Lamp.h Lamp.cpp; do cat Source/Game/$f; done", "workdir": str(self.r)})],
+                                   [("execute_code", {"code": "for f in ('Hero.cpp','Lamp.h','Lamp.cpp'):\n    print(open('Source/Game/'+f).read())"})],
+                                   [("terminal", {"command": "git ls-files | xargs cat", "workdir": str(self.r)})],                              # not known which: silent
+                                   [("delegate_task", {"goal": "read the code"})])):
+            self.assertEqual(one("y%d" % i, *calls), "", calls)
+
+    def test_what_was_opened_before_this_process_counts(self):
+        plan = "## 단계\n1. `Source/Game/Hero.cpp`를 수정한다."
+        call = {"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "read_file", "arguments": json.dumps({"path": str(self.r / "Source/Game/Hero.cpp")})}}]}
+        self.turn("old", history=[{"role": "user", "content": "x"}, call])
+        self.assertEqual(self.answer("old", plan), "")
+        self.turn("cut", history=[{"role": "user", "content": "[CONTEXT COMPACTION] earlier turns"}])
+        self.assertEqual(self.answer("cut", plan), "")
+        self.turn("new", history=[{"role": "user", "content": "x"}])
+        self.assertIn("Hero.cpp", self.answer("new", plan))
+
+    def test_whole_structure_answers_say_how_many_of_the_largest_files_were_opened(self):
+        for i in range(40):
+            self.write("Source/Game/Part%02d.cpp" % i, "// %d\n" % i + "int x;\n" * (50 + i))
+        self.write("Plugins/Bought/Bought.uplugin", '{"FileVersion": 3, "MarketplaceURL": "com.epicgames.launcher://ue/marketplace/product/1"}')
+        self.write("Plugins/Bought/Source/Big.cpp", "int y;\n" * 900)
+        self.save("parts")
+        for text in self.both(lambda: (self.turn("w" + self.ctx.cfg["lang"]), self.use("w" + self.ctx.cfg["lang"], "read_file", path=str(self.r / "Source/Game/Part39.cpp")),
+                                       self.answer("w" + self.ctx.cfg["lang"], "## 문제\n- 모듈 경계가 흐리다."))[-1]):
+            self.assertIn("10", text)
+            self.assertIn("Part38.cpp", text)
+            self.assertNotIn("Part39.cpp", text)
+            self.assertNotIn("Big.cpp", text)
+
+    def test_ordinary_answers_get_nothing(self):
+        claim = "- `AHero`는 참조 0건입니다.\n- `Source/Game/Hero.cpp`를 수정한다."
+        self.turn("o1", "AHero가 뭐 하는 클래스야?")
+        self.assertEqual(self.answer("o1", claim), "")
+        self.turn("o2")                                              # the model did the work in the same turn
+        self.use("o2", "write_file", path=str(self.r / "Source/Game/Lamp.h"), content="x")
+        self.assertEqual(self.answer("o2", claim), "")
+        self.ctx.cfg = {"lang": "ko", "answer_check": "off"}
+        self.turn("o3")
+        self.assertEqual(self.answer("o3", claim), "")
+        self.ctx.cfg = {"lang": "ko"}
+        self.use("o4", "read_file", path=str(self.r / "Source/Game/Lamp.cpp"))
+        self.turn("o4")
+        for fine in ("- `GetNetMode`는 사용되지 않습니다.", "- `ALamp`는 `AHero`를 참조하지 않습니다.", "- `AHero`는 `BP_Hero`에서 쓰인다.", "- `AHero`는 삭제하지 않는다.",
+                     "- AHero에서 사용하지 않는 include가 0건이다.", "- AHero를 삭제하면 에셋이 깨진다.",
+                     "- 범위 밖: AHero 분해, Cast 제거, GetAllActors 교체", "- `ALamp2`를 삭제하고 `AHero`를 옮긴다.", "- Delete ALamp2 and rename AHero.",
+                     "- 빌드 + 삭제 클래스 grep 0건 + AHero 에디터 로드 확인", "- AHero는 IsDead일 때 OnDeath를 부른다.", "### AHero 제거하지 않음\n- `AHero`: 유지",
+                     "### [문제 4] 유지할 코드와 죽은 코드가 섞여 있다\n- `AHero`: 근거", "### ALamp2 제거\n- `AHero`가 그 일을 맡는다."):
+            self.assertEqual(self.answer("o4", "## 계획\n" + fine), "", fine)
+
+    def test_no_time_for_the_assets_is_said(self):
+        ai, dt = self.dk._m("assetindex"), self.dk._m("deltypes")
+        real, warm = ai.Index.update, dt.warm
+        ai.Index.update = lambda s, paths, deadline, *a, **k: real(s, paths, 0, *a, **k)
+        dt.warm = lambda *a, **k: False
+        self.addCleanup(setattr, ai.Index, "update", real)
+        self.addCleanup(setattr, dt, "warm", warm)
+        self.turn("late")
+        text = self.answer("late", "## 계획\n- `AHero`는 참조 0건입니다.")
+        self.assertIn("에셋 확인 안 끝남", text)
+        self.assertIn('"targets": ["AHero"]', text)
+
+    # ---- plan_check
+    def plan(self, facts="", change="점프 높이를 바꾼다", check="python build.py", harm="PIE에서 점프 높이가 200인지 본다"):
+        plan, config = self.dk._m("plan"), self.dk._m("config")
+        repo = self.dk._repo_of(str(self.r))
+        path = plan.new(repo, config.load(repo), "jump")
+        src = path.read_text(encoding="utf-8")
+        src = re.sub(r"- <사실 한 줄과 근거>", lambda m: facts or "- 점프는 `Source/Game/Hero.cpp`에 있다", src)
+        src = re.sub(r"### S1\. .*?(?=\n## 6)", lambda m: "### S1. 점프\n- 파일: `Source/Game/Hero.cpp`\n- 바꾸는 것: %s\n- 확인: %s\n%s- 충족하는 기준: C1\n" % (
+            change, check, "" if harm is None else "- 피해 확인: %s\n" % harm), src, flags=re.S)
+        path.write_text(src, encoding="utf-8")
+        return repo, config.load(repo), path
+
+    def told(self, opened=None, **k):
+        repo, cfg, path = self.plan(**k)
+        res = self.dk._m("plan").check(repo, cfg, path, opened)
+        return {k: "\n".join(res.get(k) or []) for k in ("problems", "warnings", "notes")}
+
+    def test_plan_check_wants_a_record_for_unused(self):
+        said = "- `AHero`는 참조 0건이다"
+        res = self.told(facts=said)
+        self.assertIn("찾아본 기록이 없다", res["problems"])
+        self.assertIn('"targets": ["AHero"]', res["problems"])
+        self.assertIn("BP_Hero.uasset", res["warnings"])
+        refs, repo = self.dk._m("refs"), self.dk._repo_of(str(self.r))
+        refs.symbol_refs(repo, self.dk._load_cfg(repo), "AHero")
+        self.assertNotIn("찾아본 기록이 없다", self.told(facts=said)["problems"])
+        later = time.time() + 60
+        os.utime(self.write("Source/Game/Hero.h", self.HERO + "// more\n"), (later, later))
+        self.assertIn("파일이 바뀌었다", self.told(facts=said)["problems"])
+        scoped = self.told(facts="- `ALamp`는 C++에서 사용되지 않는다")
+        self.assertNotIn("기록이 없다", scoped["problems"])
+
+    def test_several_names_in_one_call_leave_a_record_each(self):
+        self.dk._symbol_refs({"targets": ["AHero", "ALamp"], "repo": str(self.r)}, session_id="m")
+        refs, repo = self.dk._m("refs"), self.dk._repo_of(str(self.r))
+        for name in ("AHero", "ALamp"):
+            self.assertIsNotNone(refs.record(repo, "refs", name), name)
+
+    def test_plan_check_on_searches_harm_and_unopened_files(self):
+        res = self.told(change="에셋에서 `AHero`를 검색해 0건이면 삭제를 진행한다", harm=None)
+        self.assertIn("0건이면 진행", res["notes"])
+        self.assertIn("피해 확인", res["warnings"])
+        for text in ("problems",):
+            self.assertNotIn("피해 확인", res[text])
+        fine = self.told(change="있는 게 확실한 이름 하나로 먼저 검색해 보고, `AHero`를 검색해 0건이면 진행한다")
+        self.assertNotIn("0건이면 진행", fine["notes"])
+        self.assertNotIn("피해 확인", fine["warnings"])
+        self.assertNotIn("피해 확인", self.told(harm="해당 없음")["warnings"])
+        claims = self.dk._m("claims")
+        opened = claims.Opened()
+        self.assertIn("열어 보지 않은 것 1개", self.told(opened)["notes"])
+        opened.call("read_file", {"path": "Source/Game/Hero.cpp"}, str(self.r))
+        self.assertNotIn("열어 보지 않은", self.told(opened)["notes"])
+
+    def test_the_plan_request_says_how_to_check_harm_and_searches(self):
+        for want, lang in (("피해가 사라졌는지", "ko"), ("harm is gone", "en")):
+            self.ctx.cfg = {"lang": lang}
+            text = (self.dk.on_pre_llm_call(session_id="h" + lang, turn_id="h" + lang, user_message=self.ASK) or {}).get("context") or ""
+            self.assertIn(want, text)
+        self.ctx.cfg = {"lang": "ko"}
+
+    def test_long_answers_stay_fast(self):
+        claims = self.dk._m("claims")
+        t0 = time.monotonic()
+        for text in ("- `AHero`는 " * 20000, "a" * 200000, "참조 " * 60000, "| a.cpp " * 20000 + "수정", "if " * 40000 + "삭제", "(" * 50000 + "0건", "+" * 50000, "-" * 50000, "./" * 30000, "A::" * 20000):
+            claims.claimed(text)
+            claims.to_change(text)
+            claims.Opened().call("execute_code", {"code": "open(" + text}, str(self.r))
+        self.assertLess(time.monotonic() - t0, 5)
+
+
+class TestSameNameProjects(unittest.TestCase):
+    """unreal-autoindex: which copy is meant, and notes that stay true without the tool."""
+
+    def setUp(self):
+        self.uai = _load("uai_copies", PLUGINS / "unreal-autoindex" / "__init__.py")
+        td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(td.cleanup)
+        self.main, self.copy, self.other = (self.project(Path(td.name).resolve() / d, n) for d, n in (
+            ("JRPGMainGame", "JRPG"), ("copy", "JRPG"), ("Latency", "Latency_Combat")))
+        self.uai._catalog = lambda: [self.main, self.other]
+
+    def project(self, folder, name):
+        folder.mkdir(parents=True)
+        (folder / (name + ".uproject")).write_text('{"EngineAssociation": "5.8"}', encoding="utf-8")
+        return folder / (name + ".uproject")
+
+    def pick(self, text, here=None):
+        return self.uai.detect_projects(text, workspace_dir=here and here.parent, workspace_uproject=here)[0]
+
+    def test_the_copy_of_the_working_folder_comes_first(self):
+        self.assertEqual(self.pick("JRPG.uproject 구조를 분석해줘", self.copy), [self.copy])
+        self.assertEqual(self.pick("JRPG 프로젝트의 UFoo 클래스 구조", self.copy), [self.copy])
+
+    def test_a_folder_name_a_path_or_another_project_still_wins(self):
+        self.assertEqual(self.pick("JRPGMainGame 의 JRPG 클래스 구조", self.copy), [self.main])
+        self.assertEqual(self.pick("%s 를 봐 줘. JRPG 말이야" % self.main, self.copy), [self.main])
+        self.assertEqual(self.pick("Latency_Combat 프로젝트의 UFoo 클래스", self.copy), [self.other])
+        self.assertEqual(self.pick("JRPG.uproject 구조를 분석해줘"), [self.main])
+        self.assertEqual(self.pick("JRPG.uproject 구조를 분석해줘", self.other), [self.main])
+
+    def test_notes_promise_nothing_that_needs_a_tool(self):
+        for text in (self.uai._note_started(self.copy, "오래되어"), self.uai._note_running({"projectName": "JRPG", "startedAt": time.time()}), self.uai._tool_guide()):
+            self.assertIn("이 대화에 없는 도구라는 오류가 나오면", text)
+            self.assertNotIn("이어서 답할게요", text)
 
 
 if __name__ == "__main__":

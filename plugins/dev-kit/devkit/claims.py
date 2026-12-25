@@ -1,0 +1,486 @@
+"""What a plan or an answer claims, next to the files and to the tool calls that were really made.
+
+  A. "nobody uses X", "X is removed"   -> who uses X, the assets too: a build does not notice an asset that loses its class
+  D. "change file F"                   -> F was never opened in this conversation
+
+Both rest on files and on the record of tool calls, not on how a model words things. The wording decides only which
+names and files are looked at, so what cannot be told for sure is given as a fact to look at, never as an error.
+"""
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import time
+from pathlib import Path
+
+from . import answercheck, config, deltypes, folder, gate, refs, repomap
+from .gitio import run_git, tracked
+from .msg import t
+from .util import decode, native_path
+
+# ------------------------------------------------------------------ the words of a claim
+NEGATIVE = re.compile(                                # also used by `review check`
+    r"(?:호출|참조|사용|구독|읽|불리|쓰이|쓰는|부르는|등록|연결|대입)[^.\n]{0,12}?(?:없|않|전무|0\s*건|0\s*곳|0건|0곳)|"
+    r"(?:에서|에서는|에는)\s*(?:참조\s*)?0\s*(?:건|곳|회)(?!\s*(?:의\s*)?(?:실패|오류|경고|에러))|(?:소비자|소비처|사용처|호출자|호출부|참조처)[가는은이도]?\s*(?:전혀\s*)?(?:없|0\s*(?:건|곳|개))|"
+    r"고아(?!원)|미사용|죽은\s*(?:코드|클래스|타입|함수|에셋|구현|시스템)|"
+    r"\b(?:dead\s+(?:code|class(?:es)?|types?|functions?|assets?)|unused|unreferenced|orphan(?:ed)?)\b|never\s+(?:called|used|read|invoked|referenced)|no\s+(?:callers?|consumers?|references?|usages?|users?)\b|"
+    r"(?:not|n't)\s+(?:ever\s+)?(?:called|used|read|invoked|referenced)\b|\b(?:0|zero)\s+(?:callers?|references?|usages?|uses|hits)\b|"
+    r"(?:nothing|nobody|no\s+one|no\s+code)\s+(?:ever\s+)?(?:calls|uses|reads|invokes|references)\b|"
+    r"(?:한\s*번도|아무도|어디에도|어디서도)[^.\n]{0,16}?(?:않|없)", re.I)
+# "X does not use Y" is about X, not a claim that nobody uses Y
+_ACTIVE = re.compile(r"(?:참조|사용|호출|구독|등록|연결|대입)(?:은|는|을|를|도)?\s*(?:하지|할|한\s*적)\s*(?:않|못|말|수|없)|읽지\s*(?:않|못|말)|쓰지\s*(?:않|못|말)|"
+                     r"\b(?:does|do|did|should|must|can|will)(?:\s+not|n't)\s+(?:use|call|read|reference)\b", re.I)
+# the part of NEGATIVE that says "nobody uses it"; "not registered", "not read" say something else
+_USE = re.compile(r"호출|참조|사용|불리|쓰이|쓰는|부르는|소비|고아|죽은|0\s*(?:건|곳|회)|dead|unused|unreferenced|orphan|use[sd]?\b|usages?|call|invoke|references?|consumer|hits", re.I)
+_NOBODY = re.compile(r"아무도|아무\s*(?:데|곳)|누구도|어디에도|어디서도|어디에서도|어느\s*곳|한\s*번도|\b(?:nobody|nothing|no\s+one)\b", re.I)
+_REMOVE = re.compile(r"(?:삭제|제거)(?:$|[\s:.,)]|한다|합니다|할|하고|하며|하기|함|대상|후보)|지운다|지웁니다|지우고|지울|없앤다|없앱니다|없애고|걷어낸다|걷어냅니다|"
+                     r"\b(?:delete[sd]?|deleting|remov(?:e[sd]?|al|ing)|drop(?:s|ped|ping)?|get\s+rid\s+of)\b", re.I)
+_CHANGE = re.compile(r"수정|변경|추가|삭제|제거|교체|고친다|고칩|고치고|고칠|바꾼다|바꿉|바꾸고|바꿀|지운다|지웁|지우고|지울|옮긴다|옮깁|옮기고|옮길|이동|분리|통합|나눈다|나눕|"
+                     r"합친다|합칩|줄인다|줄입|"
+                     r"\b(?:modif(?:y|ies)|chang(?:e|es|ing)|edit(?:s|ing)?|updat(?:e|es|ing)|delet(?:e|es|ing)|remov(?:e|es|ing)|replac(?:e|es|ing)|"
+                     r"renam(?:e|es|ing)|mov(?:e|es|ing)|split(?:s|ting)?|merg(?:e|es|ing)|add(?:s|ing)?|fix(?:es|ing)?|rewrit(?:e|es|ing)|extract(?:s|ing)?|refactor(?:s|ing)?)\b", re.I)
+_BEFORE = re.compile(r"(?:수정|변경|추가|삭제|제거|교체|이동|분리|통합)\s*(?:전|후|시|이력|여부|없)(?![가-힣])|\b(?:before|after)\s+\w+ing\b", re.I)
+_FROM = re.compile(r"[`'\")]*(?::\d[\d,:~-]*)?[`'\")]*\s?에서(?:만(?!\s*(?:수정|변경|추가|삭제|제거))|[^,.\n]{0,20}?(?:호출|불리|불린|쓰이|쓰인|참조|사용|읽|확인))")
+_NOT = re.compile(r"않|안\s*됩|안\s*된|말고|말\s*것|금지|없이|유지|제외|그대로|남긴|남겨|\bnot\b|n't\b|\bnever\b|\bwithout\b|\bkeep(?:s|ing)?\b|\bleave\b|\bexclud\w+|\bexcept\b|\buntouched\b", re.I)
+_IF = re.compile(r"\w{0,12}(?:하면|되면|고치면|바꾸면|지우면|옮기면|없애면)|\b(?:if|when|once|unless)\b[^,.]*", re.I)
+_SCOPE = re.compile(r"(?:에서|에는|내부|안에|안의|외부|바깥|밖)|\bC\+\+|Source|소스|코드(?:에|상|만)|말고|외에|\b(?:in|inside|within|outside|besides|except|from)\b", re.I)
+# the place of a use, not the thing that is not used: "FooB에서", "in FooB"
+_PLACE_AFTER = re.compile(r"[`'\")\]]*\s?(?:에서|에는|에게|의|와|과|로|으로|처럼|보다|대신|쪽)(?![A-Za-z])")
+_PLACE_BEFORE = re.compile(r"\b(?:in|inside|within|by|from|of|with|into|to|vs\.?|like|than)\s+[`'\"(]*$", re.I)
+
+HEAD = re.compile(r"^\s*(?:#{1,6}\s|\[[^\]\n]{1,40}\]\s*\S|\*\*[^*\n]+\*\*\s*:?\s*$)")
+BULLET = re.compile(r"^\s*(?:[-*•▪]|\d{1,2}[.)])\s+")
+RULE = re.compile(r"^\s*(?:[=\-*_]{3,}|```.*|~~~.*)\s*$")
+SENTENCE = re.compile(r"(?<=[.!?。])\s+(?=\S)")
+NAME = re.compile(r"(?<![\w.\\:$<>-])([A-Za-z_]\w*(?:::[A-Za-z_]\w*)?)(?![\w/\\]|\.[A-Za-z]|::|-\w)", re.A)
+FILE = re.compile(r"(?<![\w./\\+@-])((?:[A-Za-z]:[\\/])?[\w./\\+@-]*[\w+-]\.(?:Build\.cs|Target\.cs|[A-Za-z]\w{0,9}))((?:\s?/\s?\.(?:h|hpp|cpp|cc|cs))*)(?![\w])", re.A)
+SOURCE = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".cs", ".py", ".pyw", ".gd", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".vue", ".svelte",
+          ".java", ".kt", ".kts", ".go", ".rs", ".swift", ".m", ".mm", ".rb", ".php", ".lua", ".dart", ".scala", ".usf", ".ush", ".hlsl", ".glsl", ".shader",
+          ".ps1", ".sh", ".ini", ".uproject", ".uplugin", ".toml", ".cmake", ".gradle", ".csproj", ".asmdef")
+MAX_TEXT = 60_000
+MAX_NAMES = 60
+SHOWN = 4
+
+
+def sentences(text: str) -> list:
+    """[(sentence, its heading)]: a bullet that goes on over several lines is one piece, code blocks are left out."""
+    out: list = []
+    heading, block, fenced = "", [], False
+
+    def flush():
+        if block:
+            out.extend((s.strip(), heading) for s in SENTENCE.split(" ".join(block)) if s.strip())
+            block.clear()
+    for line in text[:MAX_TEXT].replace("\r\n", "\n").split("\n"):
+        if re.match(r"\s*(?:```|~~~)", line):
+            flush()
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        if not line.strip() or RULE.match(line):
+            flush()
+        elif HEAD.match(line):
+            flush()
+            heading = line.strip()
+            out.append((heading, heading))
+        elif BULLET.match(line) or line.lstrip().startswith("|"):
+            flush()
+            block.append(BULLET.sub("", line).strip())
+        else:
+            block.append(line.strip())
+    flush()
+    return out
+
+
+def _subjects(sentence: str) -> list:
+    """The names a sentence is about, without those that only say where."""
+    out = []
+    for m in NAME.finditer(sentence):
+        word = m.group(1)
+        quoted = sentence[m.start() - 1:m.start()] == "`" and word[:1].isupper()      # `Hero`: a word that is marked as a name
+        if len(word) < 4 or not (quoted or re.search(r"[a-z0-9][A-Z]|_|::|^[UAFEIT][A-Z][a-z]", word)):
+            continue
+        if _PLACE_AFTER.match(sentence, m.end()) or _PLACE_BEFORE.search(sentence[max(0, m.start() - 16):m.start()]):
+            continue
+        out.append(word)
+    return list(dict.fromkeys(out))
+
+
+_CLAUSE = re.compile(r"(?<=[,;])\s*|(?<=고)\s+|(?<=한 뒤)\s+|(?<=한 후)\s+|(?<=다음)\s+|(?<=지만)\s+|\s+(?:and|then|but)\s+(?=[a-z])|\s+[+→]\s+")
+_LEAD = re.compile(r"^[^:,]{0,40}:\s")
+_BARE = re.compile(r"[`'\"(\[*]*([\w./\\:-]+|및|와|과)[`'\")\]*]*(?:와|과|및|이랑|랑)?[.,;]*", re.A)
+_TOPIC = re.compile(r"[`'\")\]*]*(?:은|는|도)(?=\s)|[`'\")\]*]*\s+(?:is|are|has|was)\b")
+
+
+def _only_names(clause: str) -> bool:
+    got = [_BARE.fullmatch(w) for w in clause.split()]
+    return all(m and (m.group(1) in ("and", "or", "및", "와", "과") or re.search(r"[A-Z_]", m.group(1))) for m in got)
+
+
+def _targets(sentence: str, says) -> list:
+    """The names of a sentence that says(clause) is true of: "split A, remove B, C" removes B and C and not A."""
+    lead = _LEAD.match(sentence)
+    if lead and not _subjects(lead.group(0)) and says(lead.group(0)):
+        return _subjects(sentence[lead.end():])       # "To be removed: A, B (C, D)"
+    out, waiting, topic, open_ = [], [], [], False
+    for part in _CLAUSE.split(sentence):
+        if not part.strip():
+            continue
+        names = _subjects(part)
+        if says(part):
+            out += waiting + names or ([] if names else topic)
+            first = min((part.find(n) for n in names), default=len(part))
+            open_ = says(part[:first])                 # the verb came first, so names that follow belong to it
+            waiting = []
+        elif names and _only_names(part):
+            out, waiting = (out + names, waiting) if open_ else (out, waiting + names)
+        else:
+            waiting, open_ = [], False
+        for n in names:
+            if _TOPIC.match(part, part.find(n) + len(n)):
+                topic = [n]
+    return list(dict.fromkeys(out))
+
+
+def _removes(clause: str) -> bool:
+    return bool(_REMOVE.search(_IF.sub(" ", clause))) and not _NOT.search(clause)
+
+
+def unused_claim(sentence: str) -> bool:
+    return any(_USE.search(m.group(0)) for m in NEGATIVE.finditer(sentence if _NOBODY.search(sentence) else _ACTIVE.sub(" ", sentence)))
+
+
+def claimed(text: str) -> dict:
+    """{name: {"unused": the claim names no limits, "scoped": it does, "remove": it is to go}}"""
+    out: dict = {}
+    for s, heading in sentences(text):
+        unused = _targets(s, unused_claim) if unused_claim(s) else []
+        remove = _targets(s, _removes) if _REMOVE.search(s) else []
+        if heading != s and len(heading) <= 50 and not _subjects(heading) and not _NOT.search(heading) and not _NOT.search(s):      # "## Classes to remove" over "- `AHero`: ..."
+            first = _subjects(s)[:1]
+            if first and s.lstrip("`'\"*([").startswith(first[0]):
+                remove = remove or (first if _removes(heading) else [])
+                unused = unused or (first if unused_claim(heading) else [])
+        for name in dict.fromkeys(unused + remove):
+            row = out.setdefault(name, {"unused": False, "scoped": False, "remove": False})
+            row["remove"] |= name in remove
+            if name in unused:                         # in a list it is not sure whom "the latter two" means
+                row["scoped" if _SCOPE.search(s) or len(unused) > 2 else "unused"] = True
+    return out
+
+
+def to_change(text: str) -> list:
+    """The file mentions of sentences that announce a change, in order."""
+    out: list = []
+    for s, _ in sentences(text):
+        if _NOT.search(s) or not _CHANGE.search(_BEFORE.sub(" ", _IF.sub(" ", s))):
+            continue
+        for m in FILE.finditer(s):
+            if _FROM.match(s, m.end()):
+                continue                               # "called in A.cpp:290": where something is, not what changes
+            path = m.group(1).replace("\\", "/")
+            out.append(path)
+            out += [os.path.splitext(path)[0] + e for e in re.findall(r"\.\w+", m.group(2) or "")]
+    return [p for p in dict.fromkeys(out) if p.lower().endswith(SOURCE)]
+
+
+# ------------------------------------------------------------------ D. which files were opened
+_READERS = {"cat", "head", "tail", "sed", "less", "more", "bat", "batcat", "nl", "tac", "type", "gc", "get-content", "awk", "gawk", "view", "vim", "nano", "code", "diff", "cut"}
+_GREPS = {"grep", "egrep", "fgrep", "rg", "ag", "findstr", "select-string", "sls"}
+_LITERAL = re.compile(r"(?<![\w./\\+@:~-])[\w./\\+@:~-]*[\w+-]\.[A-Za-z]\w{0,9}", re.A)
+_READS_CODE = re.compile(r"open\s*\(|read_text|read_bytes|readFile|read_file|Get-Content|\bgc\b|ReadAll", re.I)
+_OWN = {"repo_map", "code_impact", "symbol_refs", "shared_state", "plan_check", "dev_status", "ue_log_tail"}
+CONTEXT = 5                                            # grep with this many lines around a hit shows the code itself
+
+
+class Opened:
+    """The files a conversation has looked into, from its tool calls."""
+
+    def __init__(self):
+        self.files: set = set()                        # normal absolute paths
+        self.tails: set = set()                        # paths whose folder is not sure, lower case
+        self.globs: list = []
+        self.unsure = False                            # something read files that cannot be told from the call
+
+    def _add(self, word: str, here: str, sure: bool = True) -> None:
+        path = native_path(word.strip().strip("\"'"))
+        if "$" in path:                                # $ROOT/Source/x.cpp: the part after the variable
+            path, sure = re.sub(r"^.*\$[^/\\]*[/\\]?", "", path), False
+        if not path or path.startswith("-") or len(self.files) + len(self.tails) > 5000:
+            return
+        if re.search(r"[*?\[]", path):
+            if len(self.globs) < 200:
+                self.globs.append((path if os.path.isabs(path) or not sure else os.path.join(here, path)).replace("\\", "/").lower())
+        elif os.path.isabs(path) or sure:
+            self.files.add(os.path.normcase(os.path.normpath(os.path.join(here, path))))
+        else:
+            self.tails.add(re.sub(r"^(?:\.\.?/)+", "", path.replace("\\", "/")).lower())
+
+    def has(self, repo, rel: str) -> bool:
+        full = os.path.normcase(os.path.normpath(os.path.join(str(repo), rel)))
+        slash = full.replace("\\", "/").lower()
+        return full in self.files or any(slash.endswith("/" + x) for x in self.tails) or any(
+            fnmatch.fnmatchcase(slash, g if "/" in g and (g[0] == "/" or g[1:2] == ":") else "*/" + g) for g in self.globs)
+
+    def call(self, tool: str, args, here: str) -> None:
+        """One tool call. here: the folder it runs in."""
+        if tool == "tool_call" and isinstance(args, dict):
+            for one in args.get("calls") if isinstance(args.get("calls"), list) else [args]:
+                if isinstance(one, dict) and one.get("name") != "tool_call":
+                    self.call(str(one.get("name") or ""), one.get("arguments"), here)
+            return
+        if not isinstance(args, dict) or tool in _OWN:
+            return
+        if tool == "terminal":
+            base = args.get("workdir")
+            self._command(str(args.get("command") or ""), os.path.join(here, native_path(base)) if isinstance(base, str) and base.strip() else here)
+        elif tool == "execute_code":
+            self._literal(str(args.get("code") or ""), here)
+        elif "delegate" in tool or "subagent" in tool:
+            self.unsure = True                         # what a helper read is not in this record
+        elif not re.search(r"search|find|list|glob|grep|index", tool):
+            for key in ("path", "file_path", "target_file", "file"):
+                if isinstance(args.get(key), str) and args[key].strip():
+                    self._add(args[key], here)
+
+    def pasted(self, text: str, here: str) -> None:
+        self._literal(text, here)
+
+    def _literal(self, text: str, here: str) -> bool:
+        """A script or a loop: every file it names counts as opened. -> it names some"""
+        found = [w for w in _LITERAL.findall(text[:20000]) if w.lower().endswith(SOURCE)]
+        for w in found:
+            self._add(w, here, sure=False)
+        return bool(found)
+
+    def _command(self, command: str, here: str) -> None:
+        steps = gate.Steps(command[:20000], here)
+        if not steps.ok:
+            if _READS_CODE.search(command) or re.search(r"\b(?:cat|sed|head|tail)\b", command):
+                self._literal(command, here)
+            return
+        if "<<" in command or re.search(r"\s-c\s|\s-e\s", command):
+            if _READS_CODE.search(command):
+                self._literal(command, here)
+        for folder_, lost, seg in steps.rows:
+            words = [gate._plain(w) for w in seg]
+            if words[:1] == [">"]:
+                continue
+            while words and words[0] in ("do", "then", "else", "!", "{", "sudo", "time", "winpty"):
+                words = words[1:]
+            if not words:
+                continue
+            name = re.split(r"[\\/]", words[0])[-1].lower()
+            name = name[:-4] if name.endswith(".exe") else name
+            if name == "xargs" or name == "find":
+                if any(re.split(r"[\\/]", w)[-1].lower() in _READERS for w in words[1:]):
+                    self.unsure = True                 # the list of files comes from another command
+                continue
+            if name == "git" and len(words) > 1:
+                for w in words[1:]:
+                    self._add(w.split(":", 1)[1] if re.match(r"[\w./~^@-]+:[\w.]", w) and not re.match(r"[A-Za-z]:[\\/]", w) else w, folder_, False) \
+                        if re.search(r"\.[A-Za-z]\w*$", w) and any(x in words for x in ("show", "diff", "blame", "log")) else None
+                continue
+            grep = name in _GREPS
+            if grep:
+                m = re.search(r"(?:^|\s)-(?:[A-Za-z]*[ABC]|-(?:after|before)?-?context)[ =]?(\d+)", " ".join(words))
+                if not m or int(m.group(1)) < CONTEXT:
+                    continue
+            elif name not in _READERS:
+                continue
+            files = [w for w in words[1:] if not w.startswith("-") and re.search(r"[\w*]\.[A-Za-z*]\w*$|\*$", w)]
+            for w in files:
+                self._add(w, folder_, not lost)
+            shell = [w for w in words[1:] if "$" in w and (not re.search(r"\.[A-Za-z]\w*$", w) or w.lower().endswith(SOURCE) and "/" not in w)]
+            if shell and not self._literal(command, folder_) and not re.search(r"\*\.\w+", command):
+                self.unsure = True                     # cat "$f" with names that only the shell knows
+
+    def replay(self, messages, here: str) -> None:
+        """The calls of a conversation that went on before this process knew it."""
+        for m in messages or []:
+            if not isinstance(m, dict):
+                continue
+            text = m.get("content")
+            if isinstance(text, str) and ("CONTEXT COMPACTION" in text[:400] or "Conversation Summary" in text[:400]):
+                self.unsure = True                     # calls before the summary are gone
+            for c in m.get("tool_calls") or []:
+                f = c.get("function") if isinstance(c, dict) and isinstance(c.get("function"), dict) else c if isinstance(c, dict) else {}
+                args = f.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        import json
+                        args = json.loads(args)
+                    except ValueError:
+                        continue
+                self.call(str(f.get("name") or ""), args, here)
+
+
+def unopened(repo: Path, mentions: list, opened: Opened, by: dict) -> list:
+    """The files among these mentions that exist here and that nothing in the conversation opened."""
+    if opened.unsure:
+        return []
+    out = []
+    for given in mentions:
+        files = answercheck._hits(repo, by, given)
+        if len(files) != 1 or opened.has(repo, files[0]):
+            continue                                   # a new file, or a name several files have
+        try:
+            if (Path(repo) / files[0]).stat().st_size > 200:      # a module file of two lines says nothing
+                out.append(files[0])
+        except OSError:
+            continue
+    return list(dict.fromkeys(out))
+
+
+def biggest(repo: Path, files: list, n: int = 10) -> list:
+    """The largest source files, without generated and third-party ones."""
+    rows, bought = [], []
+    for f in files:
+        if f.lower().endswith(".uplugin"):             # a plugin from the marketplace is not the project's code
+            try:
+                if re.search(r'"MarketplaceURL"\s*:\s*"[^"]+"', (Path(repo) / f).read_text(encoding="utf-8", errors="replace")[:20000]):
+                    bought.append(f.rsplit("/", 1)[0] + "/")
+            except OSError:
+                pass
+    for f in files:
+        if f.startswith(tuple(bought)):
+            continue
+        if repomap.language(f) and not repomap._skipped(f) and not f.lower().endswith((".ini", ".json", ".md")):
+            try:
+                rows.append(((Path(repo) / f).stat().st_size, f))
+            except OSError:
+                pass
+    return [f for _, f in sorted(rows, reverse=True)[:n]] if len(rows) >= 3 * n else []
+
+
+# ------------------------------------------------------------------ A. who uses what is called unused
+def project_types(repo: Path, names: list) -> dict:
+    """{name as written: (C++ name, name in assets, module, header)} for the names that are engine types of this project."""
+    words = {n: n for n in names if re.fullmatch(r"[A-Za-z_]\w*", n)}      # "AHero::Jump is unused" says nothing about AHero
+    spelled: dict = {}
+    for w, given in words.items():
+        for one in (w, "U" + w, "A" + w, "F" + w, "E" + w):
+            spelled.setdefault(one, given)
+    if not spelled:
+        return {}
+    args = [x for w in spelled for x in ("-e", w)]
+    cp = run_git(repo, "grep", "-l", "-w", "-F", "-I", "--untracked", *args, "--", "*.h", "*.hpp") if not folder.is_plain(repo) else None
+    if cp is None:
+        return {}
+    modules = deltypes.modules_of(tracked(repo))
+    out: dict = {}
+    for rel in cp.stdout.decode("utf-8", "replace").splitlines():
+        try:
+            types = deltypes.reflected_types(decode((Path(repo) / rel).read_bytes()))
+        except OSError:
+            continue
+        for cpp in types:
+            if cpp in spelled:
+                out.setdefault(spelled[cpp], (cpp, deltypes.asset_name(cpp), deltypes.module_at(rel, modules), rel))
+    return out
+
+
+def types_of_files(repo: Path, files: list) -> dict:
+    """The engine types that these headers define: {C++ name: (C++ name, name in assets, module, header)}"""
+    modules = deltypes.modules_of(tracked(repo)) if files and not folder.is_plain(repo) else {}
+    out: dict = {}
+    for rel in files:
+        if rel.lower().endswith(deltypes.HEADERS):
+            try:
+                for cpp in deltypes.reflected_types(decode((Path(repo) / rel).read_bytes())):
+                    out[cpp] = (cpp, deltypes.asset_name(cpp), deltypes.module_at(rel, modules), rel)
+            except OSError:
+                pass
+    return out
+
+
+def checked(repo: Path, name: str, since: float = 0.0) -> str:
+    """What the record of symbol_refs says about a name: "" no record, "old", "code" assets were not (all) searched, "all"."""
+    from . import review
+    rec = refs.record(repo, "refs", re.split(r"::|\.|->", name)[-1]) or refs.record(repo, "refs", name)
+    if rec is None or float(rec.get("saved") or 0) < since:
+        return ""
+    if review._changed_since(repo, rec):
+        return "old"
+    a = rec.get("assets") or {}
+    return "code" if a.get("skipped") or not a.get("checked") else "all"
+
+
+def asset_facts(repo: Path, text: str, until: float) -> dict | None:
+    """Assets that use a type the text calls unused or wants to remove; None when it names no such type."""
+    names = claimed(text)
+    if not names:
+        return None
+    types = project_types(repo, list(names)[:MAX_NAMES])
+    if not types:
+        return None
+    wanted = {v[0]: (v[1], v[2], "") for v in types.values()}
+    got = deltypes.asset_users(repo, tracked(repo), wanted, until)
+    if not got["of"]:
+        return None
+    return {"types": sorted(wanted), "users": got["users"], "of": got["of"], "unread": got["unread"], "late": got["late"],
+            "asked": [n for n in wanted if checked(repo, n) == "all"]}
+
+
+def code_facts(repo: Path, cfg: dict, text: str, until: float, most: int = 6) -> list:
+    """[(name, [places])]: code uses a name that the text calls unused without naming a limit ("not used in C++" has one)."""
+    names = [n for n, v in claimed(text).items() if v["unused"] and not v["scoped"]]
+    out: list = []
+    if not names or time.time() > until:
+        return out
+    data = repomap.load(repo, cfg)
+    known = {re.split(r"::|\.", name)[-1]: kind for rows in data["defs"].values() for _, kind, name in rows}
+    for n in names:
+        if time.time() > until or len(out) >= most:
+            break
+        word = n.split("::")[-1]
+        if word not in known:
+            continue                                   # a name of the engine or of a library
+        res = refs.symbol_refs(repo, cfg, n, assets=False, keep=False)
+        rows = list(res["code"])
+        if known[word] == "function":                  # a call in the file that defines it is a use; a type names itself there
+            rows += [p for p in res.get("inside") or [] if p.get("role") == "code"]
+        places = ["%s:%d" % (p["path"], p["line"]) for p in rows]
+        if places and not any(os.path.basename(p["path"]) in text for p in rows):
+            out.append((n, places))                    # else the writer knows these places
+    return out
+
+
+# ------------------------------------------------------------------ the note under an answer
+def note(text: str, repo: Path, cfg: dict, opened: Opened | None, whole: bool, seconds: float) -> str | None:
+    """Facts for the reader of a plan that was written in the chat. whole: the question was about the whole structure."""
+    until = time.time() + seconds
+    if config.load(repo).get("answer_check") in ("off", False) or folder.is_plain(repo):
+        return None
+    listed = tracked(repo)
+    parts: list = []
+    if opened is not None and not opened.unsure:
+        rows = unopened(repo, to_change(text), opened, answercheck._index(listed))
+        if rows:
+            parts.append(t("claims.unopened", len(rows), _some(rows)))
+        top = biggest(repo, listed) if whole else []
+        seen = [f for f in top if opened.has(repo, f)]
+        if top and len(seen) * 2 < len(top):
+            parts.append(t("claims.biggest", len(top), len(seen), _some([f for f in top if f not in seen])))
+    facts = asset_facts(repo, text, until - 0.4)
+    if facts:
+        used = sorted(facts["users"].items(), key=lambda kv: -len(kv[1]))
+        if used:
+            parts.append(t("claims.assets", len(facts["types"]), len(used), "; ".join(
+                "`%s` %s" % (n, _some([os.path.basename(x) for x in sorted(p)], 1)) for n, p in used[:12]) + (" …" if len(used) > 12 else "")))
+        if facts["late"]:
+            left = [n for n in facts["types"] if n not in facts["users"]]
+            parts.append(t("claims.assets.late", facts["unread"], facts["of"], len(left), refs.call_text(("symbol_refs", {"targets": left[:refs.MAX_TARGETS]}))))
+        elif not used and len(facts["asked"]) < len(facts["types"]):      # the answer did not have it from the tool
+            parts.append(t("claims.assets.none", len(facts["types"]), facts["of"]))
+    for n, places in code_facts(repo, cfg, text, until - 0.4):
+        parts.append(t("claims.code", n, _some(places)))
+    if not parts:
+        return None
+    return t("claims.head") + "\n" + "\n".join("- " + p for p in parts)
+
+
+def _some(rows: list, n: int = SHOWN) -> str:
+    return ", ".join("`%s`" % r for r in rows[:n]) + (" (+%d)" % (len(rows) - n) if len(rows) > n else "")
