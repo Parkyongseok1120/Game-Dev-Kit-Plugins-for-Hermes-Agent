@@ -8,7 +8,8 @@ repeat detector). What is cut depends on what the output is:
 - a log of a build, a test run or an installer: the first lines, the lines around the first error and the last lines,
   at most `output_trim_lines` lines
 - everything else (file contents, search results, a script that prints code): the model asked for this text, so it
-  passes whole up to twice `output_trim_chars`; above that the first three quarters and the last quarter of that size
+  passes whole up to twice `output_trim_chars`; above that the first three quarters and the last quarter of that size.
+  When one command line printed several things with marks between them, the short ones stay whole
 
 The text says which lines are missing and how to read them; the whole output is kept outside the repository.
 """
@@ -297,21 +298,54 @@ def _log_body(items: list[tuple[int, str]], total: int, err_no: int | None, max_
         scale *= 0.7
 
 
-def _text_body(items: list[tuple[int, str]], total: int, err_no: int | None, limit: int) -> tuple:
-    """Three quarters from the start and one quarter from the end, in whole lines."""
+_ECHO = re.compile(r"\b(?:echo|printf|Write-Host|Write-Output)\s+(?:-\w+\s+)*(?:'([^'\n]*)'|\"([^\"\n]*)\"|([^\s;|&()'\"]+))")
+MAX_PARTS = 40
+
+
+def _parts(command: str, lines: list[str]) -> list[tuple[int, int]]:
+    """An output of several commands, as index ranges: a part begins where the command printed a mark (`echo ===`,
+    `echo "--- $f"`) or where head/tail named a file. One part when there is no such mark, or very many of them."""
+    whole, starts = set(), {" "}
+    for m in _ECHO.finditer(command or ""):
+        text = next(g for g in m.groups() if g is not None).replace("\\n", "").strip("\n")
+        fixed = re.split(r"[$`%]", text)[0]
+        if fixed == text and text.strip():
+            whole.add(text.strip())
+        elif len(fixed) >= 2 and not fixed.isalnum():
+            starts.add(fixed)
+    starts.discard(" ")
+    begin = tuple(starts)
+    at = [i for i, ln in enumerate(lines) if len(ln) <= 300 and (
+        ln.strip() in whole or (begin and ln.startswith(begin)) or re.match(r"==> .+ <==$", ln))]
+    edges = [0] + [i for i in at if i] + [len(lines)]
+    return list(zip(edges, edges[1:])) if len(edges) <= MAX_PARTS + 1 else [(0, len(lines))]
+
+
+def _text_body(items: list[tuple[int, str]], total: int, err_no: int | None, limit: int, parts: list | None = None) -> tuple:
+    """Three quarters from the start and one quarter from the end, in whole lines. Of several parts the short ones stay
+    whole and the long ones share what is left, so a long file list does not push out the code printed after it."""
     items = [(no, _clip(text, max(200, limit // 4))) for no, text in items]
-    n = len(items)
-    lo, used = 0, 0
-    while lo < n and used + len(items[lo][1]) + 1 <= limit * 3 // 4:
-        used += len(items[lo][1]) + 1
-        lo += 1
-    hi, used = n, 0
-    while hi > lo and used + len(items[hi - 1][1]) + 1 <= limit // 4:
-        hi -= 1
-        used += len(items[hi][1]) + 1
-    ranges = [(0, lo), (hi, n)]
-    if err_no and lo < err_no <= hi:
-        ranges.append((max(lo, err_no - 6), min(hi, err_no + 24)))
+    size = lambda a, b: sum(len(items[i][1]) + 1 for i in range(a, b))
+    ranges, left = [], limit
+    todo = sorted(((size(a, b), a, b) for a, b in parts or [(0, len(items))]))
+    for k, (used, a, b) in enumerate(todo):
+        share = left // (len(todo) - k)
+        if used <= share:
+            ranges.append((a, b))
+            left -= used
+            continue
+        left -= share
+        lo, used = a, 0
+        while lo < b and used + len(items[lo][1]) + 1 <= share * 3 // 4:
+            used += len(items[lo][1]) + 1
+            lo += 1
+        hi, used = b, 0
+        while hi > lo and used + len(items[hi - 1][1]) + 1 <= share // 4:
+            hi -= 1
+            used += len(items[hi][1]) + 1
+        ranges += [(a, lo), (hi, b)]
+        if err_no and lo < err_no <= hi:
+            ranges.append((max(lo, err_no - 6), min(hi, err_no + 24)))
     return _join(items, _merge(ranges, 0), total)
 
 
@@ -384,7 +418,7 @@ def process_output(
         if kind == "log":
             body, missing = _log_body(items, len(lines), err_no, max_chars, max_lines)
         else:
-            body, missing = _text_body(items, len(lines), err_no, 2 * max_chars)
+            body, missing = _text_body(items, len(lines), err_no, 2 * max_chars, _parts(command, lines) if len(items) == len(lines) else None)
         parts = [_head(kind, len(lines), kb, missing, saved)] + blocks
         if err_idx is not None and not blocks:
             parts.append(t("verify.annotate", err_idx + 1, len(lines), short(lines[err_idx].strip(), 160)))

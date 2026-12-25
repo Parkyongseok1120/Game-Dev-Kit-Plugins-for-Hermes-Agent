@@ -1605,6 +1605,26 @@ class TestOutputKeepsWhatIsNeeded(_Game):
         self.assertIn("Row0000", text)
         self.assertIn("Row3999", text)
 
+    def test_short_parts_of_a_long_output_stay_whole(self):
+        listing = "".join("Source/Game/Private/Module%03d/SomeLongFileName%03d.cpp\n" % (i, i) for i in range(900))         # 48,000 characters
+        code = "".join("    Dependency%02d.Add(\"Module%02d\");\n" % (i, i) for i in range(40))
+        for command, text, marks in (
+                ("find Source -name '*.cpp'; echo ===; cat A.Build.cs; echo ===; cat B.Build.cs; echo ===; git ls-files", listing + "===\n" + code + "===\n" + code.replace("Dep", "Rep") + "===\n" + listing, 3),
+                ('ls Source; for f in A.cs B.cs; do echo "--- $f"; cat $f; done; ls -R', listing + "--- A.cs\n" + code + "--- B.cs\n" + code.replace("Dep", "Rep") + listing, 2),
+                ("git ls-files; head -n 99 A.cs B.cs", listing + "==> A.cs <==\n" + code + "\n==> B.cs <==\n" + code.replace("Dep", "Rep"), 2)):
+            got = self.shown(command, text)
+            self.assertLess(len(got), 20000, command)
+            self.assertIn(code, got, command)
+            self.assertIn("SomeLongFileName000", got, command)
+            if marks == 3:
+                self.assertIn(code.replace("Dep", "Rep"), got, command)
+                self.assertTrue(got.rstrip().endswith("SomeLongFileName899.cpp"))
+        # marks that nothing in the command printed say nothing, and very many parts are no parts
+        for command, text in (("cat big.md", listing + "---\n" + listing), ("for f in *; do echo \"== $f\"; cat $f; done", "".join("== f%d\n" % i + "x = %d;\n" % i * 90 for i in range(200)))):
+            got = self.shown(command, text)
+            self.assertLess(len(got), 20000)
+            self.assertLess(got.count("..."), 12)
+
     LOG = """[2026.12.25-10.00.01:001][  1]LogAutomationController: Display: Test Started. Name={Save slot} Path={Game.Save.Slot}
 [2026.12.25-10.00.01:002][  1]LogAutomationController: Display: Test Completed. Result={Success} Name={Save slot} Path={Game.Save.Slot}
 [2026.12.25-10.00.02:001][  2]LogAutomationController: Display: Test Started. Name={Load slot} Path={Game.Save.Load}
@@ -1678,6 +1698,20 @@ class TestAssetIndex(_Game):
         self.assertIn("Content/Swapped.uasset", out)
         self.assertNotIn("Town.umap", self.ask(target="OnlyInTheBody"))
         self.assertIn("Town.umap", self.ask(target="OnlyInTheBody", full_assets=True))
+
+    def test_reading_assets_whole_never_tells_less_than_their_headers(self):
+        refs = self.dk._m("refs")
+        self.addCleanup(setattr, refs, "ASSET_BUDGET_SECONDS", refs.ASSET_BUDGET_SECONDS)
+        self.assertNotRegex(self.ask(target="AHero", full_assets=True), "못 읽은")
+        refs.ASSET_BUDGET_SECONDS = -1                                # the headers are known, there is no time for the rest
+        for out in self.both(lambda: self.ask(target="AHero", full_assets=True)):
+            self.assertIn("Content/BP_Hero.uasset", out)
+            self.assertIn("Content/Maps/Town.umap", out)
+            self.assertRegex(out, r"못 읽은 것 3개|3 were not read")
+            self.assertNotRegex(out, "검사하지 못한 에셋|assets not checked")
+        out = self.ask(targets=["AHero", "ALamp2", "NoSuchName"], full_assets=True)
+        self.assertRegex(out, "참조 없음[^\\n]*NoSuchName")
+        self.assertRegex(out, "못 읽은 것 3개")
 
     def test_other_engines_and_text_assets_still_work(self):
         self.write("Assets/Door.prefab", "%YAML 1.1\n  m_Script: Hero\n  m_MethodName: Jump\n")
@@ -2017,6 +2051,32 @@ class TestPlansAgainstTheRecord(_Game):
         self.assertNotIn("uasset", text)
         self.assertRegex(text, r"에셋 \d+개에서 찾아봤다: 쓰는 에셋 0개")
 
+    def test_a_part_that_is_removed_is_not_the_type(self):
+        for i, claim in enumerate(("- `Game.ini`의 `+ClassRedirects` 2줄(`OldHero -> Hero`, `Hero -> AHero`)만 제거한다.", "- `Lamp.cpp`에서 `AHero` 참조를 제거한다.", "- `AHero` include 2줄을 삭제한다.",
+                                   "- `AHero` 캐스트 3곳을 삭제한다.", "- `AHero` 전방 선언을 제거한다.", "- Remove the `AHero` include from Lamp.cpp.", "- Remove the redirect for `AHero`.", "- Delete all references to `AHero` in Lamp.cpp.",
+                                   "- 둘 다 `AHero`만 참조하므로 램프 제거보다 먼저 지운다.", "- 삭제 목록에 `AHero`가 없는지 확인한다.", "- 삭제 목록에서 `AHero`를 뺀다.", "- 삭제 대상 이름으로 `AHero`를 검색한다.",
+                                   "- `grep -a -l AHero Content`가 0건이면 램프를 삭제한다.", "- 항목 2개(`AHero`, `ALamp`)를 설정에서 제거한다.")):
+            self.turn("p%d" % i)
+            self.assertNotIn("BP_Hero", self.answer("p%d" % i, "## 계획\n" + claim), claim)
+
+    def test_steps_that_list_their_files_on_a_line_of_their_own(self):
+        both = "`Source/Game/Hero.h`, `Source/Game/Hero.cpp`"
+        for i, plan in enumerate(("### S2. 캐릭터 정리\n- 파일: %s\n- 바꾸는 것: 2개 파일 삭제(`git rm`). 쓰는 곳은 없다.\n- 확인: `git status`" % both,
+                                  "### Step 2\n- **Files:** %s\n- **Change:** delete both files" % both, "### 삭제할 파일\n- `Source/Game/Hero.h`\n- `Source/Game/Hero.cpp`\n",
+                                  "**2단계**\n- 파일:\n  - `Source/Game/Hero.h`\n  - `Source/Game/Hero.cpp`\n- 작업: 클래스를 통째로 제거한다")):
+            self.turn("s%d" % i)
+            text = self.answer("s%d" % i, "## 단계\n" + plan)
+            self.assertIn("BP_Hero.uasset", text, plan)
+            self.assertIn("Source/Game/Hero.cpp", text, plan)
+        self.turn("part")
+        text = self.answer("part", "## 단계\n### S1. include 정리\n- 파일: %s\n- 바꾸는 것: 안 쓰는 include 2줄 삭제" % both)
+        self.assertNotIn("BP_Hero", text)
+        self.assertIn("Source/Game/Hero.cpp", text)
+        for i, plan in enumerate(("### S1. 검색 먼저 (파일 변경 없음)\n- 파일: %s\n- 바꾸는 것: 없음. 파일을 읽기만 하고, 삭제 대상이 에셋에 나오면 멈춘다.\n- 확인: 검색" % both,
+                                  "### S9. 램프 제거\n- 파일: %s\n- 바꾸는 것: 없음" % both, "### 램프 수정\n- 근거 파일: %s\n- 작업: 램프를 고친다" % both, "### 읽은 파일\n- %s\n" % both)):
+            self.turn("q%d" % i)
+            self.assertEqual(self.answer("q%d" % i, "## 단계\n" + plan), "", plan)
+
     def test_a_function_called_unused_that_code_calls_is_named(self):
         self.turn("f")
         text = self.answer("f", "## 계획\n- `ALamp::Glow`는 아무도 호출하지 않습니다.")
@@ -2037,10 +2097,13 @@ class TestPlansAgainstTheRecord(_Game):
         for no in ("Hero.cpp", "Item.h", "New.cpp"):
             self.assertNotIn(no, text)
         self.assertIn("Hero.cpp", one("n2", ("terminal", {"command": "grep -rn Jump Source/Game/Hero.cpp | head", "workdir": str(self.r)})))     # a hit list is no reading
+        self.assertIn("Hero.cpp", one("n3", ("terminal", {"command": "find Source -name '*.cpp' | xargs wc -l | awk '{print $2}' | sort", "workdir": str(self.r)})))       # a list of names is no reading
         for i, calls in enumerate(([("read_file", {"path": str(self.r / "Source/Game" / f)}) for f in ("Hero.cpp", "Lamp.h", "Lamp.cpp")],
                                    [("terminal", {"command": "cd Source/Game && sed -n 1,80p Hero.cpp && tail -n 20 Lamp.*", "workdir": str(self.r)})],
                                    [("terminal", {"command": "for f in Hero.cpp Lamp.h Lamp.cpp; do cat Source/Game/$f; done", "workdir": str(self.r)})],
                                    [("execute_code", {"code": "for f in ('Hero.cpp','Lamp.h','Lamp.cpp'):\n    print(open('Source/Game/'+f).read())"})],
+                                   [("terminal", {"command": 'for f in Source/*/*.cpp Source/Game/*.h; do echo "--- $f"; cat "$f"; done', "workdir": str(self.r)})],
+                                   [("terminal", {"command": "find . -name '*.h' -o -name '*.cpp' | while read f; do cat \"$f\"; done", "workdir": str(self.r)})],
                                    [("terminal", {"command": "git ls-files | xargs cat", "workdir": str(self.r)})],                              # not known which: silent
                                    [("delegate_task", {"goal": "read the code"})])):
             self.assertEqual(one("y%d" % i, *calls), "", calls)
@@ -2164,7 +2227,8 @@ class TestPlansAgainstTheRecord(_Game):
     def test_long_answers_stay_fast(self):
         claims = self.dk._m("claims")
         t0 = time.monotonic()
-        for text in ("- `AHero`는 " * 20000, "a" * 200000, "참조 " * 60000, "| a.cpp " * 20000 + "수정", "if " * 40000 + "삭제", "(" * 50000 + "0건", "+" * 50000, "-" * 50000, "./" * 30000, "A::" * 20000):
+        for text in ("- `AHero`는 " * 20000, "a" * 200000, "참조 " * 60000, "| a.cpp " * 20000 + "수정", "if " * 40000 + "삭제", "(" * 50000 + "0건", "+" * 50000, "-" * 50000, "./" * 30000, "A::" * 20000, "- a.cpp\n" * 9000,
+                     "줄 (" * 15000 + "삭제 ", "AHero " * 10000 + "삭제 ", "`" * 50000 + "삭제 "):
             claims.claimed(text)
             claims.to_change(text)
             claims.Opened().call("execute_code", {"code": "open(" + text}, str(self.r))

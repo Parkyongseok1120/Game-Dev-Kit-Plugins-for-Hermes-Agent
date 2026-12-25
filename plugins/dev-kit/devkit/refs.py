@@ -113,19 +113,18 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
     """Where the assets among `files` name something, for several names in one pass.
 
     groups: {key: [spelling]} -> {key: {"hits": {path: count}, "via": {path: [the strings that hold it]}, "checked": n,
-    "skipped": n}}. Unreal packages are looked up in the index of their headers (assetindex); text assets, packages
-    without a readable header and, with full=True, every package are read whole. exact: whole names only."""
+    "skipped": n}}. Unreal packages are looked up in the index of their headers (assetindex); text assets and packages
+    without a readable header are read whole. full: after that the packages are read whole too, the small ones first, as
+    far as the time goes ("bodies" read, "unread" not); their headers have been searched all the same. exact: whole names only."""
     deadline = time.time() + (ASSET_BUDGET_SECONDS if seconds is None else seconds)
-    out: dict = {key: {"hits": {}, "via": {}, "checked": 0, "skipped": 0, "packages": 0} for key in groups}
+    out: dict = {key: {"hits": {}, "via": {}, "checked": 0, "skipped": 0, "packages": 0, "bodies": 0, "unread": 0} for key in groups}
     assets = [f for f in files if is_asset(f)]
     packages = [f for f in assets if f.lower().endswith(assetindex.PACKAGE_EXTS)]
     if not groups or not assets:
         return out
     whole = [f for f in assets if not f.lower().endswith(assetindex.PACKAGE_EXTS)]
-    skipped = 0
-    if full:
-        whole += packages
-    elif packages:
+    skipped, bodies = 0, set()
+    if packages:
         index = assetindex.Index(repo)
         index.update(packages, deadline)
         found, lost = index.search(groups, exact)
@@ -141,6 +140,9 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
                 out[key]["hits"][path] = len(strings)
                 out[key]["via"][path] = sorted(strings, key=len)[:3]
             out[key]["packages"] = len(packages) - len(odd)
+        if full:
+            bodies = set(packages) - set(odd) - set(index.left) - set(index.gone) - set(lost)
+            whole += sorted(bodies, key=lambda f: index.files[f][0])
     needles = {key: ([w.encode("utf-8") for w in words], [w.encode("utf-16-le") for w in words]) for key, words in groups.items()}
     exact_re = {key: re.compile(rb"(?<![A-Za-z0-9_])(?:Default__)?(?:" + b"|".join(re.escape(n) for n in nd[0]) + rb")(?:_C)?(?![A-Za-z0-9_])")
                 for key, nd in needles.items()} if exact else {}
@@ -176,15 +178,19 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
                 got[key] = n
         return got
 
+    unread = 0
     with ThreadPoolExecutor(4) as pool:
         for rel, got in zip(whole, pool.map(read, whole)):
             if got is None:
-                skipped += 1
+                if rel in bodies:
+                    unread += 1
+                else:
+                    skipped += 1
                 continue
             for key, n in got.items():
-                out[key]["hits"][rel] = n
+                out[key]["hits"].setdefault(rel, n)
     for res in out.values():
-        res["checked"], res["skipped"] = len(assets) - skipped, skipped
+        res.update(checked=len(assets) - skipped, skipped=skipped, bodies=len(bodies) - unread, unread=unread)
     return out
 
 
@@ -193,7 +199,7 @@ def _asset_hits(repo: Path, files: list, words: list, full: bool = False) -> dic
     return asset_search(repo, files, {"": asset_words(words)}, full=full)[""]
 
 
-NO_ASSETS = {"hits": {}, "via": {}, "checked": 0, "skipped": 0, "packages": 0}
+NO_ASSETS = {"hits": {}, "via": {}, "checked": 0, "skipped": 0, "packages": 0, "bodies": 0, "unread": 0}
 
 
 def symbol_refs(repo: Path, cfg: dict, symbol: str, assets: bool = True, full: bool = False, shared: dict | None = None,
@@ -416,6 +422,8 @@ def render_many(res: dict) -> str:
                 notes.append(x)
         if a["skipped"] and not any(n.startswith(t("refs.assets.skipped", a["skipped"])) for n in notes):
             notes.append(t("refs.assets.skipped", a["skipped"]))
+        if a.get("unread") and not any(n.startswith(t("refs.assets.unread", a["bodies"], a["unread"])) for n in notes):
+            notes.append(t("refs.assets.unread", a["bodies"], a["unread"]))
     L = [t("refs.many.head", len(res["rows"]), len(used), len(free) + len(unsure)), t("impact.approx")] + body + ["  " + x for x in notes]
     if res["left"]:
         L.append(t("refs.many.left", MAX_TARGETS, _some(res["left"], 10)))
@@ -563,9 +571,11 @@ def render_refs(res: dict, limit: int = 40) -> str:
         if len(a["hits"]) > 20:
             L.append("    " + t("map.more", len(a["hits"]) - 20))
     elif a["checked"]:
-        L.append("  " + t("refs.assets.none", a["checked"]) + (" " + t("refs.assets.header") if a.get("packages") else ""))
+        L.append("  " + t("refs.assets.none", a["checked"]) + (" " + t("refs.assets.header") if a.get("packages") and not a.get("bodies") and not a.get("unread") else ""))
     if a["skipped"]:
         L.append("  " + t("refs.assets.skipped", a["skipped"]))
+    if a.get("unread"):
+        L.append("  " + t("refs.assets.unread", a["bodies"], a["unread"]))
     key = res["word"] if res["mode"] == "symbol" else res["target"].rstrip("/").split("/")[-1]
     L += ["  " + x for x in _limits(res)]
     partial = res["none"] and (a["skipped"] or res.get("missed"))

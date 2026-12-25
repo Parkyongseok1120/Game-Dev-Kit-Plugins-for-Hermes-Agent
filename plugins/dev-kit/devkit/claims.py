@@ -34,7 +34,7 @@ _ACTIVE = re.compile(r"(?:참조|사용|호출|구독|등록|연결|대입)(?:�
 # the part of NEGATIVE that says "nobody uses it"; "not registered", "not read" say something else
 _USE = re.compile(r"호출|참조|사용|불리|쓰이|쓰는|부르는|소비|고아|죽은|0\s*(?:건|곳|회)|dead|unused|unreferenced|orphan|use[sd]?\b|usages?|call|invoke|references?|consumer|hits", re.I)
 _NOBODY = re.compile(r"아무도|아무\s*(?:데|곳)|누구도|어디에도|어디서도|어디에서도|어느\s*곳|한\s*번도|\b(?:nobody|nothing|no\s+one)\b", re.I)
-_REMOVE = re.compile(r"(?:삭제|제거)(?:$|[\s:.,)]|한다|합니다|할|하고|하며|하기|함|대상|후보)|지운다|지웁니다|지우고|지울|없앤다|없앱니다|없애고|걷어낸다|걷어냅니다|"
+_REMOVE = re.compile(r"(?:삭제|제거)(?:$|[\s:.,()]|한다|합니다|할|하고|하며|하기|함|대상|후보)|지운다|지웁니다|지우고|지울|없앤다|없앱니다|없애고|걷어낸다|걷어냅니다|"
                      r"\b(?:delete[sd]?|deleting|remov(?:e[sd]?|al|ing)|drop(?:s|ped|ping)?|get\s+rid\s+of)\b", re.I)
 _CHANGE = re.compile(r"수정|변경|추가|삭제|제거|교체|고친다|고칩|고치고|고칠|바꾼다|바꿉|바꾸고|바꿀|지운다|지웁|지우고|지울|옮긴다|옮깁|옮기고|옮길|이동|분리|통합|나눈다|나눕|"
                      r"합친다|합칩|줄인다|줄입|"
@@ -43,11 +43,21 @@ _CHANGE = re.compile(r"수정|변경|추가|삭제|제거|교체|고친다|고�
 _BEFORE = re.compile(r"(?:수정|변경|추가|삭제|제거|교체|이동|분리|통합)\s*(?:전|후|시|이력|여부|없)(?![가-힣])|\b(?:before|after)\s+\w+ing\b", re.I)
 _FROM = re.compile(r"[`'\")]*(?::\d[\d,:~-]*)?[`'\")]*\s?에서(?:만(?!\s*(?:수정|변경|추가|삭제|제거))|[^,.\n]{0,20}?(?:호출|불리|불린|쓰이|쓰인|참조|사용|읽|확인))")
 _NOT = re.compile(r"않|안\s*됩|안\s*된|말고|말\s*것|금지|없이|유지|제외|그대로|남긴|남겨|\bnot\b|n't\b|\bnever\b|\bwithout\b|\bkeep(?:s|ing)?\b|\bleave\b|\bexclud\w+|\bexcept\b|\buntouched\b", re.I)
+# said of a removal: what is taken off the list, or only searched for
+_KEPT = re.compile(r"빼고|뺀다|뺍니다|뺐|빠진|빠졌|(?:없|있)는지|(?:대상|후보|목록)\S*\s*(?:이름|검색|확인)|(?:삭제|제거)(?:보다|\s*전)")
+# a part of the code around a type, not the type: "the `AHero` include", "3 references to `AHero`"
+_PART = (r"(?:줄|행|라인|참조|호출|사용처|include|인클루드|포함문|의존성?|리다이렉트|리디렉션|항목|등록|바인딩|구독|캐스트|형변환|전방\s*선언|멤버|필드|변수|주석|로그|인자|매개변수|파라미터|"
+         r"(?:lines?|references?|calls?|uses?|usages?|includes?|imports?|dependenc(?:y|ies)|redirects?|entr(?:y|ies)|registrations?|bindings?|casts?|forward\s+declarations?|"
+         r"members?|fields?|variables?|comments?|logs?|arguments?|param(?:eter)?s?)\b)")
+_PART_LIST = re.compile(_PART + r"\s{0,2}(?:\d{1,4}\s?(?:개|곳|줄|건)\s{0,2})?\([^()\n]{0,600}\)", re.I)
+_PART_AFTER = re.compile(r"(?:(?<=[^\w])|^)[`'\"(]{0,3}[A-Za-z_][\w:]{2,80}[`'\")\]]*\s{1,2}(?:\d{1,4}\s?(?:개|곳|줄|건)\S?\s{1,2})?(?=" + _PART + ")", re.I)
+_PART_BEFORE = re.compile(_PART + r"\s{1,2}(?:to|of|for)\s{1,2}(?:the\s)?[`'\"]*[A-Za-z_][\w:]{2,80}[`'\"]*", re.I)
+_QUOTED = re.compile(r"`([^`\n]*)`")                    # `A -> B`, `grep A Content`: code or a command, it names nothing to remove
 _IF = re.compile(r"\w{0,12}(?:하면|되면|고치면|바꾸면|지우면|옮기면|없애면)|\b(?:if|when|once|unless)\b[^,.]*", re.I)
 _SCOPE = re.compile(r"(?:에서|에는|내부|안에|안의|외부|바깥|밖)|\bC\+\+|Source|소스|코드(?:에|상|만)|말고|외에|\b(?:in|inside|within|outside|besides|except|from)\b", re.I)
 # the place of a use, not the thing that is not used: "FooB에서", "in FooB"
 _PLACE_AFTER = re.compile(r"[`'\")\]]*\s?(?:에서|에는|에게|의|와|과|로|으로|처럼|보다|대신|쪽)(?![A-Za-z])")
-_PLACE_BEFORE = re.compile(r"\b(?:in|inside|within|by|from|of|with|into|to|vs\.?|like|than)\s+[`'\"(]*$", re.I)
+_PLACE_BEFORE = re.compile(r"(?<!references )(?<!reference )(?<!callers )(?<!calls )(?<!uses )(?<!users )(?<!consumers )(?<!usages )\b(?:in|inside|within|by|from|of|with|into|to|vs\.?|like|than)\s+[`'\"(]*$", re.I)
 
 HEAD = re.compile(r"^\s*(?:#{1,6}\s|\[[^\]\n]{1,40}\]\s*\S|\*\*[^*\n]+\*\*\s*:?\s*$)")
 BULLET = re.compile(r"^\s*(?:[-*•▪]|\d{1,2}[.)])\s+")
@@ -63,14 +73,15 @@ MAX_NAMES = 60
 SHOWN = 4
 
 
-def sentences(text: str) -> list:
-    """[(sentence, its heading)]: a bullet that goes on over several lines is one piece, code blocks are left out."""
+def blocks(text: str) -> list:
+    """[(paragraph, bullet or heading, its heading)]: a bullet that goes on over several lines is one piece, code blocks
+    are left out."""
     out: list = []
     heading, block, fenced = "", [], False
 
     def flush():
         if block:
-            out.extend((s.strip(), heading) for s in SENTENCE.split(" ".join(block)) if s.strip())
+            out.append((" ".join(block), heading))
             block.clear()
     for line in text[:MAX_TEXT].replace("\r\n", "\n").split("\n"):
         if re.match(r"\s*(?:```|~~~)", line):
@@ -94,6 +105,12 @@ def sentences(text: str) -> list:
     return out
 
 
+def sentences(text: str) -> list:
+    """[(sentence, its heading)]"""
+    return [(s.strip(), heading) for block, heading in blocks(text)
+            for s in ([block] if block == heading else SENTENCE.split(block)) if s.strip()]
+
+
 def _subjects(sentence: str) -> list:
     """The names a sentence is about, without those that only say where."""
     out = []
@@ -108,7 +125,7 @@ def _subjects(sentence: str) -> list:
     return list(dict.fromkeys(out))
 
 
-_CLAUSE = re.compile(r"(?<=[,;])\s*|(?<=고)\s+|(?<=한 뒤)\s+|(?<=한 후)\s+|(?<=다음)\s+|(?<=지만)\s+|\s+(?:and|then|but)\s+(?=[a-z])|\s+[+→]\s+")
+_CLAUSE = re.compile(r"(?<=[,;])\s*|(?<=고)\s+|(?<=한 뒤)\s+|(?<=한 후)\s+|(?<=다음)\s+|(?<=지만)\s+|(?<=므로)\s+|(?<=때문에)\s+|\s+(?:because|since)\s+|\s+(?:and|then|but)\s+(?=[a-z])|\s+[+→]\s+")
 _LEAD = re.compile(r"^[^:,]{0,40}:\s")
 _BARE = re.compile(r"[`'\"(\[*]*([\w./\\:-]+|및|와|과)[`'\")\]*]*(?:와|과|및|이랑|랑)?[.,;]*", re.A)
 _TOPIC = re.compile(r"[`'\")\]*]*(?:은|는|도)(?=\s)|[`'\")\]*]*\s+(?:is|are|has|was)\b")
@@ -145,7 +162,15 @@ def _targets(sentence: str, says) -> list:
 
 
 def _removes(clause: str) -> bool:
-    return bool(_REMOVE.search(_IF.sub(" ", clause))) and not _NOT.search(clause)
+    return bool(_REMOVE.search(_IF.sub(" ", clause))) and not _NOT.search(clause) and not _KEPT.search(clause)
+
+
+def _without_parts(sentence: str) -> str:
+    """The sentence without the names that only tell which line, call or redirect goes away."""
+    def code(m):
+        return m.group(0) if not re.search(r"\s", m.group(1)) or _only_names(re.sub(r"\b(?:class|struct|enum|interface)\s", "", m.group(1))) else " "
+    out = _PART_LIST.sub(" ", _QUOTED.sub(code, sentence))
+    return _PART_AFTER.sub(" ", _PART_BEFORE.sub(" ", out))
 
 
 def unused_claim(sentence: str) -> bool:
@@ -157,9 +182,9 @@ def claimed(text: str) -> dict:
     out: dict = {}
     for s, heading in sentences(text):
         unused = _targets(s, unused_claim) if unused_claim(s) else []
-        remove = _targets(s, _removes) if _REMOVE.search(s) else []
+        remove = _targets(_without_parts(s), _removes) if _REMOVE.search(s) else []
         if heading != s and len(heading) <= 50 and not _subjects(heading) and not _NOT.search(heading) and not _NOT.search(s):      # "## Classes to remove" over "- `AHero`: ..."
-            first = _subjects(s)[:1]
+            first = _subjects(_without_parts(s))[:1]
             if first and s.lstrip("`'\"*([").startswith(first[0]):
                 remove = remove or (first if _removes(heading) else [])
                 unused = unused or (first if unused_claim(heading) else [])
@@ -171,19 +196,72 @@ def claimed(text: str) -> dict:
     return out
 
 
-def to_change(text: str) -> list:
-    """The file mentions of sentences that announce a change, in order."""
+def _files(text: str) -> list:
+    """The file mentions of a text, in order; `Lamp.h/.cpp` is two."""
     out: list = []
-    for s, _ in sentences(text):
-        if _NOT.search(s) or not _CHANGE.search(_BEFORE.sub(" ", _IF.sub(" ", s))):
+    for m in FILE.finditer(text):
+        if _FROM.match(text, m.end()):
+            continue                                   # "called in A.cpp:290": where something is, not what changes
+        path = m.group(1).replace("\\", "/")
+        out.append(path)
+        out += [os.path.splitext(path)[0] + e for e in re.findall(r"\.\w+", m.group(2) or "")]
+    return out
+
+
+def _changes(sentence: str) -> bool:
+    return bool(_CHANGE.search(_BEFORE.sub(" ", _IF.sub(" ", sentence)))) and not _NOT.search(sentence)
+
+
+_LABEL = re.compile(r"^[*_`\s]{0,4}([^\W\d][\w ]{0,24}?)[*_`\s]{0,4}:[*_\s]{0,4}")
+_EVIDENCE = re.compile(r"근거|참고|관련|읽|확인|조사|출처|비교|유지|제외|evidence|source|see|related|reference|read|check|keep|unchanged", re.I)
+_NONE = re.compile(r"^\W*(?:없음|없다|해당\s*없음|none|nothing|no\s+changes?|n/a)\b", re.I)
+_GLUE = re.compile(r"[`'\"*,;·|()\s]|및|(?<!\w)(?:와|과|and)(?!\w)|새\s*파일|new\s+file", re.I)
+_WHOLE = re.compile(r"파일|클래스|타입|모듈|폴더|통째|전체|전부|\bgit\s+rm\b|\b(?:files?|class(?:es)?|types?|modules?|folders?|whole|entire|both|all)\b", re.I)
+
+
+def file_lists(text: str) -> list:
+    """[(files, they change, they go away)] for the lines that only list files. What happens to them stands in the
+    heading above or in the line after them: "- Files: a.h, a.cpp" / "- Change: delete both"."""
+    rows, out, only = blocks(text), [], []
+    for block, heading in rows:
+        label = _LABEL.match(block)
+        rest = block[label.end():] if label and block != heading else block
+        files = _files(rest) if block != heading and not (label and _EVIDENCE.search(label.group(1))) else []
+        empty = bool(label) and not rest.strip()        # "- Files:" with the files in bullets of their own below
+        only.append(files if files and not _GLUE.sub("", FILE.sub("", rest)) else None if not empty else [])
+    after, follows = None, []
+    for i in range(len(rows) - 1, -1, -1):              # for each line the next one that is more than a list
+        follows.append(after)
+        after = i if only[i] is None else after
+    for (block, heading), files, after in zip(rows, only, reversed(follows)):
+        if not files:
             continue
-        for m in FILE.finditer(s):
-            if _FROM.match(s, m.end()):
-                continue                               # "called in A.cpp:290": where something is, not what changes
-            path = m.group(1).replace("\\", "/")
-            out.append(path)
-            out += [os.path.splitext(path)[0] + e for e in re.findall(r"\.\w+", m.group(2) or "")]
+        does = ""
+        if after is not None and rows[after][1] == heading and rows[after][0] != heading:
+            does = SENTENCE.split(_LABEL.sub("", rows[after][0]))[0]
+        if _NONE.match(does) or _EVIDENCE.search(heading) and not _changes(heading):
+            continue
+        acts = [x for x in (does, heading) if x and _changes(x)]
+        gone = bool(acts) and _removes(acts[0]) and bool(_WHOLE.search(acts[0])) and not re.search(_PART, acts[0], re.I)
+        out.append((files, bool(acts), gone))
+    return out
+
+
+def to_change(text: str) -> list:
+    """The files that a text announces to change or to remove, in order."""
+    out = [f for s, _ in sentences(text) if _changes(s) for f in _files(s)]
+    out += [f for files, changes, _ in file_lists(text) if changes for f in files]
     return [p for p in dict.fromkeys(out) if p.lower().endswith(SOURCE)]
+
+
+def to_remove(repo: Path, text: str, by: dict) -> list:
+    """The files of this repository that a text announces to remove, from its lists of files."""
+    out = []
+    for files, _, gone in file_lists(text):
+        for given in files if gone else []:
+            hits = answercheck._hits(repo, by, given)
+            out += hits if len(hits) == 1 else []
+    return list(dict.fromkeys(out))
 
 
 # ------------------------------------------------------------------ D. which files were opened
@@ -191,6 +269,7 @@ _READERS = {"cat", "head", "tail", "sed", "less", "more", "bat", "batcat", "nl",
 _GREPS = {"grep", "egrep", "fgrep", "rg", "ag", "findstr", "select-string", "sls"}
 _LITERAL = re.compile(r"(?<![\w./\\+@:~-])[\w./\\+@:~-]*[\w+-]\.[A-Za-z]\w{0,9}", re.A)
 _READS_CODE = re.compile(r"open\s*\(|read_text|read_bytes|readFile|read_file|Get-Content|\bgc\b|ReadAll", re.I)
+_SHELL_NAME = re.compile(r"[\w./\\:~-]*\$(?:\(|\{?[A-Za-z_@*])[^\s]*$|[^\s]*\$\(")          # cat "$f", "$dir/x", $(ls ...); not awk '{print $1}'
 _OWN = {"repo_map", "code_impact", "symbol_refs", "shared_state", "plan_check", "dev_status", "ue_log_tail"}
 CONTEXT = 5                                            # grep with this many lines around a hit shows the code itself
 
@@ -293,9 +372,13 @@ class Opened:
             files = [w for w in words[1:] if not w.startswith("-") and re.search(r"[\w*]\.[A-Za-z*]\w*$|\*$", w)]
             for w in files:
                 self._add(w, folder_, not lost)
-            shell = [w for w in words[1:] if "$" in w and (not re.search(r"\.[A-Za-z]\w*$", w) or w.lower().endswith(SOURCE) and "/" not in w)]
-            if shell and not self._literal(command, folder_) and not re.search(r"\*\.\w+", command):
-                self.unsure = True                     # cat "$f" with names that only the shell knows
+            shell = [w for w in words[1:] if _SHELL_NAME.match(w) and (not re.search(r"\.[A-Za-z]\w*$", w) or w.lower().endswith(SOURCE) and "/" not in w)]
+            if shell:                                  # cat "$f": the names stand in the loop, or only the shell knows them
+                loops = re.findall(r"[\w./\\+@:~-]*\*[\w./\\+@:*~{},-]*", command)
+                for g in loops:
+                    self._add(re.sub(r"\{[^}]*\}", "*", g), folder_, not lost)
+                if not self._literal(command, folder_) and not loops:
+                    self.unsure = True
 
     def replay(self, messages, here: str) -> None:
         """The calls of a conversation that went on before this process knew it."""
@@ -410,14 +493,13 @@ def checked(repo: Path, name: str, since: float = 0.0) -> str:
 
 def asset_facts(repo: Path, text: str, until: float) -> dict | None:
     """Assets that use a type the text calls unused or wants to remove; None when it names no such type."""
-    names = claimed(text)
-    if not names:
-        return None
-    types = project_types(repo, list(names)[:MAX_NAMES])
+    names, listed = claimed(text), tracked(repo)
+    types = dict(project_types(repo, list(names)[:MAX_NAMES])) if names else {}
+    types.update(types_of_files(repo, to_remove(repo, text, answercheck._index(listed))[:MAX_NAMES]))
     if not types:
         return None
     wanted = {v[0]: (v[1], v[2], "") for v in types.values()}
-    got = deltypes.asset_users(repo, tracked(repo), wanted, until)
+    got = deltypes.asset_users(repo, listed, wanted, until)
     if not got["of"]:
         return None
     return {"types": sorted(wanted), "users": got["users"], "of": got["of"], "unread": got["unread"], "late": got["late"],
@@ -461,9 +543,9 @@ def note(text: str, repo: Path, cfg: dict, opened: Opened | None, whole: bool, s
         if rows:
             parts.append(t("claims.unopened", len(rows), _some(rows)))
         top = biggest(repo, listed) if whole else []
-        seen = [f for f in top if opened.has(repo, f)]
-        if top and len(seen) * 2 < len(top):
-            parts.append(t("claims.biggest", len(top), len(seen), _some([f for f in top if f not in seen])))
+        rest = [f for f in top if not opened.has(repo, f)]
+        if len(rest) * 2 > len(top):
+            parts.append(t("claims.biggest", len(top), len(rest), _some(rest)))
     facts = asset_facts(repo, text, until - 0.4)
     if facts:
         used = sorted(facts["users"].items(), key=lambda kv: -len(kv[1]))

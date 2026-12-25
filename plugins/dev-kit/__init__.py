@@ -839,8 +839,8 @@ SYMBOL_REFS = {
             "targets": {"type": "array", "items": {"type": "string"},
                         "description": "Several symbols or paths at once (up to 40): one line per name. Use this or target."},
             "assets": {"type": "boolean", "description": "Also search asset and data files (default true)."},
-            "full_assets": {"type": "boolean", "description": "Read Unreal assets whole, not only the names in their header: finds "
-                            "text inside string values and HLSL too. Default false; can take a minute."},
+            "full_assets": {"type": "boolean", "description": "Rarely needed. Default false, which already finds every Unreal asset "
+                            "that uses a class, struct or enum. true also looks for text inside string values and HLSL; takes a minute."},
             "limit": {"type": "integer", "description": "Most lines per group for one target. Default 40."},
             "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
         },
