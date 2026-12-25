@@ -2419,7 +2419,8 @@ class TestPlansAgainstTheRecord(_Game):
         engine = self.box / "Epic Games" / "UE_5.8" / "Engine" / "Source" / "Runtime" / "AssetManager.cpp"      # and such a quote is accepted
         engine.parent.mkdir(parents=True)
         engine.write_text("// engine\nUAssetManager* UAssetManager::GetIfValid()\n{\n    return nullptr;\n}\n", encoding="utf-8")
-        rooted = engine.as_posix()[len(engine.drive):]                     # "/…/Epic Games/…", as on Linux and macOS
+        here = engine.drive == Path.cwd().drive                            # on Windows a path without its drive means the current one
+        rooted = engine.as_posix()[len(engine.drive):] if here else engine.as_posix()      # "/…/Epic Games/…", as on Linux and macOS
         for path in (str(engine), engine.as_posix(), rooted):
             self.assertNotIn("인용", self.told(facts="- 없으면 null이다: `%s:2 >> UAssetManager* UAssetManager::GetIfValid()`" % path)["problems"])
             self.assertIn("인용", self.told(facts="- 없으면 null이다: `%s:2 >> UAssetManager* UAssetManager::GetIfGone()`" % path)["problems"])
