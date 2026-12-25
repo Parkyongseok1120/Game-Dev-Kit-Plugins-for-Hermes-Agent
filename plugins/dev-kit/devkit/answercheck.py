@@ -17,8 +17,27 @@ from .util import Fail, read_file
 
 NUMS = r"\d+(?:\s*[-~–]\s*\d+)?(?:\s*,\s*:?\d+(?:\s*[-~–]\s*\d+)?)*"
 CITE = re.compile(
-    r"(?<![\w/\\:.@-])(?P<path>(?:[A-Za-z]:[\\/])?[\w./\\+@-]*[\w+-]\.[A-Za-z]\w{0,7}):(?P<nums>" + NUMS + r")(?![\w.:])"
+    r"(?<![\w/\\:.@+-])(?P<path>(?:[A-Za-z]:[\\/])?[\w./\\+@-]*[\w+-]\.[A-Za-z]\w{0,7}):(?P<nums>" + NUMS + r")(?![\w.:]|[-~–]\d)"
     r"|(?<=`):(?P<more>" + NUMS + r")(?=`)")
+# The same place in the other usual spellings: `a.cpp`: 3-9 / a.cpp (3~9줄) / a.cpp, lines 3-9 / a.cpp#L3-L9. A number
+# behind a file name can as well be a count, a size, a version or a date ("a.cpp 3개", "a.cpp (120줄)"), so it is
+# a place only with a range, with a word that says "line" in front, or with "번째 줄" or "줄에서" behind.
+_EXT = (r"(?:cpp|cc|cxx|hpp|hxx|hh|h|c|cs|inl|py|gd|jsx?|mjs|cjs|tsx?|vue|svelte|java|kts?|go|rs|swift|mm?|lua|rb|php|dart|scala|ini|json|usf|ush|hlsl|glsl|shader|"
+        r"uproject|uplugin|md|txt|ya?ml|toml|xml|cmake|gradle|sql|sh|ps1)")
+_LNUM = r"[Ll]?\d{1,6}(?!\d)(?:[ \t]{0,2}[-~–][ \t]{0,2}[Ll]?\d{1,6}(?!\d))?"
+_COUNT = (r"[ \t]?(?:줄|라인|행|개|곳|군데|건|번|가지|회|명|종|단계|점|배|초|분|시|일|주|월|년|바이트|글자|자(?![가-힣])|차|퍼센트|%|"
+          r"(?:lines?|loc|functions?|class(?:es)?|methods?|files?|errors?|warnings?|times|places?|calls?|uses|refs?|references|tests?|bytes?|[kmg]i?b|ms|s|sec\w*|min\w*|hours?|days?|"
+          r"items?|spots?|steps?|changes?|hits?|commits?|percent|x|px|fps|hz|cases?|copies|occurrences?|matches|modules?|types?|members?|fields?|param\w*|arg\w*|levels?|points?)\b)")
+SPELLED = re.compile(
+    r"(?<![\w/\\:.@+-])(?P<path>(?:[A-Za-z]:[\\/])?[\w./\\+@-]*[\w+-]\." + _EXT + r")(?![A-Za-z0-9_./\\-])"
+    r"(?P<glue>[`*\"']{0,3}(?:[ \t]?파일)?의?[ \t]{0,2}[,:(\[#]?[ \t]{0,2}`?)"
+    r"(?P<mark>(?:at[ \t]|on[ \t])?lines?[ \t]{1,2}|(?:줄|라인|행)[ \t]{1,2}|(?=[Ll]\d))?"
+    r"(?P<nums>" + _LNUM + r"(?:[ \t]?,[ \t]?:?" + _LNUM + r"(?!" + _COUNT + r"))*)"
+    r"(?![.:/]\d|-|[A-Za-z_])(?:(?P<nth>[ \t]?번째?[ \t]?(?:줄|라인|행))|(?P<unit>[ \t]?(?:줄|라인|행))|(?!" + _COUNT + r"))", re.I)
+_SIZE = re.compile(r"[ \t]?(?:정도|쯤|가량|미만|이하|이상|이내|남짓|짜리|분량|규모|내외|추가|으?로[ \t])")          # "10~20줄 정도"
+_PLACE = re.compile(r"(?:에(?:서)?(?![가-힣]|[ \t]*(?:달|이르|이른|육박|가까|불과|\d))|부터|[ \t]?(?:부근|근처))")    # "42줄에서", not "42줄에 달한다"
+_OTHER = re.compile(r"\d[ \t]?(?:번째?[ \t]?)?(?:줄|행|라인)|\blines?[ \t]\d|\bL\d", re.I)      # "..., and in 223행 X": X belongs to that line
+LONE = 100              # a bare number after "a.cpp:" or in "a.cpp(...)" below this is as likely a count
 FENCE = re.compile(r"^(```|~~~).*?^\1[ \t]*$", re.S | re.M)
 FILE = re.compile(r"(?<![\w./\\+@-])[\w./\\+@-]+\.(?:cpp|cc|cxx|hpp|h|c|cs|py|gd|js|ts|tsx|ini|json|uasset|umap)\b", re.A | re.I)
 NAME = re.compile(r"(?<![\w./\\:-])(?:[A-Za-z_]\w*(?:::|\.|->))*([A-Za-z_]\w{4,})(?![\w/\\]|\.[a-z]{1,4}\b)", re.A)
@@ -41,14 +60,42 @@ def _ranges(text: str) -> list:
     return out
 
 
-def _names(line: str, m, lo: int, hi: int, path: str) -> list:
+def _spelled(line: str) -> list:
+    """[(start, end, path, numbers, lone)]: places in the other spellings. lone: only a number, which may be a size."""
+    out = []
+    for m in SPELLED.finditer(line):
+        nums, glue, tail = m.group("nums"), m.group("glue"), line[m.end():m.end() + 12]
+        ranged, bare = bool(re.search(r"\d[ \t]*[-~–]", nums)), glue.strip("`*\"' \t")
+        lone = False
+        if m.group("unit"):
+            if _SIZE.match(tail) or not (ranged or m.group("mark") or _PLACE.match(tail)):
+                continue                               # "(120줄)": how long it is
+        elif not (ranged or m.group("mark") or m.group("mark") == "" or m.group("nth") or glue == ":"):
+            attached = bare == ":" or glue == "("
+            if not attached or "," in nums or int(re.sub(r"\D", "", nums)) < LONE:
+                continue
+            lone = True
+        out.append((m.start(), m.end(), m.group("path"), re.sub(r"[Ll]", "", nums).replace("~", "-").replace("–", "-"), lone))
+    return out
+
+
+def _places(line: str) -> list:
+    """[(start, end, path or None for a further `:12`, numbers, lone)] of a line, in order."""
+    out = [(m.start(), m.end(), m.group("path"), m.group("nums") or m.group("more"), False) for m in CITE.finditer(line)] if ":" in line else []
+    taken = [(a, b) for a, b, *_ in out]
+    out += [r for r in _spelled(line) if not any(r[0] < b and a < r[1] for a, b in taken)]
+    return sorted(out)
+
+
+def _names(line: str, start: int, end: int, lo: int, hi: int, path: str) -> list:
     """Code names that the answer puts next to this citation, in the same sentence."""
-    before, after = line[lo:m.start()], line[m.end():hi]
+    before, after = line[lo:start], line[end:hi]
     if len(before) > REACH:                           # cut at a space, so that half a name is never looked up
         before = before[-REACH:].partition(" ")[2]
     if len(after) > REACH:
         after = after[:REACH].rpartition(" ")[0]
     before, after = SENTENCE.split(before)[-1], SENTENCE.split(after)[0]
+    before, after = ("" if _OTHER.search(x) else x for x in (before, after))
     if before.rstrip("` *").endswith("("):            # X (file:line), Y ...: what follows belongs to something else
         after = ""
     stem = re.split(r"[/\\]", path)[-1].rsplit(".", 1)[0].lower()
@@ -67,18 +114,16 @@ def citations(answer: str) -> list:
     text = FENCE.sub(lambda m: "\n" * m.group(0).count("\n"), answer)
     out = []
     for line in text.split("\n"):
-        found, last, wide = list(CITE.finditer(line)), None, ""
-        for i, m in enumerate(found):
-            if m.group("path"):
-                last = m.group("path")
-                wide = line[max(0, m.start() - 200):m.start()].rpartition("`")      # `My Folder/a b.cpp:3`
-                wide = wide[2] + last if wide[1] and " " in wide[2] and m.end() < len(line) and line[m.end()] == "`" else ""
+        found, last, wide = _places(line), None, ""
+        for i, (start, end, path, nums, lone) in enumerate(found):
+            if path:
+                last = path
+                wide = line[max(0, start - 200):start].rpartition("`")      # `My Folder/a b.cpp:3`
+                wide = wide[2] + last if wide[1] and " " in wide[2] and end < len(line) and line[end] == "`" else ""
             elif last is None:
                 continue
-            nums = m.group("nums") or m.group("more")
-            names = _names(line, m, found[i - 1].end() if i else 0,
-                           found[i + 1].start() if i + 1 < len(found) else len(line), last)
-            out.append({"path": last, "wide": wide, "ranges": _ranges(nums), "names": names,
+            names = _names(line, start, end, found[i - 1][1] if i else 0, found[i + 1][0] if i + 1 < len(found) else len(line), last)
+            out.append({"path": last, "wide": wide, "ranges": _ranges(nums), "names": names, "lone": lone,
                         "label": "%s:%s" % (last, re.sub(r"\s", "", nums))})
     return out
 
@@ -167,6 +212,8 @@ def check(repo: Path, by: dict, cites: list) -> tuple:
         # one past the end is allowed: some readers count the empty line after the last newline
         length = max(len(cache[f]) for f in files)
         if any(b > length + 1 or a < 1 for a, b in c["ranges"]):
+            if c["lone"]:
+                continue                               # a size or a count, no place
             seen.add(c["label"])
             bad.append((c["label"], t("answer.range", length)))
             continue

@@ -633,6 +633,47 @@ class TestAnswerCheck(unittest.TestCase):
         for fine in ("Hero.cpp:42", "Hero.cpp:75", "Actor.h", "review check"):
             self.assertNotIn(fine, note)
 
+    def test_numbers_that_are_no_place_are_not_read_as_lines(self):
+        cites = self.plugin._m("answercheck").citations
+        for text in ("Foo.cpp 3개", "`Foo.cpp` 3곳", "Foo.cpp (120줄)", "`Foo.cpp`: 120줄", "Foo.cpp 120줄", "Foo.cpp (1,200줄)", "Foo.cpp (약 100~200줄)", "Foo.cpp 100~200줄 정도",
+                     "Foo.cpp 10~20줄 추가", "Foo.cpp를 120줄에서 80줄로 줄인다", "Foo.cpp 120줄에서 80줄로 줄인다", "Foo.cpp 1200줄에 달한다", "Foo.cpp (120 lines)", "Foo.cpp: 120 lines",
+                     "Foo.cpp: 3-4 functions", "Foo.cpp 3-4개", "Foo.cpp 2-3번 호출", "`Foo.cpp`: 3", "`Foo.cpp`: 12, `Bar.cpp`: 30", "Foo.cpp(3), Bar.cpp(12)", "Foo.cpp (3)",
+                     "Foo.cpp 5.8", "Foo.cpp: 5.7-5.8", "Foo.cpp (UE 5.8)", "Foo.cpp 2026-12-25", "Foo.cpp (2026-12-25)", "Foo.cpp: 12/25", "Foo.cpp 12:30-13:00", "Foo.cpp 10-20%",
+                     "Foo.cpp: 60-120 fps", "Foo.cpp 10-20ms", "Foo.cpp 1-2단계", "Foo.cpp 2.", "Foo.cpp\n1. 다음", "Foo.cpp 줄 3개", "Foo.cpp의 줄 수 120", "Foo.cpp (lines: 120)", "Foo.cpp:3개",
+                     "example.com: 100-200", "v1.2 100-200", "Foo.cpp, 3-4일 걸린다", "Foo.cpp 139", "Foo.cpp 2026년", "Foo.cpp (+3)", "Foo.cpp -3", "Foo.cpp 3-4 files"):
+            self.assertEqual([c["label"] for c in cites(text)], [], text)
+
+    def test_the_usual_ways_to_write_a_place_are_read(self):
+        cites = self.plugin._m("answercheck").citations
+        for text in ("Foo.cpp:139-156", "`Foo.cpp:139-156`", "`Foo.cpp`: 139-156", "`Foo.cpp`:139-156", "**Foo.cpp**: 139-156", "`Foo.cpp` 139-156", "Foo.cpp 139~156줄", "Foo.cpp (139-156줄, `GiveItem`)",
+                     "`Foo.cpp` (139~156라인)", "`Foo.cpp`의 139-156줄", "Foo.cpp, lines 139-156", "Foo.cpp lines 139 - 156", "Foo.cpp (lines 139–156)", "Foo.cpp#L139-L156", "Foo.cpp (L139-L156)",
+                     "Foo.cpp:L139-L156", "Foo.cpp [139-156]", "Foo.cpp(139-156)", "Foo.cpp:139-156줄", "Foo.cpp (139-156)", "Foo.cpp 파일의 139~156행", "Foo.cpp: 139-156, 3개 함수"):
+            self.assertEqual([c["label"] for c in cites(text)], ["Foo.cpp:139-156"], text)
+        for text in ("Foo.cpp:139", "Foo.cpp:139에서", "Foo.cpp line 139", "Foo.cpp at line 139", "Foo.cpp L139", "Foo.cpp#L139", "Foo.cpp 139번째 줄", "Foo.cpp의 139번 줄", "Foo.cpp 139줄에서 부른다", "Foo.cpp 줄 139",
+                     "`Foo.cpp`: 139 (`GiveItem`)", "Foo.cpp(139) `GiveItem`"):
+            self.assertEqual([c["label"] for c in cites(text)], ["Foo.cpp:139"], text)
+        self.assertEqual([c["label"] for c in cites("`A/Foo.cpp`: 10-12, 20, 30-32 그리고 Bar.h (5~7줄)")], ["A/Foo.cpp:10-12,20,30-32", "Bar.h:5-7"])
+        self.assertEqual(cites("Foo.cpp (139-156줄, `GiveItem`)")[0]["names"], ["GiveItem"])
+        self.assertEqual(cites("`GiveItem`은 `Foo.cpp`: 139-156에 있다")[0]["names"], ["GiveItem"])
+
+    def test_a_wrong_place_is_found_however_it_is_written(self):
+        for form in ("`Hero.cpp`: 89-91", "`Hero.cpp` (89~91줄)", "Hero.cpp, lines 89-91", "Hero.cpp#L89-L91", "Hero.cpp:89-91"):
+            out = self._turn("%s에서 `MeshLocationOffset`을 적용한다.\n%s\n`Weapon.cpp` (181-184줄)도 본다." % (form, form.replace("89", "40").replace("91", "44")), self._seen())
+            self.assertIsNotNone(out, form)
+            self.assertIn("`MeshLocationOffset`: 42줄", out, form)
+            self.assertIn("`Weapon.cpp:181-184`: 이 파일은 94줄까지뿐이다", out, form)
+        # a name that stands with another line number says nothing about this one
+        self.assertIsNone(self._turn("`Fire`는 Hero.cpp:75에서만 바뀌고, 그 직전 42행에서 Data->MeshLocationOffset을 읽는다.\n`Hero.cpp:42`, `Weapon.cpp:3`", self._seen()))
+        # a lone number after a colon can be a size or a count: it is never called too large
+        self.assertIsNone(self._turn("큰 파일: `Hero.cpp`: 4521, `Weapon.cpp`: 2026, `Hero.cpp`: 9999", self._seen()))
+
+    def test_long_lines_of_citations_stay_fast(self):
+        cites = self.plugin._m("answercheck").citations
+        t0 = time.monotonic()
+        for text in ("Foo.cpp " * 20000, "+" * 60000, "Foo.cpp: " + "1, " * 30000, "Foo.cpp" + " " * 60000 + "1", "a." * 40000, "`" * 60000, "Foo.cpp: 1-" * 9000, "Foo.cpp의" * 9000):
+            cites(text)
+        self.assertLess(time.monotonic() - t0, 5)
+
     def test_ordinary_answers_are_left_alone(self):
         self.assertIsNone(self._turn("`Weapon.cpp:500`을 고쳤다.", self._seen()))                       # not a review
         self.assertIsNone(self._turn("`Hero.cpp:42`, `Hero.cpp:60`, `Weapon.cpp:3`", self._seen()))     # all right
