@@ -1716,6 +1716,33 @@ class TestAssetIndex(_Game):
         self.assertRegex(out, "참조 없음[^\\n]*NoSuchName")
         self.assertRegex(out, "못 읽은 것 3개")
 
+    def test_a_lookup_of_a_type_does_not_send_the_reader_to_the_slow_search(self):
+        for target in ("FItemRow", "Source/Game/Item.h", "UGoneThing", "Source/Game"):                # no asset outside uses these
+            for out in self.both(lambda: self.ask(target=target)):
+                if "BP_Hero" not in out:
+                    self.assertRegex(out, "이 결과로 충분하다|this result is enough", target)
+                self.assertNotIn("full_assets", out, target)
+        for target in ("Jump", "OnlyInTheBody", "bIsLit"):
+            for out in self.both(lambda: self.ask(target=target)):
+                self.assertIn("full_assets: true", out, target)
+                self.assertNotRegex(out, "이 결과로 충분하다|this result is enough", target)
+        self.write("Content/Pointer.uasset", "version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize 12345\n" % ("0" * 64))
+        self.save("lfs")
+        out = self.ask(target="FItemRow")                             # one asset could not be looked at: not enough
+        self.assertNotRegex(out, "충분하다|full_assets")
+        self.assertNotIn("full_assets", self.ask(targets=["FItemRow", "AHero"]))
+
+    def test_assets_left_out_of_this_copy_were_not_checked(self):
+        self.write("Content/Doors.json", '{"Row": "Item"}\n')
+        self.save("json")
+        _git(self.r, "update-index", "--skip-worktree", "Content/BP_Hero.uasset", "Content/Maps/Town.umap", "Content/Doors.json")      # what a sparse checkout does
+        for f in ("Content/BP_Hero.uasset", "Content/Maps/Town.umap", "Content/Doors.json"):
+            (self.r / f).unlink()
+        (self.r / "Content/T_Lamp.uasset").unlink()                                                  # deleted: nothing uses it any more
+        out = self.ask(target="FItemRow")
+        self.assertIn("검사하지 못한 에셋 3개", out)
+        self.assertNotIn("충분하다", out)
+
     def test_other_engines_and_text_assets_still_work(self):
         self.write("Assets/Door.prefab", "%YAML 1.1\n  m_Script: Hero\n  m_MethodName: Jump\n")
         self.write("scenes/door.tscn", '[node name="Hero" type="Node3D"]\n')

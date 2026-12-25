@@ -123,13 +123,15 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
     if not groups or not assets:
         return out
     whole = [f for f in assets if not f.lower().endswith(assetindex.PACKAGE_EXTS)]
-    skipped, bodies = 0, set()
+    skipped, bodies, missing = 0, set(), []
     if packages:
         index = assetindex.Index(repo)
         index.update(packages, deadline)
         found, lost = index.search(groups, exact)
         odd = index.odd()
-        skipped += len(index.left) + len(lost) + sum(1 for f in index.gone if os.path.lexists(repo / f))   # not the deleted ones
+        there = [f for f in index.gone if os.path.lexists(repo / f)]
+        missing += set(index.gone) - set(there)
+        skipped += len(index.left) + len(lost) + len(there)
         for f in odd:
             if assetindex.is_pointer(repo / f):          # Git LFS: only the pointer is here
                 skipped += 1
@@ -148,7 +150,7 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
                 for key, nd in needles.items()} if exact else {}
 
     def read(rel: str):
-        """-> {key: count}, or None when the file was not looked at"""
+        """-> {key: count}, None when the file was not looked at, "gone" when it is not there"""
         if time.time() > deadline:
             return None
         ext = os.path.splitext(rel)[1].lower()
@@ -160,8 +162,8 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
                 with open(repo / rel, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
                     return counts(data, ext)
             return counts((repo / rel).read_bytes(), ext)
-        except FileNotFoundError:                        # deleted, and not committed yet
-            return {}
+        except FileNotFoundError:
+            return "gone"
         except (OSError, ValueError):
             return None
 
@@ -187,11 +189,24 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
                 else:
                     skipped += 1
                 continue
+            if got == "gone":
+                missing.append(rel)
+                continue
             for key, n in got.items():
                 out[key]["hits"].setdefault(rel, n)
+    skipped += _left_out(repo, missing)
     for res in out.values():
         res.update(checked=len(assets) - skipped, skipped=skipped, bodies=len(bodies) - unread, unread=unread)
     return out
+
+
+def _left_out(repo: Path, missing: list) -> int:
+    """How many of the files that are not there git knows as left out of this copy (a sparse checkout). The others were
+    deleted and not committed yet: they use nothing any more."""
+    if not missing or folder.is_plain(repo):
+        return 0
+    rows = run_git(repo, "ls-files", "-t", "-z").stdout.decode("utf-8", "replace").split("\0")
+    return len(set(missing) & {x[2:] for x in rows if x[:2] == "S "})
 
 
 def _asset_hits(repo: Path, files: list, words: list, full: bool = False) -> dict:
@@ -230,11 +245,17 @@ def symbol_refs(repo: Path, cfg: dict, symbol: str, assets: bool = True, full: b
     defs = [p for p in res["places"] if p["role"] == "def"]
     out = {"mode": "symbol", "symbol": symbol, "word": word, "words": res["words"], "defs": defs, "code": code, "inside": inside,
            "members": len(members), "tests": tests, "docs": res["docs"], "named": named, "assets": asset, "dropped": res["dropped"],
-           "def_files": sorted(def_files), "rev": data["rev"]}
+           "def_files": sorted(def_files), "rev": data["rev"], "type": _is_type(data, word)}
     out["none"] = not (code or tests or named or asset["hits"] or res["docs"])
     out["missed"] = folder.missed(repo)
     out["unsaved"] = "" if not keep else _save(repo, "refs", word, dict({k: v for k, v in out.items() if k != "defs"}, defs=len(defs)))
     return out
+
+
+def _is_type(data: dict, word: str) -> bool:
+    """A class, struct or enum: the project defines it, or the name is spelled like an Unreal type that is not here (any more)."""
+    kinds = {kind for rows in data["defs"].values() for _, kind, name in rows if re.split(r"::|\.", name)[-1] == word}
+    return "type" in kinds or not kinds and bool(re.match(r"[UAFEIS][A-Z][a-z]", word))
 
 
 # ------------------------------------------------------------------ refs: a folder or a file
@@ -588,7 +609,10 @@ def render_refs(res: dict, limit: int = 40) -> str:
         if len(a["hits"]) > 20:
             L.append("    " + t("map.more", len(a["hits"]) - 20))
     elif a["checked"]:
-        L.append("  " + t("refs.assets.none", a["checked"]) + (" " + t("refs.assets.header") if a.get("packages") and not a.get("bodies") and not a.get("unread") else ""))
+        more = ""                                      # the header holds the name of every type an asset uses: no reason to read more
+        if a.get("packages") and not a.get("bodies") and not a.get("unread"):
+            more = t("refs.assets.header") if not (res.get("type") or res["mode"] == "path") else "" if a["skipped"] else t("refs.assets.enough")
+        L.append("  " + t("refs.assets.none", a["checked"]) + (" " + more if more else ""))
     if a["skipped"]:
         L.append("  " + t("refs.assets.skipped", a["skipped"]))
     if a.get("unread"):
