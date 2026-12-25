@@ -231,8 +231,8 @@ M = {
     "plan.p.unknowncrit": ("%s가 1절에 없는 기준 %s를 충족한다고 적었다.", "%s claims criterion %s, which section 1 does not have."),
     "plan.p.uncovered": ("%s: 충족하는 단계가 없다 (확인 방법이 있는 단계의 '충족하는 기준'에 적는다).",
                          "No step meets %s (name it under 'Meets' of a step that has a check)."),
-    "plan.p.ident": ("`%s`(%d번째 줄)가 저장소의 코드에 없다. 새로 만들 것이면 뒤에 (새로 만듦), 엔진·라이브러리 것이면 (외부)를 붙인다.",
-                     "`%s` (line %d) is not in the repository's code. Add (new) after it if it will be made, (external) if it "
+    "plan.p.ident": ("`%s`(%d번째 줄)가 저장소의 코드에 없다. 새로 만들 것이면 뒤에 (새로 만듦), 엔진·라이브러리 것이면 (외부)를 계획 전체에서 한 번만 붙인다.",
+                     "`%s` (line %d) is not in the repository's code. Once in the plan, add (new) after it if it will be made, (external) if it "
                      "comes from the engine or a library."),
     "plan.p.cite": ("2절 %d번째 줄의 인용: %s", "Quote on line %d of section 2: %s"),
     "plan.p.nocite": ("2절에 근거 인용(`파일:줄 >> 그 줄의 내용`)이 하나도 없다. repo_map, code_impact로 사실을 찾아 적는다.",
@@ -621,6 +621,10 @@ M = {
     "refs.unsaved": ("결과를 기록 폴더에 저장하지 못했다 (%s). 이 이름의 '없다' 주장은 review check를 통과하지 못한다.",
                      "The result could not be saved (%s). Claims about this name will not pass review check."),
     "arg.need": ("인자 %s에 이름을 넣는다. 예: {\"%s\": \"%s\"}", "Give the argument %s. Example: {\"%s\": \"%s\"}"),
+    "refs.hint": ("[dev-kit] 이름을 쓰는 곳은 이 호출 한 번으로 코드·테스트·파일 이름·에셋까지 찾는다: tool_call %s. 결론 줄이 나오면 같은 이름을 "
+                  "다시 검색하지 말고 답한다.",
+                  "[dev-kit] This one call finds every use of the names, in code, tests, file names and assets: tool_call %s. When it ends "
+                  "with a conclusion line, answer from it and do not search for the same names again."),
     "refs.some": ("결론: %s 참조 있음. 위 목록이 전부다.", "Conclusion: %s is referenced; the list above is all of it."),
     "state.toplevel": ("(함수 밖)", "(outside any function)"),
     "state.head": ("# state %s: 함수 %d개가 만진다 (쓰기 %d, 읽기만 %d), 파일 %d개",

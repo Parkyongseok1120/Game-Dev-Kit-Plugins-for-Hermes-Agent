@@ -1778,6 +1778,28 @@ GUEST_NOTE = ("[unreal-tools] 이 사용자는 일반 유저라 언리얼 프로
               "봐야 하는 질문이면 '프로젝트 코드 검색은 관리자만 쓸 수 있어요'라고 한 줄 안내하고 일반 지식으로만 답하라.")
 
 
+_ENGINE_NAME = re.compile(r"(?<![\w:])([UAFTIES][A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*::[A-Za-z_][A-Za-z0-9_]*)")   # ASCII: a Korean particle may follow
+_LOOKUP_INTENT = re.compile(r"어디|선언|정의|헤더|줄\s*번호|몇\s*줄|인자|매개\s*변수|파라미터|반환|시그니처|확인|찾아|있어|있나|"
+                            r"\b(?:where|declar\w*|defin\w*|header|signature|param\w*|line)\b", re.IGNORECASE)
+
+
+def _symbol_note(prompt: str) -> str | None:
+    """The one call that answers "where is FMath::Clamp declared", ready to send: the tool is behind tool_search, and
+    without this the model greps the engine folder. Given in any folder, as the question itself names the engine class."""
+    names = list(dict.fromkeys(_ENGINE_NAME.findall(prompt)))[:4]
+    if not names or not _LOOKUP_INTENT.search(prompt) or _OTHER_LANG_PROMPT.search(prompt):
+        return None
+    active = _active_project()
+    version = _assoc_version(active) if active else None
+    asked = set(re.findall(r"(?<![\d.])([45]\.\d{1,2})(?![\d])", prompt))
+    if not version or (asked and version not in asked):    # the tool reads the engine of the active project only
+        return None
+    calls = [{"name": SYMBOL_TOOL, "arguments": {"query": n, "sourceMode": "engine_local", "top_k": 3}} for n in names]
+    return (f"[unreal-tools] 엔진 클래스의 선언 위치는 파일 검색 대신 이 호출 한 번으로 찾는다: tool_call "
+            f"{json.dumps({'calls': calls}, ensure_ascii=False)}. resolved로 나온 파일과 줄은 설치된 UE {version} 헤더에서 방금 "
+            "읽은 것이니 다시 확인하지 말고 답하라. not_found이거나 프로젝트의 클래스면 파일 검색으로 찾는다.")
+
+
 def _pending_job_notes(session_id: str) -> list[str]:
     """Report a job this session started even when the turn is about something else."""
     notes = []
@@ -1846,6 +1868,9 @@ def on_pre_llm_call(session_id: str = "", user_message=None, platform: str = "",
                 notes.append(DISCORD_NOTE)
         if full and signal and not projects:
             notes += _pending_job_notes(sid)
+        symbol_note = _symbol_note(prompt) if full else None
+        if symbol_note:
+            notes.append(symbol_note)
         return {"context": "\n".join(notes)} if notes else None
     except Exception as exc:  # never break a turn
         logger.warning("[unreal-autoindex] hook failed: %s", exc)

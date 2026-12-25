@@ -66,6 +66,7 @@ rootfinder = _m("folder")
 answercheck = _m("answercheck")
 quicklint = _m("quicklint")
 handoff = _m("handoff")
+refs = _m("refs")
 uecrash = _m("uecrash")
 cli = _m("__main__")
 util = _m("util")
@@ -553,12 +554,13 @@ def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=Fa
             box["text"] = anchor.reminder(repo, cfg, session_id, first)
             if started:
                 box["started"] = t("hook.started", started["id"], started["sheet"])
+            box["refs"] = refs.hint(user_message) if isinstance(user_message, str) else None
             if first:
                 box["handoff"] = handoff.take_for_new_session(repo)
         _, err = gate.run_budgeted(lambda: work(), min(_budget(cfg), 2.0))
         if err:
             _note_error("pre_llm_call", err)
-        text = "\n".join(x for x in (box.get("started"), box.get("handoff"), box.get("text")) if x)
+        text = "\n".join(x for x in (box.get("started"), box.get("handoff"), box.get("text"), box.get("refs")) if x)
         return {"context": text} if text else None
     except Exception as exc:
         _note_error("pre_llm_call", exc)

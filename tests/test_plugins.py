@@ -362,6 +362,22 @@ class TestUnrealAutoindexAndFreshFacts(unittest.TestCase):
         self.assertTrue(self.uai._is_automated_turn("desktop", cron_msg))
         self.assertTrue(self.uai._is_automated_turn("cron", "UE5 ACharacter"))
 
+    def test_engine_symbol_question_gets_the_ready_call(self):
+        uai, old = self.uai, (self.uai._active_project, self.uai._assoc_version)
+        try:
+            uai._active_project, uai._assoc_version = lambda: Path("Game.uproject"), lambda p: "5.8"
+            note = uai._symbol_note("UE 5.8.4 헤더에서 FMath::Clamp가 어디 있어? AActor::BeginPlay도")
+            calls = json.loads(note[note.index("{"):note.rindex("}") + 1])["calls"]
+            self.assertEqual([c["arguments"]["query"] for c in calls], ["FMath::Clamp", "AActor::BeginPlay"])  # no particle in the name
+            self.assertEqual({c["name"] for c in calls}, {uai.SYMBOL_TOOL})
+            for quiet in ("UE 5.7에서 FMath::Clamp 선언 찾아줘",          # another engine than the tool reads
+                          "std::vector::at 어디 있어", "SQLite::Open 정의 어디", "FMath::Clamp 써서 고쳐줘", "안녕"):
+                self.assertIsNone(uai._symbol_note(quiet), quiet)
+            uai._active_project = lambda: None
+            self.assertIsNone(uai._symbol_note("FMath::Clamp가 어디 있어?"))
+        finally:
+            uai._active_project, uai._assoc_version = old
+
     def test_two_stage_workspace_detection(self):
         with tempfile.TemporaryDirectory() as td:
             ue_dir = Path(td) / "MyUnrealGame"
@@ -588,6 +604,19 @@ class TestAnswerCheck(unittest.TestCase):
 
     REVIEW = {"name": "code-review"}
 
+    def test_question_about_uses_gets_the_ready_call(self):
+        old = self.plugin._session_folder
+        self.plugin._session_folder = lambda task_id="", session_id="": str(self.repo)
+        self.addCleanup(setattr, self.plugin, "_session_folder", old)
+
+        def names(message):
+            text = (self.plugin.on_pre_llm_call(session_id="h", turn_id=message, user_message=message) or {}).get("context") or ""
+            return [c["arguments"]["target"] for c in json.loads(text[text.index('{"calls'):text.rindex("}") + 1])["calls"]] if '{"calls' in text else []
+        self.assertEqual(names("Source/Door.h 의 PlayCreakSound를 지워도 돼? ADoor::Reset은 쓰는 곳이 있어?"), ["PlayCreakSound", "ADoor::Reset"])
+        self.assertEqual(names("is OpenDoor unused?"), ["OpenDoor"])
+        for quiet in ("GetHp를 참조해서 함수 하나 만들어줘", "README.md 지워도 돼?", "OpenDoor 함수 고쳐줘", "안녕"):
+            self.assertEqual(names(quiet), [], quiet)
+
     def test_wrong_lines_are_named_and_right_ones_are_not(self):
         out = self._turn("`Hero.cpp:89-91`이 `MeshLocationOffset`을 적용한다.\n4개를 만든다(`Weapon.cpp:181-184`).\n"
                          "`MeshLocationOffset`은 `Source/Hero.cpp:42`에 있다. 생성은 `CreateWidgets`(`Hero.cpp:75, 110`).\n"
@@ -749,6 +778,32 @@ class TestWithoutGit(unittest.TestCase):
         folder = self.m("folder")
         for wide in (Path.home(), Path.home() / "Documents", Path(Path.home().anchor)):
             self.assertIsNone(folder.project_root(wide), wide)
+
+    def test_the_uses_hint_stays_out_of_other_requests(self):
+        hint = self.m("refs").hint
+        for q in ("`GetHp`를 지워도 돼?", "BagPanel 쓰는 곳 어디야", "Is `OldBag` still used anywhere?", "who uses BagPanel?", "where is GetHp used",
+                  "is SellAll referenced by a test?", "UShop::SellAll 사용처 알려줘"):
+            self.assertIn("symbol_refs", hint(q) or "", q)
+        for q in ("I used BagPanel as a base, add a SellAll button", "BagPanel에 버튼을 추가해줘", "GetHp 함수를 고쳐줘", "쓰는 곳이 어디야?",
+                  "Use BagPanel to draw forty cells", "write a reference page for BagPanel", "안녕"):
+            self.assertIsNone(hint(q), q)
+
+    def test_plan_names_that_are_not_invented_are_not_reported(self):
+        folder, plan, config = self.m("folder"), self.m("plan"), self.m("config")
+        for root in (self.git, self.plain):
+            (root / "CMakeLists.txt").write_text("add_executable(timer_test Source/Timer.cpp)\n", encoding="utf-8")
+            (root / "Game.cfg").write_text("timer.step 5\n", encoding="utf-8")
+            (root / "Notes.md").write_text("OnlyInNotes\n", encoding="utf-8")
+            repo = folder.find_root(root)
+            path = plan.new(repo, config.load(repo), "names")
+            src = path.read_text(encoding="utf-8")
+            line = ("- `Timer` 파일, `CMakeLists.txt`, 빌드 대상 `timer_test`, 설정 `timer.step`, 명령 `cmake`, 도구 `code_impact`.\n"
+                    "- `UCTimer::GetStep()`은 `GetStep()` (새로 만듦)이고 `timer.maxStep` (새로 만듦) 값을 읽는다. 다시 `GetStep()`, `maxStep`.\n"
+                    "- `UCTimer::GetGone()`과 `OnlyInNotes`는 없다.\n")
+            head = re.search(r"^## 2\..*$", src, re.M)
+            path.write_text(src[:head.end()] + "\n" + line + src[head.end():], encoding="utf-8")
+            told = [x for x in plan.check(repo, config.load(repo), path)["problems"] if "저장소의 코드에 없다" in x]
+            self.assertEqual([re.match(r"`(\w+)`", x)[1] for x in told], ["GetGone", "OnlyInNotes"], root)
 
     def test_plan_check_reads_the_folder(self):
         folder, plan, config = self.m("folder"), self.m("plan"), self.m("config")

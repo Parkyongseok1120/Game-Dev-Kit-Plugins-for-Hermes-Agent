@@ -14,7 +14,7 @@ It works with any language, engine or project, also outside a git repository. Al
 1. **Do not change code before approval.** The plan file is the only file this skill makes. Do not create or change files of the repository, and do not use git commands that change it.
 2. **Facts come from tools.** Do not write structure, dependencies or uses from memory or by guessing. Use only the output of `repo_map` and `code_impact`, or files you read yourself.
 3. **Write sources as `file:line >> the text of that line`.** Copy the text from the file. A script looks the line up again.
-4. **Mark what does not exist yet.** `(new file)` after the path of a file to be made, `(new)` after the backticks of a name to be made, `(external)` for names of an engine or library.
+4. **Mark what does not exist yet.** `(new file)` after the path of a file to be made, `(new)` after the backticks of a name to be made, `(external)` for names of an engine or library. Once per name in the whole plan is enough.
 5. **Do not invent completion criteria.** They come from the task sheet, the issue or the user's words. If there are none, ask the user.
 6. **Write the plan in English,** unless the user writes in or asks for another language. Keep the section titles and numbers of the form. Keep code, identifiers, file paths, commands and quoted lines as they are.
 

@@ -215,6 +215,21 @@ def refs(repo: Path, cfg: dict, target: str, assets: bool = True) -> dict:
     return symbol_refs(repo, cfg, target, assets)
 
 
+ASKS_USES = re.compile(r"쓰는\s*곳|쓰이는|쓰이나|쓰고\s*있|사용처|사용하는\s*곳|참조\s*(?:하는|되|가|있|없|찾|검색)|부르는\s*곳|호출하는\s*곳|호출되|안\s*쓰|미사용|"
+                       r"지워도|삭제해도|없애도|\bunused\b|\bnever (?:used|called)\b|\breferenc(?:ed|es)\b|\b(?:is|are|where|still|being|anything|anyone|who)\b[^.?!\n]{0,60}\buse[sd]?\b|\bsafe to (?:delete|remove)\b", re.I)
+A_NAME = re.compile(r"(?<![\w./\\:-])([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z0-9_]+)?)(?![A-Za-z0-9_/\\:-]|\.[A-Za-z0-9])")   # ASCII: a Korean particle may follow
+
+
+def hint(message: str) -> str | None:
+    """The ready call for a question about the uses of a name (the tool is behind tool_search, so it is easily passed over)."""
+    if not ASKS_USES.search(message or ""):
+        return None
+    names = [n for n in dict.fromkeys(A_NAME.findall(message)) if re.search(r"[a-z0-9][A-Z]|[A-Za-z0-9]_[A-Za-z0-9]|::", n)][:4]
+    if not names:
+        return None
+    return t("refs.hint", json.dumps({"calls": [{"name": "symbol_refs", "arguments": {"target": n}} for n in names]}, ensure_ascii=False))
+
+
 def render_refs(res: dict, limit: int = 40) -> str:
     L = []
     a = res["assets"]

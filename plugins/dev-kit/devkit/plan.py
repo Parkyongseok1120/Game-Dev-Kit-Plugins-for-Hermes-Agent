@@ -47,7 +47,9 @@ SOURCE_GLOBS = ("*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hh", "*.hpp", "*.hxx"
                 "*.js", "*.jsx", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.java", "*.kt", "*.kts", "*.scala", "*.go", "*.rs",
                 "*.gd", "*.swift", "*.rb", "*.php", "*.lua", "*.dart", "*.vue", "*.svelte", "*.usf", "*.ush", "*.hlsl",
                 "*.glsl", "*.shader", "*.ps1", "*.sh", "*.ini", "*.json", "*.yaml", "*.yml", "*.toml", "*.uproject",
-                "*.uplugin", "*.Build.cs", "*.tscn", "*.tres", "*.godot")
+                "*.uplugin", "*.Build.cs", "*.tscn", "*.tres", "*.godot",
+                # build files and settings name things too: a CMake target, a config key
+                "CMakeLists.txt", "*.cmake", "Makefile", "*.mk", "*.cfg", "*.conf", "*.xml", "*.csproj", "*.gradle", "*.asmdef")
 
 
 def plans_dir(repo: Path, make: bool = False) -> Path:
@@ -310,6 +312,16 @@ def _words_in_code(repo: Path, words: list) -> set:
     return found
 
 
+# commands a plan names beside the code: not names of the project
+COMMANDS = frozenset("cmake ctest make ninja msbuild dotnet cargo npm npx node yarn pnpm pip pytest python python3 git bash cmd powershell pwsh clang "
+                     "gcc ubt uat godot gradle mvn go rustc tsc eslint grep find repo_map code_impact symbol_refs shared_state plan_check dev_status "
+                     "ue_log_tail devkit hcalc".split())
+
+
+def _parts(tok: str) -> list:
+    return [x for x in re.split(r"::|\.|->", tok.replace("()", "")) if x]
+
+
 # ------------------------------------------------------------------ checking
 def check(repo: Path, cfg: dict, path: Path) -> dict:
     text = decode(path.read_bytes())
@@ -385,8 +397,11 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
         problems.append(t("plan.p.uncovered", c))
     row(t("plan.i.crit"), bool(crit_ids) and not uncovered, t("plan.d.crit", len(crit_ids), len(crit_ids) - len(uncovered)))
 
-    # identifiers in backticks
+    # identifiers in backticks; a name marked once, anywhere in the plan, needs no second mark
     names, spots = [], {}
+    marked = {x for m in re.finditer(r"`([^`\n]+)`", text) if NEW_NAME.match(text[m.end():]) or OUTSIDE.match(text[m.end():])
+              for x in _parts(m.group(1).strip())}
+    file_names = {part for f in files for part in (*f.split("/"), os.path.splitext(f)[0].rsplit("/", 1)[-1])}
     for n in (2, 3, 4, 5, 6, 7):
         for no, line in p["sections"].get(n, {}).get("rows", []):
             if FIELD.match(line) and FIELD.match(line).group(1).lower() in ("확인", "check"):
@@ -396,10 +411,10 @@ def check(repo: Path, cfg: dict, path: Path) -> dict:
                 after = line[m.end():]
                 if NEW_NAME.match(after) or OUTSIDE.match(after) or " " in tok or not IDENT.match(tok):
                     continue
-                if "/" in tok or re.search(r"\.(?:h|hpp|cpp|cs|py|js|ts|go|rs|gd|java|kt|ini|json|md)$", tok, re.I):
+                if tok in file_names or tok.lower() in COMMANDS or (repo / tok).exists() or "/" in tok or re.search(r"\.(?:h|hpp|cpp|cs|py|js|ts|go|rs|gd|java|kt|ini|json|md)$", tok, re.I):
                     continue                              # a path: checked with the steps' files
-                for part in re.split(r"::|\.|->", tok.replace("()", "")):
-                    if len(part) >= 3 and part not in spots:
+                for part in _parts(tok):
+                    if len(part) >= 3 and part not in spots and part not in marked and part not in file_names:
                         names.append(part)
                         spots[part] = no
     present = _words_in_code(repo, names) if names else set()
