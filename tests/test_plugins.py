@@ -2630,11 +2630,12 @@ class TestNamesOfFiles(_Game):
         self.write("Data/Prices.json", "{}\n")
         self.write("Source/Game/Shop.cpp", 'const TCHAR* Path = TEXT("Data/Prices.json");\n')
         self.write("Content/BP_Shop.uasset", _package(["/Script/Engine", "/Game/BP_Hero", "BP_Hero_C"]))
+        self.write("Content/BP_Wall.uasset", _package(["/Script/Engine", "/Game/BP_HeroRed", "BP_HeroRed_C"]))
         self.save("data")
         for out in self.both(lambda: self.ask("Config/DefaultGame.ini", "Data/Prices.json", "Content/BP_Hero.uasset", "AHero")["text"]):
             self.assertEqual([self.said(n, out)[1] for n in ("Config/DefaultGame.ini", "Data/Prices.json", "Content/BP_Hero.uasset")], ["unsure", "used", "used"])
             self.assertIn("Source/Game/Shop.cpp", self.said("Data/Prices.json", out)[0])
-            self.assertIn("Content/BP_Shop.uasset", self.said("Content/BP_Hero.uasset", out)[0])
+            self.assertRegex(self.said("Content/BP_Hero.uasset", out)[0], r"(?:에셋 1개|1 assets) \(Content/BP_Shop\.uasset\)")     # not the one with BP_HeroRed
         self.assertIn("Shop.cpp:1 [text] Prices", self.ask("Data/Prices.json")["text"])
         self.assertRegex(self.ask("Config/DefaultGame.ini")["text"], "단정하지 않는다")
 

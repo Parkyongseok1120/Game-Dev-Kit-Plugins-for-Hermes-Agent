@@ -33,6 +33,7 @@ FIRST_READ = 64 * 1024                 # most headers are smaller: one read
 CHUNK_BYTES = 4 * 1024 * 1024          # text of one chunk before compression
 MAX_CHUNKS = 48                        # more than this, or half of the text dead: the chunks are written anew
 WORKERS = 8
+MANY_WORDS = 40                        # from here on a search first drops the words that no asset holds
 
 _ASCII = re.compile(rb"\0\0([\t\n\r\x20-\x7e]{3,65535})\0")          # FString: int32 length, characters, zero
 _LONG = re.compile(rb"[\x01-\x7f]\0([\t\n\r\x20-\x7e]{60000,})\0")   # the same from 64 KiB on (the actor list of a map)
@@ -300,6 +301,13 @@ class Index:
             if row[2]:
                 by_chunk.setdefault(row[2], []).append((row[3], row[4], path))
         lost = []
+        every = {word.encode("utf-8") for words in groups.values() for word in words}
+        if len(every) > MANY_WORDS:                    # most are in no asset, and most lines are in many: ask each line once
+            lines: set = set()
+            for name in by_chunk:
+                lines.update((self._chunk(name) or b"").split(b"\n"))
+            once = b"\n".join(lines)
+            every = {w for w in every if w in once}
         for name, rows in by_chunk.items():
             text = self._chunk(name)
             if text is None:
@@ -311,7 +319,7 @@ class Index:
                 found = out[key]
                 for word in words:
                     w = word.encode("utf-8")
-                    at = text.find(w)
+                    at = text.find(w) if w in every else -1
                     while at >= 0:
                         a, b = text.rfind(b"\n", 0, at) + 1, text.find(b"\n", at)
                         line = text[a:b]

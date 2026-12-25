@@ -231,9 +231,9 @@ def _left_out(repo: Path, missing: list) -> int:
     return len(set(missing) & {x[2:] for x in rows if x[:2] == "S "})
 
 
-def _asset_hits(repo: Path, files: list, words: list, full: bool = False) -> dict:
+def _asset_hits(repo: Path, files: list, words: list, full: bool = False, exact: bool = False) -> dict:
     """The same for one name and its spellings."""
-    return asset_search(repo, files, {"": asset_words(words)}, full=full)[""]
+    return asset_search(repo, files, {"": words if exact else asset_words(words)}, full=full, exact=exact)[""]
 
 
 NO_ASSETS = {"hits": {}, "via": {}, "checked": 0, "skipped": 0, "packages": 0, "bodies": 0, "unread": 0}
@@ -297,7 +297,7 @@ def path_refs(repo: Path, cfg: dict, target: str, assets: bool = True, full: boo
     data, files = repomap.load(repo, cfg), _files(repo)
     out = _path_names(repo, cfg, data, files, target, called)
     _path_uses(repo, data, files, out, impact._grep(repo, *out["words"]) if out["words"] else {}, {})
-    found = _asset_hits(repo, files, out["probe"], full) if out["probe"] and assets else None
+    found = _asset_hits(repo, files, out["probe"], full, bool(out["plain"])) if out["probe"] and assets else None
     return _path_result(repo, out, found)
 
 
@@ -487,8 +487,11 @@ def many(repo: Path, cfg: dict, targets: list, assets: bool = True, full: bool =
         except Fail as exc:
             rows[target] = {"mode": "error", "error": str(exc)}
     groups = {s: asset_words(words[s]) for s in symbols}
-    groups.update({p: asset_words(r["probe"]) for p, r in paths.items() if r["probe"]})
+    groups.update({p: asset_words(r["probe"]) for p, r in paths.items() if r["probe"] and not r["plain"]})
     found = asset_search(repo, files, groups, full=full) if assets and groups else {}
+    plain = {p: r["probe"] for p, r in paths.items() if r["plain"]}                   # "Idle" is an asset, "Idle_Run" another one
+    if assets and plain:
+        found = {**found, **asset_search(repo, files, plain, full=full, exact=True)}
     every = dict.fromkeys([w for s in symbols for w in words[s]] + [w for r in paths.values() for w in r["words"]])
     hits = impact._grep(repo, *every) if every else {}
     for p, r in paths.items():
