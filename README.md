@@ -1,6 +1,6 @@
 # Hermes Game Dev-Kit Plugins
 
-[한국어 문서 (Korean)](README.ko.md)
+[한국어 문서 (Korean)](README.ko.md) · [Benchmarks](docs/benchmarks.md)
 
 A practical plugin bundle for [Hermes Agent](https://github.com/NousResearch/hermes-agent), built for software and game development—especially with **local 30B-class LLMs** (such as `Muse-Glimmer-1.5-30B` or `Qwen` on `llama.cpp`).
 
@@ -102,6 +102,22 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Plugins calculator,fresh-f
 | `quicklint` | `on`, `off` | `on` (`.uproject`/`.uplugin`, brackets and macros, `.ps1`, and for Unreal C++ the includes that do not exist) |
 | `answer_check` | `on`, `off` | `on` (adds a note under the final answer when a cited `file:line` (also written `file (lines 3-9)`, `file: 3-9` or `file#L3-L9`) does not match the file, or when a code review skipped `review check`. Answers to questions about plans, structure or removals also get a few facts: assets that use an Unreal type called unused or to be removed, files to be changed that were never opened in the chat, which of the ten largest source files were not, and that no source file was opened at all. The answer itself is not changed) |
 | `lang` | `auto`, `ko`, `en` | `auto` (the language chosen in the installer, else the OS locale) |
+
+---
+
+## Benchmarks
+
+Controlled 20-run benchmark on a large Unreal Engine 5.8 C++ project (`JRPGMainGame`, 5,916 `.uasset`/`.umap` assets, `Muse-Glimmer-1.5-30B`, RTX 3090, 2026-12-26), comparing plugin-`OFF` against `v0.4.2`–`v0.4.5` across four zero-hint tasks:
+
+| Version | 4-Task Model Time (vs `OFF`) | `T2` Removal Plan (`#include` breaks) | `T3` Actual Cleanup (Build & 104 Assets) | `T4` Save Hardening (Tests & Depth) |
+|---|---:|---|---|---|
+| **`OFF`** | 4,394.9s / 73.2m (baseline) | 1,193.3s (2 breaks) | 1,345.2s (OK, 31 files) | 1,393.5s (6/6, no `SAVG` guard or garbage-byte test) |
+| **`v0.4.2`** | 5,228.5s / 87.1m (+19.0%) | 2,006.2s (8 breaks) | 1,895.9s (OK, 31 files) | **601.0s** (5/5, no `SAVG` guard) |
+| **`v0.4.3`** | 3,544.0s / 59.1m (-19.4%) | 560.6s (**0 breaks**) | 941.2s (OK, +1/1 test) | 1,257.7s (6/6, `SAVG` guard + staging + readback) |
+| **`v0.4.4`** | 3,020.0s / 50.3m (-31.3%) | 415.9s (4 breaks) | 1,097.2s (OK, 31 files) | 1,121.3s (9/9, `SAVG` guard + truncation test) |
+| **`v0.4.5`** | **2,999.7s / 50.0m (-31.7%)** | **397.7s (0 breaks)** | **940.7s (OK, 31 files)** | 1,023.4s (**10/10**, all 5 defense layers) |
+
+On large Unreal repositories, `v0.4.5` cut total model time by 31.7% vs `OFF` and 42.6% vs `v0.4.2` while catching line/symbol mismatches and `.uasset` references. On a ~20-file C++ repo (`skybag`), `OFF` was faster and lighter; 12B small models (`Gemma 4 12B`) are outside the recommended scope. See the [full benchmark report](docs/benchmarks.md) for setup controls, per-task audits, small-repo comparisons, and remaining limits.
 
 ---
 
