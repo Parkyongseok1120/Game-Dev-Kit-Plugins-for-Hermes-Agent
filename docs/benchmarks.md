@@ -1,10 +1,10 @@
-# Benchmarks (`OFF` · `v0.4.2` – `v0.5.0`)
+# Benchmarks (`OFF` · `v0.4.2` – `v0.5.1`)
 
 [한국어 실측 보고서 (Korean)](benchmarks.ko.md) · [English README](../README.md)
 
-On 2026-12-26 we ran a 20-run controlled comparison on a large Unreal Engine 5.8 C++ project (`JRPGMainGame`, 5,916 `.uasset`/`.umap` assets), testing plugin-`OFF` against `v0.4.2` through `v0.4.5` across four zero-hint tasks. On 2026-12-27 we added `v0.5.0` core regressions (`T1`, `T2`, `T4`), a small plain C++ repo `OFF` vs `v0.5.0` test, and live smoke runs for Unity, Godot, English (`-Lang en`), and `Gemma 4 12B`. This page also keeps the 2026-12-25 small-repo runs (`skyforge` and `skybag`) and `v0.4.2`→`v0.4.3`+ micro-benchmarks.
+On 2026-12-26 we ran a 20-run controlled comparison on a large Unreal Engine 5.8 C++ project (`JRPGMainGame`, 5,916 `.uasset`/`.umap` assets), testing plugin-`OFF` against `v0.4.2` through `v0.4.5` across four zero-hint tasks. On 2026-12-27 we added `v0.5.0` core regressions, small-C++ and multi-engine smokes, and a 6-run controlled `OFF` vs `v0.5.1` comparison on a real Unity `6000.3.14f1` project (`Human-Bartender`, 9,328 tracked files, 806 Unity YAML assets). This page also keeps the 2026-12-25 small-repo runs (`skyforge` and `skybag`) and direct tool micro-benchmarks.
 
-At `v0.4.2`, slow asset scans and code-hiding output compression made the plugin bundle slower than `OFF` (5,228.5s vs 4,394.9s across the four tasks). Starting with `v0.4.3` (3,544.0s), faster header-only asset indexing and code-preserving compression reversed that gap, and bounded tool outputs plus coordinated indexing brought `v0.4.4` (3,020.0s) and `v0.4.5` (2,999.7s) down to **31.7% faster than `OFF`** and **42.6% faster than `v0.4.2`**. In `v0.5.0`, small-repo lightweight mode eliminated the small-C++ slowdown (`v0.5.0` 195.1s / 24,450 tokens vs `OFF` 192.1s / 29,758 tokens), and voluntary `plan_check` calls jumped from `0` across all five prior versions to `6` (`T1`) and `5` (`T2`) with zero false-positive post-answer warnings.
+At `v0.4.2`, slow asset scans and code-hiding output compression made the plugin bundle slower than `OFF` (5,228.5s vs 4,394.9s across the four tasks). Starting with `v0.4.3` (3,544.0s), faster header-only asset indexing and code-preserving compression reversed that gap, and bounded tool outputs plus coordinated indexing brought `v0.4.4` (3,020.0s) and `v0.4.5` (2,999.7s) down to **31.7% faster than `OFF`** and **42.6% faster than `v0.4.2`**. In `v0.5.0`, small-repo lightweight mode eliminated the small-C++ slowdown (`v0.5.0` 195.1s / 24,450 tokens vs `OFF` 192.1s / 29,758 tokens), and voluntary `plan_check` calls jumped from `0` across all five prior versions to `6` (`T1`) and `5` (`T2`) with zero false-positive post-answer warnings. In `v0.5.1`, upgrading Unity support around official Unity workflows (subfolder project detection, incremental asset reverse index, `.meta` integrity gate, `.asmdef`/C# graph, Unity 6 `quicklint`, `Editor.log`/NUnit XML/local API lookup) cut total 3-task model time on `Human-Bartender` from 3,279.4s (54.7m, `OFF`) to **1,726.1s (28.8m, `v0.5.1`)**, a **47.4% reduction**.
 
 ---
 
@@ -167,20 +167,49 @@ Verified on the same local stack (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL`, Hermes `v1.
 
 ---
 
-## 5. What Clearly Improved vs Remaining Limits
+## 5. `v0.5.1` Large Unity 6 Live Comparison (`Human-Bartender`, 2026-12-27)
+
+Six controlled zero-hint runs (`OFF` vs `v0.5.1` across 3 tasks) on a real Unity `6000.3.14f1` project (`Human-Bartender`, `develop` `91f10261`, nested `HumanBartender/` project root, 9,328 tracked files, 806 Unity YAML assets totaling 369 MB). Each run started from a fresh disposable copy (deleted with Recycle Bin emptied and `.dev-kit` temp cache cleared afterward), with `checkpoints.enabled=false` and `Muse-Glimmer-1.5-30B-UD-Q4_K_XL`.
+
+### Direct Tool Micro-Benchmarks (`Human-Bartender`, Read-Only)
+
+| Metric | `v0.5.0` | `v0.5.1` |
+|---|---|---|
+| Nested Unity project profile detection | `None` (missed) | **`Unity`** (`HumanBartender/`, matched `6000.3.14f1` via Unity Hub) |
+| Incremental Unity asset reverse index (806 assets / 369 MB incl. 38 MB TMP fonts) | Uncached full read (>32 MB skipped) | **1.42s cold / 0.022s warm** (`unread=0`) |
+| `symbol_refs` (`OutsideGameLifetimeScope`, 7 scenes) | 2.94s | **1.29s** (`checked=998`, `skipped=0`) |
+| `repo_map` `.asmdef` / C# edges | 76 | **946** (6,490 links in 3.16s) |
+| `quicklint` sweep across all 1,168 `.cs`/`.asmdef` files | Brackets only | **9.92 ms/file, 0 false positives** (flagged only real class-name mismatches & Unity 6 deprecations) |
+| Local Unity API & `PackageCache` lookup (`unity_api_lookup`) | None | **~1.2s** (138 Managed XML docs + `Library/PackageCache`) |
+
+### Live `OFF` vs `v0.5.1` 6-Run Comparison
+
+| Task | `OFF` Wall Time (Tools) | `v0.5.1` Wall Time (Tools / `dev-kit`) | vs `OFF` | Key Quality & Audit Findings |
+|---|---:|---:|---:|---|
+| **`U1` Structure & Plan** | 850.1s (30, all `terminal`) | **492.0s** (35 / **6**) | **-42.1%** | `v0.5.1` also used 26.3% fewer input tokens (77,742 vs 105,462), voluntarily ran `repo_map`, `symbol_refs`, and `plan_check` (29/29 valid citations, `plan_check` 26/26 pass), **0 false alarms** |
+| **`U2` Unused Script Plan** | **454.2s** (14) | 497.7s (33 / **10**) | +9.6% | Both correctly classified all 7 scripts (2 standalone, 5 asset-coupled with `0.unity` / `NewSturMinigame.prefab`). `OFF` cited 0 `file:line` references; `v0.5.1` verified 8/8 `file:line` (`plan_check` 13/13 pass) + removal order with **0 false alarms** |
+| **`U3` `SaveManager` + EditMode Tests** | 1,975.1s (78) | **736.4s** (53 / 0) | **-62.7%** | Both committed paired `.meta` with 0 duplicate GUIDs. Static diff inspection showed `OFF`'s `SaveManagerTests.cs:55` omitted `using Object = UnityEngine.Object;`, causing a `CS0104` ambiguity error on `Object.DestroyImmediate`, while `v0.5.1` included the alias and followed `CraftDiscardTests`. **Note: live Unity `-batchmode -runTests` was blocked by an expired local Unity Hub license (`exit 198`) in both modes and remains unverified live** |
+| **3-Task Total** | **3,279.4s (54.7m)** | **1,726.1s (28.8m)** | **-47.4%** | Major speed gains on `U1` and `U3`, 0 post-answer false alarms |
+
+Four issues surfaced during the first `v0.5.1` live pass (a duplicate `claims.py` asset warning when `0.unity` was already cited, `Debug.LogWarning` flagged as debug output, Unity exit-198 license detection gaps, and `find_editor()` tuple formatting) were fixed and covered by unit tests before release.
+
+---
+
+## 6. What Clearly Improved vs Remaining Limits
 
 ### Clearly Improved
 
-- **End-to-end speed on large Unreal repos:** Total model time across `T1`–`T4` on `JRPGMainGame` dropped from 73.2m (`OFF`) and 87.1m (`v0.4.2`) to 50.3m (`v0.4.4`) and **50.0m (`v0.4.5`)** (-31.7% vs `OFF`, -42.6% vs `v0.4.2`). In `v0.5.0`, `T1` improved further to 575.3s (vs `v0.4.5`'s 637.9s).
-- **Voluntary `plan_check` usage and zero false-alarm precision (`v0.5.0`):** Voluntary `plan_check` calls rose from `0` across `OFF`–`v0.4.5` to `6` (`T1`), `5` (`T2`), and `1` (Unity smoke). All `v0.4.5 T2` false positives (`LocomotionComponent.h:5`, kept `Source/JRPG` files, `USkillComponent`) dropped to `0`, while post-answer verification caught a real `ThreatTypes.h` vs `CombatThreatTypes.h` slip.
+- **End-to-end speed on large Unreal & Unity repos:** Total model time dropped from 73.2m (`OFF`) to **50.0m (`v0.4.5`)** (-31.7%) on `JRPGMainGame` (UE 5.8) and from 54.7m (`OFF`) to **28.8m (`v0.5.1`)** (-47.4%) on `Human-Bartender` (Unity 6000.3).
+- **Voluntary `plan_check` usage and zero false-alarm precision (`v0.5.0`–`v0.5.1`):** Voluntary `plan_check` calls rose from `0` across `OFF`–`v0.4.5` to `6`/`5` on Unreal `T1`/`T2` and `3`/`5` on Unity `U1`/`U2`, with 0 post-answer false positives.
 - **Small plain-repo slowdown eliminated (`v0.5.0`):** With `small_repo_hints=auto`, a 15-file plain C++ repo ran at 195.1s / 24,450 tokens vs `OFF` 192.1s / 29,758 tokens (both 6/6 traps), reversing the `v0.4.2` overhead.
-- **Multi-engine asset recall and build-log compression:** >50% lower time and tokens on noisy build logs (`skyforge`), 110,557→1,848 chars on long UE logs, Unreal `.uasset` recall (9/9 vs 4/5 on `Door.h`), plus live Unity `.cs.meta` GUID (`Boss.prefab`) and Godot `.tscn`/`project.godot` recall.
-- **Locale-independent MSVC hints & clean English mode (`v0.5.0`):** Compiler-code API hints fired twice on real MSVC errors during `T4`, and `-Lang en` produced 0 Korean leaks in live chat.
+- **Multi-engine asset recall and build-log compression:** >50% lower time and tokens on noisy build logs (`skyforge`), 110,557→1,848 chars on long UE logs, Unreal `.uasset` recall (9/9 vs 4/5 on `Door.h`), Unity incremental GUID/`UnityEvent` recall (0.022s warm on 806 assets), and Godot `.tscn`/`project.godot` recall.
+- **Locale-independent compiler/Unity hints & clean English mode:** MSVC (`C2039`), C# (`CS0246`), and Unity lockfile/license-198 hints work across locales, and `-Lang en` produced 0 Korean leaks in live chat.
 
 ### Where Plugins Did Not Help or Limits Remain
 
 - **`calculator` plugin:** When terminal Python is available, the model already uses Python accurately (kept enabled by default for non-terminal surfaces).
 - **12B small models (`Gemma 4 12B`):** Although `v0.5.0` completed 3/3 smoke runs with no hangs and direct file reads, run 2 still missed a `.uasset` reference; 12B models remain outside the recommended target scope.
 - **Single-run model variance:** Even with the same prompt, `v0.4.5 T4` implemented all five save defense layers while `v0.5.0 T4` omitted the `SAVG` guard and raw-byte test on that run.
+- **Live Unity EditMode batch execution unverified:** During the `Human-Bartender` `U3` runs, the test machine's Unity Hub license token was expired (`exit 198`), so live `-batchmode -runTests -testPlatform EditMode` pass/fail execution was not verified on real Unity (NUnit XML parsing is verified via unit tests).
 - **Structural boundaries of static hooks:** `delete_guard`/`edit_guard` cannot intercept pre-existing script files, runtime-assembled paths, or compiled binaries; static reference/order analysis cannot replace the actual linker (`LNK2019`) or macro-constructed symbols.
-- **Untested areas:** Interactive in-editor gameplay QA and multi-trial statistical runs remain outside this suite.
+- **Untested areas:** Interactive in-editor gameplay QA, large real-world Godot repo benchmarks, and multi-trial statistical runs remain outside this suite.

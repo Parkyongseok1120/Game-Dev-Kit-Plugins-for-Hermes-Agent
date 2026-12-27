@@ -250,3 +250,104 @@ def _used_before(repo, text: str) -> bool:
     return bool(git(repo, "grep", "-F", "-l", "-e", text, "HEAD", "--", check=False).strip()) if head(repo) else False
 
 
+def unity_meta_findings(repo, files: list[dict], old, new, profile, listed: list[str]) -> list[dict]:
+    """Unity `.meta` integrity commit gate: orphan .meta, unpaired asset/script moves, and duplicate GUIDs.
+    Respects Unity's `~` suffix (Samples~, Documentation~) and `.` hidden folder ignore rules."""
+    if getattr(profile, "NAME", "") != "Unity" or not files:
+        return []
+    from pathlib import Path
+    from . import unityrefs
+
+    proj_rel = profile.project_root(listed)
+    if proj_rel is None:
+        return []
+    assets_pfx = (proj_rel + "/Assets/") if proj_rel else "Assets/"
+    meta_pkg_dirs = {
+        "/".join(p.split("/")[:2]) + "/"
+        for p in listed
+        if p.lower().endswith(".meta") and ("/Packages/" in ("/" + p))
+    }
+
+    def _in_meta_scope(path: str) -> bool:
+        if unityrefs.is_unity_ignored(path):
+            return False
+        if path.startswith(assets_pfx):
+            return True
+        return any(path.startswith(d) for d in meta_pkg_dirs)
+
+    deleted_paths = {f["path"] for f in files if f["status"] == "D"} | {f["old_path"] for f in files if f["status"] == "R"}
+    added_paths = {f["path"] for f in files if f["status"] in ("A", "R")}
+    listed_set = set(listed)
+    after = (listed_set - deleted_paths) | added_paths
+    renamed_map = {f["old_path"]: f["path"] for f in files if f["status"] == "R"}
+
+    out: list[dict] = []
+    # 1. Orphan .meta when target file/folder was deleted, or newly added .meta with no matching target
+    for f in files:
+        p = f["path"]
+        if not _in_meta_scope(p):
+            continue
+        if f["status"] == "D" and not p.lower().endswith(".meta"):
+            meta = p + ".meta"
+            if meta in after:
+                out.append(_finding("unity_meta", "warn", meta, 0, "", t("gate.unity.meta_orphan", p),
+                                    t("gate.unity.meta_orphan.fix"), "orphan:" + meta))
+        elif f["status"] == "A" and p.lower().endswith(".meta"):
+            target = p[:-5]
+            has_target = (target in after) or any(x.startswith(target + "/") for x in after)
+            if not has_target:
+                out.append(_finding("unity_meta", "warn", p, 0, "", t("gate.unity.meta_orphan", target),
+                                    t("gate.unity.meta_orphan.fix"), "orphan:" + p))
+
+    # 2. Unpaired move (R) without moving its sibling .meta -> breaks GUID references
+    for f in files:
+        if f["status"] != "R":
+            continue
+        old_p, new_p = f["old_path"], f["path"]
+        if old_p.lower().endswith(".meta") or not (_in_meta_scope(old_p) or _in_meta_scope(new_p)):
+            continue
+        old_meta, new_meta = old_p + ".meta", new_p + ".meta"
+        if old_meta in listed_set and renamed_map.get(old_meta) != new_meta:
+            out.append(_finding("unity_meta", "warn", new_p, 0, "", t("gate.unity.meta_move", old_p, old_meta),
+                                t("gate.unity.meta_move.fix"), "move:" + new_p))
+
+    # 3. Duplicate GUID across active .meta files (block!)
+    changed_metas = [
+        f for f in files
+        if f["status"] in ("A", "M", "R") and f["path"].lower().endswith(".meta") and _in_meta_scope(f["path"])
+    ]
+    if changed_metas:
+        gmap = unityrefs.load_guid_map(Path(repo), [x for x in listed if x not in deleted_paths])
+        guid_owners: dict[str, set[str]] = {}
+        for target_rel, guid in gmap.items():
+            meta_rel = target_rel + ".meta"
+            if meta_rel not in deleted_paths and guid:
+                guid_owners.setdefault(guid, set()).add(meta_rel)
+        # Update owners with the commit's new .meta contents
+        changed_by_meta: dict[str, str] = {}
+        for f in changed_metas:
+            mpath = f["path"]
+            for s in guid_owners.values():
+                s.discard(mpath)
+            lines = file_at(repo, f.get("rev", new), mpath)
+            if lines is None and (Path(repo) / mpath).is_file():
+                try:
+                    lines = (Path(repo) / mpath).read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    lines = []
+            guid = unityrefs.guid_from_meta_text("\n".join(lines or []))
+            if guid:
+                changed_by_meta[mpath] = guid
+                guid_owners.setdefault(guid, set()).add(mpath)
+        reported_guids: set[str] = set()
+        for mpath, guid in sorted(changed_by_meta.items()):
+            owners = sorted(guid_owners.get(guid, set()))
+            if len(owners) > 1 and guid not in reported_guids:
+                reported_guids.add(guid)
+                sample = ", ".join(owners[:3]) + (" ..." if len(owners) > 3 else "")
+                out.append(_finding("unity_meta", "block", mpath, 0, guid[:12], t("gate.unity.meta_dup", guid[:12], sample),
+                                    t("gate.unity.meta_dup.fix"), "dup:" + guid[:12]))
+    return _merge_many(out)
+
+
+

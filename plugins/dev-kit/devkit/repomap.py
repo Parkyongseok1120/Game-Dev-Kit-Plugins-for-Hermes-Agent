@@ -25,7 +25,7 @@ from .lang import SKIP_DIRS, Lang, code_mask, definitions, kind_of
 from .msg import names, t
 from .util import Fail, decode, read_json, say, short, strip_dot
 
-VERSION = 3
+VERSION = 4
 MAX_BYTES = 1024 * 1024
 STRIP_SEGMENTS = {"public", "private", "classes", "internal", "src", "source", "include", "inc", "lib"}
 LANG_NAMES = {
@@ -295,7 +295,7 @@ def build(repo: Path, cfg: dict, rev: str) -> dict:
     paths = [p for p, _, _ in tree]
     prof = profiles.active(cfg, paths)
     wanted = [(p, b, s) for p, b, s in tree if s <= MAX_BYTES and
-              (language(p) or os.path.basename(p) in MANIFEST_NAMES or p.endswith((".csproj", ".asmdef", ".uplugin", ".uproject")))]
+              (language(p) or os.path.basename(p) in MANIFEST_NAMES or p.endswith((".csproj", ".asmdef", ".asmref", ".uplugin", ".uproject")))]
     blobs = _blobs(repo, [b for _, b, _ in wanted], rev)
     text: dict = {}
     files = {}
@@ -369,6 +369,53 @@ def build(repo: Path, cfg: dict, rev: str) -> dict:
         d = definitions(p, lines, mask)
         if d:
             defs[p] = [list(x) for x in d[:200]]
+
+    # Unity: add .asmdef/.asmref reference edges + same-project C# type reference edges so structure map isn't sparse
+    if prof is not None and getattr(prof, "NAME", "") == "Unity":
+        from . import unityrefs
+        asm = unityrefs.parse_asmdefs(repo, paths, read=read)
+        for src_asm, tgts in asm["edges"].items():
+            cur = edges.setdefault(src_asm, [])
+            seen_t = {x[0] for x in cur}
+            for tgt in tgts:
+                if tgt not in seen_t:
+                    cur.append([tgt, 1])
+                    seen_t.add(tgt)
+        # Map unique C# type names (len > 2) to their defining file
+        cs_homes: dict[str, list[str]] = defaultdict(list)
+        for f, rows in defs.items():
+            if f.lower().endswith(".cs") and not files[f]["skipped"]:
+                for _, kind, nm in rows:
+                    if kind == "type":
+                        short_nm = nm.rsplit(".", 1)[-1]
+                        if len(short_nm) > 2:
+                            cs_homes[short_nm].append(f)
+        unique_cs = {nm: fs[0] for nm, fs in cs_homes.items() if len(set(fs)) == 1}
+        if unique_cs:
+            ident_re = re.compile(r"\b[A-Z][A-Za-z0-9_]{2,}\b")
+            for p, lines in text.items():
+                if not p.lower().endswith(".cs") or files[p]["skipped"]:
+                    continue
+                mask = masks.get(p) or lines
+                cur = edges.get(p, [])
+                seen_t = {x[0] for x in cur}
+                seen_t.add(p)
+                added_cs = 0
+                for no, ln in enumerate(mask, 1):
+                    if not ln.strip():
+                        continue
+                    for tok in ident_re.findall(ln):
+                        tgt = unique_cs.get(tok)
+                        if tgt and tgt not in seen_t:
+                            cur.append([tgt, no])
+                            seen_t.add(tgt)
+                            added_cs += 1
+                            if added_cs >= 30:
+                                break
+                    if added_cs >= 30:
+                        break
+                if cur:
+                    edges[p] = cur
 
     # entry points
     entries = []

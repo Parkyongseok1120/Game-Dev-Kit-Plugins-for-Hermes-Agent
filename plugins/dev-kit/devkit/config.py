@@ -27,6 +27,7 @@ DEFAULTS = {
     "hook_budget_s": 5.0,
     "judge_words": ["판정", "채점", "검수", "리뷰", "review", "grade", "verdict", "bug-verdict"],
     "unreal_engine": None,        # this PC's engine folder (auto-detected from .uproject if unset)
+    "unity_editor": None,         # this PC's Unity Editor executable or folder (auto-detected via Unity Hub if unset)
     "map_depth": 1,               # folders below a source root that make one module
     "map_commits": 500,           # recent commits read for change counts and files that change together
     "cochange_check": "warn",     # off | warn: a file that usually changes with a changed file is not in the commit
@@ -175,7 +176,7 @@ def set_host(fn) -> None:
 
 HOST_KEYS = ("gate", "edit_guard", "delete_guard", "output_trim", "output_trim_profile", "output_trim_chars",
              "output_trim_text_chars", "output_trim_lines", "tool_output_max_chars", "small_repo_hints",
-             "quicklint", "answer_check", "lang", "unreal_engine")
+             "quicklint", "answer_check", "lang", "unreal_engine", "unity_editor")
 
 
 def load(repo=None, issues: list | None = None) -> dict:

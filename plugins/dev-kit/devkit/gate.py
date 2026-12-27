@@ -25,7 +25,7 @@ from .util import SECRET_RE, Fail, decode, native_path, norm, read_json, say, sh
 
 ITEMS = ("conflict", "secret", "test_weakened", "task_mismatch", "task_swapped", "branch_base", "test_count", "no_verify",
          "plan_files", "plan_steps", "debug_output", "new_todo", "commented_code", "large_binary", "unknown_import",
-         "cochange_missing", "deleted_type")
+         "cochange_missing", "deleted_type", "unity_meta")
 CLASS_ORDER = {"block": 0, "approve": 1, "warn": 2}
 
 
@@ -35,7 +35,7 @@ from .cmdparse import (
 )
 from .gate_checks import (
     CODE_COMMENT, CODE_LIKE, CONFLICT_RE, DEBUG_RE, FAKE_SECRET, TODO_RE,
-    _finding, _merge_many, _same_file, _used_before, branch_finding, hygiene, import_findings, looks_secret, task_findings, task_start, weakened,
+    _finding, _merge_many, _same_file, _used_before, branch_finding, hygiene, import_findings, looks_secret, task_findings, task_start, unity_meta_findings, weakened,
 )
 
 # ------------------------------------------------------------------ what a commit will record
@@ -223,6 +223,7 @@ def evaluate(repo, cfg: dict, *, info: dict | None = None, target: str | None = 
         findings += task_findings(repo, task, title, branch_of, files, task_files, new_tests, wip, range_titles, names)
         findings += branch_finding(repo, base, start, branch if not target else "", cfg, bool(task_id) or bool(target))
         findings += import_findings(repo, files, profile) if not target else import_findings_range(repo, old, new, files, profile)
+        findings += unity_meta_findings(repo, files, old, new if target else INDEX, profile, files_all)
         for extra in _extensions():
             try:
                 findings += extra(repo, cfg, files=files, task=task, target=target, old=old, new=new, top=top, profile=profile)

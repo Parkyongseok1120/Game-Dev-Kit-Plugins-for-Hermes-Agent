@@ -57,6 +57,8 @@ SYMBOL_REFS = _schemas.SYMBOL_REFS
 SHARED_STATE = _schemas.SHARED_STATE
 UE_LOG_TAIL = _schemas.UE_LOG_TAIL
 PLAN_CHECK = _schemas.PLAN_CHECK
+UNITY_LOG_TAIL = _schemas.UNITY_LOG_TAIL
+UNITY_API_LOOKUP = _schemas.UNITY_API_LOOKUP
 SHORT = _slash.SHORT
 NO_REPO_ARG = _slash.NO_REPO_ARG
 PLAIN_OK = _slash.PLAIN_OK
@@ -830,13 +832,31 @@ def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=Fa
             asks = refs.about(user_message) if isinstance(user_message, str) else {}
             if first:
                 box["handoff"] = handoff.take_for_new_session(repo)
-            if (first or any(asks.values())) and uecrash.find_ue_project_root(folder) is not None:
-                _m("deltypes").warm(repo)              # so that the first commit, edit or plan need not wait
-                includes.warm(folder, cfg)
+            if first or any(asks.values()):
+                if uecrash.find_ue_project_root(folder) is not None:
+                    _m("deltypes").warm(repo)              # so that the first commit, edit or plan need not wait
+                    includes.warm(folder, cfg)
+                else:
+                    uprof = _m("profiles").unity
+                    updir = uprof.find_project_dir(repo)
+                    if updir is not None:
+                        _m("deltypes").warm(repo)
+                        if first and isinstance(user_message, str) and re.search(
+                            r"테스트|빌드|컴파일|에러|오류|로그|unity|test|build|compile|editmode|playmode",
+                            user_message, re.I,
+                        ):
+                            uver = uprof.editor_version(repo) or "?"
+                            ued_info = uprof.find_editor(repo, cfg=cfg)
+                            ued = ued_info[0] if isinstance(ued_info, tuple) else (ued_info or "(not found)")
+                            rel_proj = os.path.relpath(str(updir), str(repo)).replace("\\", "/")
+                            env_line = t("hook.unity.env", uver, rel_proj, ued)
+                            if uprof.is_editor_locked(repo):
+                                env_line += " " + t("prof.unity.locked")
+                            box["unity_env"] = env_line
         _, err = gate.run_budgeted(lambda: work(), min(_budget(cfg), 2.0))
         if err:
             _note_error("pre_llm_call", err)
-        text = "\n".join(x for x in (box.get("started"), box.get("handoff"), box.get("text"), box.get("refs")) if x)
+        text = "\n".join(x for x in (box.get("started"), box.get("handoff"), box.get("text"), box.get("unity_env"), box.get("refs")) if x)
         return {"context": text} if text else None
     except Exception as exc:
         _note_error("pre_llm_call", exc)
@@ -1073,6 +1093,38 @@ def _shared_state(params=None, task_id="", session_id="", **kwargs):
 
 
 # ------------------------------------------------------------------ /dev in the chat
+def _unity_log_tail(params=None, task_id="", session_id="", **kwargs):
+    params = params if isinstance(params, dict) else {}
+    try:
+        base = _session_folder(task_id, session_id)
+        given = params.get("path")
+        given = given.strip() if isinstance(given, str) else ""
+        target = os.path.join(base, util.native_path(given)) if given else None
+        max_lines = max(5, min(60, _limit({"limit": params.get("lines")}, 25)))
+        config.load(_repo_of(base) if os.path.isdir(base) else None)
+        ulog = _m("unitylog")
+        data, err = gate.run_budgeted(lambda: ulog.extract(target, max_lines=max_lines), 10.0)
+        if data is None:
+            return json.dumps({"ok": False, "error": err or "no result"}, ensure_ascii=False)
+        data["text"] = ulog.render(data)
+        return json.dumps(data, ensure_ascii=False)
+    except Exception as exc:
+        _note_error("unity_log_tail", exc)
+        return json.dumps({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}, ensure_ascii=False)
+
+
+def _unity_api_lookup(params=None, task_id="", session_id="", **kwargs):
+    def work(repo, cfg, p):
+        uapi = _m("unityapi")
+        query = _need(p, "query", "FindFirstObjectByType")
+        scope = str(p.get("scope") or "all").strip().lower()
+        if scope not in ("all", "engine", "packages"):
+            scope = "all"
+        res = uapi.lookup(repo, query, cfg=cfg, limit=_limit(p, 10), scope=scope)
+        return uapi.render(res)
+    return _run_tool("unity_api_lookup", params, task_id, session_id, work)
+
+
 def _dev_command(raw_args="", session_id="", **kwargs):
     return _slash.run_dev_command(sys.modules[__name__], raw_args=raw_args, session_id=session_id)
 
@@ -1105,7 +1157,9 @@ def register(ctx):
             ("symbol_refs", SYMBOL_REFS, _symbol_refs, "Every reference to a name, in code, tests, file names and assets; or what uses a folder (read-only).", "🔎"),
             ("shared_state", SHARED_STATE, _shared_state, "Who reads and who writes one variable, function by function (read-only).", "🧭"),
             ("plan_check", PLAN_CHECK, _plan_check, "Check a plan in the dev-plan form against the repository (read-only).", "📋"),
-            ("ue_log_tail", UE_LOG_TAIL, _ue_log_tail, "Compact extractor for Unreal Saved/Logs and Saved/Crashes (read-only).", "🪵")):
+            ("ue_log_tail", UE_LOG_TAIL, _ue_log_tail, "Compact extractor for Unreal Saved/Logs and Saved/Crashes (read-only).", "🪵"),
+            ("unity_log_tail", UNITY_LOG_TAIL, _unity_log_tail, "Compact extractor for Unity Editor.log, Player.log, crashes, and NUnit XML test results (read-only).", "🪵"),
+            ("unity_api_lookup", UNITY_API_LOOKUP, _unity_api_lookup, "Local Unity Engine XML docs and Library/PackageCache C# API signature lookup (read-only).", "📖")):
         try:
             ctx.register_tool(name=tool_name, toolset="dev-kit", schema=schema, handler=fn, description=what, emoji=emoji)
         except Exception as exc:

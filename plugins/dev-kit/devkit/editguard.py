@@ -24,7 +24,8 @@ GAME_BINARY_EXTS = frozenset({
 })
 # Serialized engine-managed assets (YAML/text-based, but hand-edits frequently corrupt GUIDs/scenes).
 GAME_ASSET_EXTS = frozenset({
-    ".prefab", ".unity", ".asset", ".meta", ".mat", ".controller", ".anim",
+    ".prefab", ".unity", ".asset", ".meta", ".mat", ".controller", ".overridecontroller",
+    ".anim", ".playable", ".shadergraph", ".vfx", ".inputactions", ".preset",
     ".scn", ".res",
 })
 
@@ -164,7 +165,7 @@ def check_edit(tool_name: str, args: dict | None, base_dir: str, cfg: dict | Non
 _SCRIPT_WRITE_HINT = re.compile(r"write_text|write_bytes|writeFile|Set-Content|Add-Content|Out-File|\bopen\s*\(|<<", re.I)
 _SOURCE_LINT_EXTS = frozenset({
     ".h", ".hpp", ".hh", ".hxx", ".inl", ".cpp", ".cc", ".cxx", ".c",
-    ".cs", ".gd", ".uproject", ".uplugin", ".ps1",
+    ".cs", ".gd", ".uproject", ".uplugin", ".asmdef", ".asmref", ".ps1",
 })
 _PY_OPEN_WRITE = re.compile(
     r"""\bopen\s*\(\s*(?:r?["']([^"'\n]+)["'])\s*,\s*["'][^"'\n]*[wa+x][^"'\n]*["']"""

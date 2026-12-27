@@ -23,7 +23,7 @@ BODIES = (".c", ".cc", ".cpp", ".cxx", ".m", ".mm")
 C_FAMILY = impact.HEADERS + BODIES + (".inl",)
 BY_NAME = fileuse.BY_NAME                                       # these use a type of their own package without an import
 MODULE = ".build.cs"
-MODULE_LISTS = (MODULE, ".target.cs", ".uplugin", ".uproject")
+MODULE_LISTS = (MODULE, ".target.cs", ".uplugin", ".uproject", ".asmdef", ".asmref")
 MAX_TYPES = 200
 
 
@@ -57,14 +57,30 @@ def needs(repo: Path, data: dict, gone) -> list:
                 hit = [d for d in hit if os.path.basename(d) in texts[user]]
             if hit:
                 out.append((user, no, hit, whole))
-    return out + _transitive_c(repo, data, gone, out) + _unresolved(repo, data, gone) + _by_name(repo, data, gone)
+    return out + _transitive_c(repo, data, gone, out) + _asmdef_needs(repo, data, gone) + _unresolved(repo, data, gone) + _by_name(repo, data, gone)
+
+
+def _asmdef_needs(repo: Path, data: dict, gone: set) -> list:
+    """Unity .asmdef/.asmref files that reference a removed .asmdef (by name or GUID:)."""
+    gone_asm = {f for f in gone if f.lower().endswith(".asmdef")}
+    if not gone_asm:
+        return []
+    listed = list(data["files"])
+    asm = unityrefs.parse_asmdefs(repo, listed)
+    out = []
+    for src, tgts in sorted(asm["edges"].items()):
+        hit = [t for t in tgts if t in gone_asm and src != t]
+        if hit and (repo / src).is_file():
+            out.append((src, 1, hit, True))
+    return out
 
 
 MAX_TRANSITIVE_HOPS = 4
 _DYNAMIC_LOAD = re.compile(
     r"\b(?:LoadClass|StaticLoadObject|StaticLoadClass|StaticFindObject|FindObject|FSoftClassPath|FSoftObjectPath|"
     r"FClassFinder|FObjectFinder|Type\.GetType|Resources\.Load|AddComponent|SendMessage|ResourceLoader\.load|"
-    r"preload|load)\s*[<(]",
+    r"Addressables\.LoadAsset\w*|AssetDatabase\.LoadAsset\w*|ScriptableObject\.CreateInstance|"
+    r"StartCoroutine|InvokeRepeating|Invoke|preload|load)\s*[<(]",
     re.I,
 )
 
@@ -532,6 +548,18 @@ def remove_impact(repo: Path, cfg: dict, given: list, until: float) -> dict:
                     hits[n] = sorted(set(hits.get(n, ())) | set(clean_u))
             skipped = max(skipped, got["unread"])
             checked = max(checked, got["of"])
+        # Also check UnityEvent m_MethodName callbacks for methods defined inside removed C# files
+        cs_methods = sorted({
+            _last(name) for f in files if f.lower().endswith(".cs")
+            for _, kind, name in data["defs"].get(f, ()) if kind != "type" and len(_last(name)) > 2
+        })
+        if cs_methods:
+            mgot = unityrefs.method_users(repo, all_files, cs_methods, until)
+            for mn, users in mgot["users"].items():
+                clean_u = [p for p in users if p not in gone]
+                if clean_u:
+                    key = f"UnityEvent:{mn}"
+                    hits[key] = sorted(set(hits.get(key, ())) | set(clean_u))
     elif pname == "Godot":
         gtargets = {}
         for f in files:
@@ -555,7 +583,7 @@ def remove_impact(repo: Path, cfg: dict, given: list, until: float) -> dict:
     return {"files": files, "bad": bad, "by_type": by_type, "types": names[:MAX_TYPES], "left": names[MAX_TYPES:], "twice": sorted(twice),
             "outside": {f: sorted(x.items()) for f, x in sorted(outside.items())}, "needing": sorted(needing), "assets": hits, "settings": sorted(settings),
             "dynamic": dynamic, "checked": checked, "skipped": skipped,
-            "rounds": order(rows, [f for f in files if repomap.language(f) or f.lower().endswith(MODULE)], data)}
+            "rounds": order(rows, [f for f in files if repomap.language(f) or f.lower().endswith((MODULE, ".asmdef", ".asmref"))], data)}
 
 
 def render(res: dict, limit: int = 35) -> str:

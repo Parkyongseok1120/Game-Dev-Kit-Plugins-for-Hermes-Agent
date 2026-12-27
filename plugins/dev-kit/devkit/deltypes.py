@@ -134,16 +134,20 @@ _lock = threading.Lock()
 
 
 def warm(repo, again: float = 600.0) -> bool:
-    """Bring the index of asset names up to date in the background, at most once in `again` seconds. Daemon worker
-    threads never hold up process exit, and cooperate with foreground calls via assetindex per-repo state."""
+    """Bring the index of asset names/GUIDs up to date in the background, at most once in `again` seconds. Daemon worker
+    threads never hold up process exit, and cooperate with foreground calls via per-repo state."""
     key = str(repo)
     workers = min(4, max(1, (os.cpu_count() or 2) // 2))
 
     def work():
         try:
-            files = [f for f in tracked(Path(repo)) if f.lower().endswith(assetindex.PACKAGE_EXTS) and refs.is_asset(f)]
-            if files:
-                assetindex.Index(repo).update(files, time.time() + 300, workers=workers, daemon=True)
+            all_files = tracked(Path(repo))
+            ue_files = [f for f in all_files if f.lower().endswith(assetindex.PACKAGE_EXTS) and refs.is_asset(f)]
+            if ue_files:
+                assetindex.Index(repo).update(ue_files, time.time() + 300, workers=workers, daemon=True)
+            elif any(f.lower().endswith(".meta") for f in all_files):
+                unityrefs.load_guid_map(Path(repo), all_files)
+                unityrefs.update_asset_index(Path(repo), all_files, time.time() + 120)
         except Exception:                              # only a head start: the check itself reports what goes wrong
             pass
     with _lock:
@@ -158,22 +162,46 @@ def warm(repo, again: float = 600.0) -> bool:
 
 # ------------------------------------------------------------------ the check
 def _gate_unity(repo, files, old, deleted, listed, until):
-    gone_cs = {}
+    # Track renamed .meta pairs so moving Foo.cs + Foo.cs.meta together (preserving GUID) is not flagged
+    moved_metas = {
+        (f.get("old_path") or "")[:-5]: f["path"][:-5]
+        for f in files
+        if f["status"] == "R" and (f.get("old_path") or "").lower().endswith(".meta") and f["path"].lower().endswith(".meta")
+    }
+    # Collect [MovedFrom(...)] old class names declared in added/modified C# files of this commit
+    moved_from: set[str] = set()
+    for f in files:
+        if f["status"] != "D" and f["path"].lower().endswith(".cs"):
+            txt = "\n".join(file_at(repo, f.get("rev", WORKTREE), f["path"]) or [])
+            moved_from |= unityrefs.moved_from_names(txt)
+
+    check_exts = (".cs",) + unityrefs.UNITY_ASSET_EXTS
+    gone_items: dict[str, str] = {}
     for f in files:
         was = f.get("old_path") or f["path"]
-        if f["status"] in ("D", "R") and was.lower().endswith(".cs"):
-            meta = was + ".meta"
-            meta_lines = file_at(repo, old, meta) or (_disk(repo, meta).splitlines() if (Path(repo) / meta).is_file() else [])
-            guid = unityrefs.guid_from_meta_text("\n".join(meta_lines))
-            if guid:
-                gone_cs[was] = guid
-    if not gone_cs:
+        if f["status"] not in ("D", "R") or unityrefs.is_unity_ignored(was):
+            continue
+        if not was.lower().endswith(check_exts):
+            continue
+        if f["status"] == "R" and moved_metas.get(was) == f["path"]:
+            continue  # moved together with its .meta -> GUID preserved
+        if was.lower().endswith(".cs") and moved_from:
+            old_txt = "\n".join(file_at(repo, old, was) or [])
+            old_types = unityrefs.cs_types_in(old_txt)
+            if old_types and all(tp in moved_from for tp in old_types):
+                continue
+        meta = was + ".meta"
+        meta_lines = file_at(repo, old, meta) or (_disk(repo, meta).splitlines() if (Path(repo) / meta).is_file() else [])
+        guid = unityrefs.guid_from_meta_text("\n".join(meta_lines))
+        if guid:
+            gone_items[was] = guid
+    if not gone_items:
         return []
     keep_listed = [p for p in listed if p not in deleted]
-    got = unityrefs.asset_users(repo, keep_listed, gone_cs, until)
+    got = unityrefs.asset_users(repo, keep_listed, gone_items, until)
     out = []
-    for path, guid in sorted(gone_cs.items()):
-        users = got["users"].get(path, [])
+    for path, guid in sorted(gone_items.items()):
+        users = [u for u in got["users"].get(path, []) if u != path]
         if users:
             out.append(gate._finding(ITEM, "warn", path, 0, "", t("gate.deltype.unity", path, guid[:8], len(users), _few(users)),
                                      t("gate.deltype.unity.fix"), path))

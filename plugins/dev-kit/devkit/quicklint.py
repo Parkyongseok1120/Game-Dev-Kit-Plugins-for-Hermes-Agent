@@ -22,7 +22,7 @@ from .msg import t
 from .util import decode, native_path
 
 MAX_BYTES = 2 * 1024 * 1024  # 2 MiB
-_JSON_GAME_EXTS = frozenset({".uproject", ".uplugin"})
+_JSON_GAME_EXTS = frozenset({".uproject", ".uplugin", ".asmdef", ".asmref"})
 _C_LIKE_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx", ".inl", ".cpp", ".cc", ".cxx", ".c", ".cs"})
 _CPP_HEADER_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx"})
 _CPP_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx", ".inl", ".cpp", ".cc", ".cxx", ".c"})
@@ -583,6 +583,198 @@ def _check_cpp_pitfalls(p: Path) -> str | None:
     return _check_ue_log_printf(p, no_comments, masked)
 
 
+def _find_unity_project_for_file(p: Path) -> Path | None:
+    """Walk upward from a C# file to locate its enclosing Unity project root, or None."""
+    cur = p.parent
+    for _ in range(12):
+        if (cur / "ProjectSettings" / "ProjectVersion.txt").is_file() or (
+            (cur / "Assets").is_dir() and (cur / "ProjectSettings").is_dir()
+        ):
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def _is_unity_editor_script(p: Path, unity_root: Path) -> bool:
+    """True when the script sits inside an Editor/ folder or an Editor-only .asmdef directory."""
+    try:
+        rel_parts = [x.lower() for x in p.relative_to(unity_root).parts[:-1]]
+    except ValueError:
+        rel_parts = [x.lower() for x in p.parts[:-1]]
+    if "editor" in rel_parts:
+        return True
+    cur = p.parent
+    for _ in range(8):
+        try:
+            for asm in cur.glob("*.asmdef"):
+                data = json.loads(decode(asm.read_bytes()) or "{}")
+                inc = data.get("includePlatforms") if isinstance(data, dict) else None
+                if isinstance(inc, list) and inc and all(str(x) == "Editor" for x in inc):
+                    return True
+                return False  # nearest asmdef is not Editor-only
+        except (OSError, ValueError):
+            pass
+        if cur == unity_root or cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+_CS_UNITY_BASE = re.compile(
+    r"(?m)^\s*(?:public\s+)?(?:sealed\s+)?class\s+([A-Za-z_]\w*)\s*:\s*[^{\n]*\b(MonoBehaviour|ScriptableObject)\b"
+)
+_CS_SKIP_CLASS = re.compile(r"\b(?:partial|abstract|static)\s+class\b|class\s+[A-Za-z_]\w*\s*<")
+_CS_SER_PROP = re.compile(
+    r"\[\s*(?:UnityEngine\.)?SerializeField\s*\](?:\s*\[[^\]]*\])*\s*"
+    r"(?:(?:public|private|protected|internal|new|virtual|override|sealed|readonly)\s+)*"
+    r"[\w<>\[\],.? ]+\s+([A-Za-z_]\w*)\s*\{\s*(?:(?:private|protected|internal)\s+)?get\b"
+)
+_CS_UNITY_EDITOR_USING = re.compile(r"^\s*(?:global\s+)?using\s+(?:static\s+)?UnityEditor(?:\s*[.;])")
+_CS_FINDOBJ = re.compile(r"\bFindObjects?OfType\s*(?:<|\()")
+_CS_RB_DECL = re.compile(r"\bRigidbody(?:2D)?\s+([A-Za-z_]\w*)\b")
+_CS_CM2_USING = re.compile(r"^\s*using\s+Cinemachine\s*;")
+_CS_CM2_TYPE = re.compile(r"\bCinemachineVirtualCamera\b")
+
+
+def _mask_cs(src: str) -> str:
+    """Replace C# comments and string literals with spaces while preserving newlines."""
+    out: list[str] = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            if nl < 0:
+                break
+            out.append(" ")
+            i = nl
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            end = src.find("*/", i + 2)
+            if end < 0:
+                out.append("\n" * src.count("\n", i))
+                break
+            out.append("\n" * src.count("\n", i, end + 2) + " ")
+            i = end + 2
+            continue
+        if ch == '"' or (ch in "$@" and re.match(r'[$@]+"', src[i:i + 8])):
+            j = _cs_string(src, i)
+            out.append("\n" * src.count("\n", i, j) + " ")
+            i = j
+            continue
+        if ch == "'":
+            j = i + 1
+            while j < n and src[j] != "\n":
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == "'":
+                    j += 1
+                    break
+                j += 1
+            out.append(" ")
+            i = min(j, n)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _check_unity_cs(p: Path) -> str | None:
+    """Low-false-positive Unity C# & Unity 6 checks after bracket balance passes."""
+    unity_root = _find_unity_project_for_file(p)
+    if unity_root is None:
+        return None
+    try:
+        src = decode(p.read_bytes()).replace("\r\n", "\n")
+    except OSError:
+        return None
+    masked = _mask_cs(src)
+    lines = masked.split("\n")
+
+    # 1. Runtime script using UnityEditor outside `#if UNITY_EDITOR`
+    if not _is_unity_editor_script(p, unity_root):
+        ed_stack: list[bool] = []
+        for idx, ln in enumerate(lines, 1):
+            s = ln.strip()
+            if s.startswith("#"):
+                m = _DIRECTIVE.match(s)
+                w = m.group(1) if m else ""
+                if w == "if":
+                    ed_stack.append(bool(re.search(r"\bUNITY_EDITOR\b", s) and not re.search(r"!\s*UNITY_EDITOR\b", s)))
+                elif w in ("ifdef", "ifndef"):
+                    ed_stack.append(False)
+                elif w == "elif" and ed_stack:
+                    ed_stack[-1] = bool(re.search(r"\bUNITY_EDITOR\b", s) and not re.search(r"!\s*UNITY_EDITOR\b", s))
+                elif w == "else" and ed_stack:
+                    ed_stack[-1] = False
+                elif w == "endif" and ed_stack:
+                    ed_stack.pop()
+                continue
+            if _CS_UNITY_EDITOR_USING.match(ln) and not any(ed_stack):
+                return f"{p.name}:{idx}: 'using UnityEditor' outside '#if UNITY_EDITOR' in runtime script (breaks player builds)"
+
+    # 2. [SerializeField] placed on an auto-property instead of [field: SerializeField]
+    m_sp = _CS_SER_PROP.search(masked)
+    if m_sp:
+        line_no = masked.count("\n", 0, m_sp.start()) + 1
+        return f"{p.name}:{line_no}: [SerializeField] on auto-property '{m_sp.group(1)}' is ignored; use [field: SerializeField]"
+
+    # 3. Top-level MonoBehaviour / ScriptableObject class name must match filename; no `new MonoBehaviour()`
+    stem = p.stem
+    unity_classes: list[tuple[str, str, int]] = []
+    brace_depth = 0
+    in_ns_depth = 0
+    for idx, ln in enumerate(lines, 1):
+        # Track namespace opening before class check
+        if re.match(r"^\s*namespace\s+[\w.]+\s*(?:\{|$)", ln) and ";" not in ln:
+            in_ns_depth = max(in_ns_depth, 1)
+        if brace_depth <= in_ns_depth and not _CS_SKIP_CLASS.search(ln):
+            mc = _CS_UNITY_BASE.match(ln)
+            if mc:
+                unity_classes.append((mc.group(1), mc.group(2), idx))
+        brace_depth += ln.count("{") - ln.count("}")
+        if brace_depth < 0:
+            brace_depth = 0
+
+    if unity_classes:
+        all_declared = set(re.findall(r"\b(?:class|struct|interface|enum|record)\s+([A-Za-z_]\w*)", masked))
+        if stem not in all_declared and not re.search(r"\bpartial\s+class\s+" + re.escape(stem) + r"\b", masked):
+            cname, base, ln = unity_classes[0]
+            return f"{p.name}:{ln}: {base} '{cname}' does not match file name '{p.name}' (Unity cannot attach mismatched script names)"
+        for cname, base, _ in unity_classes:
+            m_new = re.search(r"\bnew\s+" + re.escape(cname) + r"\s*\(", masked)
+            if m_new:
+                line_no = masked.count("\n", 0, m_new.start()) + 1
+                fix = f"AddComponent<{cname}>()" if base == "MonoBehaviour" else f"ScriptableObject.CreateInstance<{cname}>()"
+                return f"{p.name}:{line_no}: avoid 'new {cname}()' for {base}; use {fix}"
+
+    # 4. Unity 6 (6000.x) deprecated API checks (strictly gated on ProjectVersion.txt >= 6000)
+    from .profiles import unity as unity_prof
+    if unity_prof.is_unity6(unity_root):
+        m_fo = _CS_FINDOBJ.search(masked)
+        if m_fo:
+            line_no = masked.count("\n", 0, m_fo.start()) + 1
+            return f"{p.name}:{line_no}: {m_fo.group(0).rstrip('<(')} is deprecated in Unity 6; use FindFirstObjectByType / FindAnyObjectByType / FindObjectsByType"
+        rb_vars = {v for v in _CS_RB_DECL.findall(masked) if v not in ("if", "for", "while", "return", "new")}
+        for v in sorted(rb_vars):
+            m_vel = re.search(r"\b" + re.escape(v) + r"\.velocity\b", masked)
+            if m_vel:
+                line_no = masked.count("\n", 0, m_vel.start()) + 1
+                return f"{p.name}:{line_no}: Rigidbody.velocity is deprecated in Unity 6; use '{v}.linearVelocity'"
+        pkgs = unity_prof.manifest_packages(unity_root)
+        cm_ver = pkgs.get("com.unity.cinemachine", "")
+        if cm_ver.startswith("3."):
+            m_cm = _CS_CM2_USING.search(masked) or _CS_CM2_TYPE.search(masked)
+            if m_cm:
+                line_no = masked.count("\n", 0, m_cm.start()) + 1
+                return f"{p.name}:{line_no}: Cinemachine 3 uses 'using Unity.Cinemachine;' and 'CinemachineCamera' (not Cinemachine 2 API)"
+    return None
+
+
 def _check_gdscript(p: Path) -> str | None:
     """Fast bracket balance check for GDScript (.gd), skipping # comments and quoted strings."""
     try:
@@ -697,6 +889,10 @@ def check_file(path: str | Path, cfg: dict | None = None) -> str | None:
             cpp_warn = _check_cpp_pitfalls(p)
             if cpp_warn:
                 return t("quicklint.ue", cpp_warn)
+        elif not err and ext == ".cs":
+            u_warn = _check_unity_cs(p)
+            if u_warn:
+                return t("quicklint.unity", u_warn)
     elif ext in _GD_EXTS:
         err = _check_gdscript(p)
     elif ext == ".ps1":

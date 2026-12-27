@@ -72,7 +72,7 @@ _COMPARISON_PARENS = re.compile(
     r"(?:대응\s*(?:파일|클래스|구현|버전|컴포넌트|시스템)|대응물|예시?|예를\s*들어|비교|\b(?:counterparts?|equivalents?|e\.g\.|such\s+as|for\s+example)\b)[^(\n]{0,24}\([^()\n]{0,400}\)",
     re.I,
 )
-_SCOPE = re.compile(r"(?:에서|에는|내부|안에|안의|외부|바깥|밖)|\bC\+\+|Source|소스|코드(?:에|상|만)|말고|외에|\b(?:in|inside|within|outside|besides|except|from)\b", re.I)
+_SCOPE = re.compile(r"(?:에서|에는|내부|안에|안의|외부|바깥|밖)|\bC\+\+|C#|Source|소스|코드(?:\s*(?:참조|사용|호출|기준|내|안|쪽)|에|상|만)|\bcode\b|말고|외에|\b(?:in|inside|within|outside|besides|except|from)\b", re.I)
 # the place of a use, not the thing that is not used: "FooB에서", "in FooB"
 _PLACE_AFTER = re.compile(r"(?:\(\))?[`'\")\]]*\s?(?:에서|에는|에게|의|와|과|로|으로|처럼|보다|대신|쪽|안(?=에|의|\s)|내부|속(?=에|의|\s))(?![A-Za-z])")
 _PLACE_BEFORE = re.compile(r"(?<!rid )(?<!references )(?<!reference )(?<!callers )(?<!calls )(?<!uses )(?<!users )(?<!consumers )(?<!usages )\b(?:in|inside|within|by|from|of|with|into|to|vs\.?|like|than)\s+[`'\"(]*$", re.I)
@@ -555,7 +555,8 @@ class Opened:
     def _add(self, word: str, here: str, sure: bool = True) -> None:
         path = native_path(word.strip().strip("\"'"))
         low_p = path.replace("\\", "/").lower()
-        if "engine/source/" in low_p or "engine/plugins/" in low_p:
+        if ("engine/source/" in low_p or "engine/plugins/" in low_p
+                or "library/packagecache/" in low_p or "unity/hub/editor/" in low_p):
             self.engine_checked = True
         if "$" in path:                                # $ROOT/Source/x.cpp: the part after the variable
             path, sure = re.sub(r"^.*\$[^/\\]*[/\\]?", "", path), False
@@ -584,7 +585,7 @@ class Opened:
             return
         if not isinstance(args, dict) or tool in _OWN:
             return
-        if "unreal_symbol_lookup" in tool or "unreal_rag_search" in tool:
+        if "unreal_symbol_lookup" in tool or "unreal_rag_search" in tool or tool == "unity_api_lookup":
             self.engine_checked = True
             return
         if tool == "terminal":
@@ -808,9 +809,10 @@ def _unity_asset_facts(repo: Path, text: str, listed: list[str], until: float) -
     gmap = unityrefs.load_guid_map(repo, listed)
     if not gmap:
         return None
+    check_exts = (".cs",) + unityrefs.UNITY_ASSET_EXTS
     targets: dict[str, str] = {}
     for rel in rem_files:
-        if rel.lower().endswith(".cs") and rel in gmap:
+        if rel.lower().endswith(check_exts) and rel in gmap:
             targets[os.path.basename(rel)] = gmap[rel]
     if names:
         wanted = {n for n in list(names)[:MAX_NAMES] if re.fullmatch(r"[A-Za-z_]\w*", n)}
@@ -1019,14 +1021,19 @@ def note(text: str, repo: Path, cfg: dict, opened: Opened | None, whole: bool, s
             parts.append(t("claims.biggest", len(top), len(rest), _some(rest)))
     facts = asset_facts(repo, text, until - 0.4, cfg=cfg)
     if facts:
-        used = sorted(facts["users"].items(), key=lambda kv: -len(kv[1]))
+        def _cited_asset(path: str) -> bool:
+            bn = os.path.basename(path)
+            return bool(bn and re.search(r"(?<![A-Za-z0-9_])" + re.escape(bn) + r"(?![A-Za-z0-9_])", text))
+        unmentioned = {n: [p for p in ps if not _cited_asset(p)] for n, ps in facts["users"].items()}
+        unmentioned = {n: ps for n, ps in unmentioned.items() if ps}
+        used = sorted(unmentioned.items(), key=lambda kv: -len(kv[1]))
         if used:
             parts.append(t("claims.assets", len(facts["types"]), len(used), "; ".join(
                 "`%s` %s" % (n, _some([os.path.basename(x) for x in sorted(p)], 1)) for n, p in used[:12]) + (" …" if len(used) > 12 else "")))
         if facts["late"]:
             left = [n for n in facts["types"] if n not in facts["users"]]
             parts.append(t("claims.assets.late", facts["unread"], facts["of"], len(left), refs.call_text(("symbol_refs", {"targets": left[:refs.MAX_TARGETS]}))))
-        elif not used and len(facts["asked"]) < len(facts["types"]):      # the answer did not have it from the tool
+        elif not facts["users"] and len(facts["asked"]) < len(facts["types"]):      # the answer did not have it from the tool
             parts.append(t("claims.assets.none", len(facts["types"]), facts["of"]))
     for n, places in code_facts(repo, cfg, text, until - 0.4):
         parts.append(t("claims.code", n, _some(places)))

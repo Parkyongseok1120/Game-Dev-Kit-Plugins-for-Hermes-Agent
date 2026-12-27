@@ -1,5 +1,5 @@
 name: dev-kit
-version: "0.5.0"
+version: "0.5.1"
 requires_hermes: ">=1.0.0"
 description: >-
   Non-overlapping mechanical checks and game-dev safety rails for local-LLM coding: commit gate,
@@ -25,6 +25,8 @@ provides_tools:
   - code_impact
   - plan_check
   - ue_log_tail
+  - unity_log_tail
+  - unity_api_lookup
   - symbol_refs
   - shared_state
 config_schema:
@@ -84,3 +86,7 @@ config_schema:
     type: string
     default: ""
     description: "Optional override for Unreal Engine install directory (auto-detected from .uproject when empty)."
+  unity_editor:
+    type: string
+    default: ""
+    description: "Optional override for Unity Editor executable or install directory (auto-detected via Unity Hub when empty)."

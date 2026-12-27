@@ -3658,5 +3658,373 @@ class TestV050Improvements(unittest.TestCase):
         self.assertEqual(calc_res["result"], 5)
 
 
+class TestV051UnitySupport(unittest.TestCase):
+    """Tests for v0.5.1 Unity workflow: subfolder detection, incremental asset index, UnityEvent,
+    .meta integrity gate, .asmdef graph, Unity C#/Unity 6 quicklint, CLI trim/lockfile/NUnit, and local API lookup."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dk = _load("devkit_v051_test", PLUGINS / "dev-kit" / "__init__.py")
+
+    def _init_git(self, r: Path):
+        _git(r, "init")
+        _git(r, "config", "user.name", "Test")
+        _git(r, "config", "user.email", "test@example.com")
+
+    def _commit_all(self, r: Path, msg="init"):
+        _git(r, "add", "-A")
+        _git(r, "commit", "-m", msg)
+
+    def _make_unity_project(self, r: Path, sub: str = "MyGame", version: str = "6000.3.14f1"):
+        base = r / sub if sub else r
+        (base / "ProjectSettings").mkdir(parents=True, exist_ok=True)
+        (base / "Packages").mkdir(parents=True, exist_ok=True)
+        (base / "Assets" / "Scripts").mkdir(parents=True, exist_ok=True)
+        (base / "Assets" / "Prefabs").mkdir(parents=True, exist_ok=True)
+        (base / "ProjectSettings" / "ProjectVersion.txt").write_text(
+            f"m_EditorVersion: {version}\n", encoding="utf-8"
+        )
+        (base / "Packages" / "manifest.json").write_text(
+            json.dumps({"dependencies": {"com.unity.test-framework": "1.6.0", "com.unity.cinemachine": "3.1.6"}}),
+            encoding="utf-8",
+        )
+        return base
+
+    def test_v051_subfolder_unity_detection_and_lockfile(self):
+        prof = self.dk._m("profiles")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            self._init_git(r)
+            base = self._make_unity_project(r, sub="SubUnity", version="6000.3.14f1")
+            (base / "Assets" / "Scripts" / "Hero.cs").write_text("public class Hero {}\n", encoding="utf-8")
+            self._commit_all(r)
+            listed = self.dk._m("gitio").tracked(r)
+            self.assertEqual(prof.detect(listed), "unity")
+            self.assertEqual(prof.unity.project_root(listed), "SubUnity")
+            self.assertEqual(prof.unity.editor_version(r, listed), "6000.3.14f1")
+            self.assertTrue(prof.unity.is_unity6(r, listed))
+            # Fake editor executable + lockfile warning
+            fake_exe = r / "FakeUnity.exe"
+            fake_exe.write_text("", encoding="utf-8")
+            (base / "Temp").mkdir()
+            (base / "Temp" / "UnityLockfile").write_text("", encoding="utf-8")
+            cmds = prof.unity.commands(listed, {"unity_editor": str(fake_exe)}, repo=r)
+            self.assertIn("-batchmode", cmds["build"])
+            self.assertIn("-runTests", cmds["test"])
+            self.assertIn("UnityLockfile", cmds["note"])
+
+    def test_v051_incremental_unity_asset_index_and_unity_event_methods(self):
+        urefs = self.dk._m("unityrefs")
+        refs = self.dk._m("refs")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            self._init_git(r)
+            base = self._make_unity_project(r, sub="Game")
+            (base / "Assets" / "Scripts" / "ShopUI.cs").write_text(
+                "using UnityEngine;\npublic class ShopUI : MonoBehaviour { public void OnBuyClicked() {} }\n",
+                encoding="utf-8",
+            )
+            (base / "Assets" / "Scripts" / "ShopUI.cs.meta").write_text(
+                "fileFormatVersion: 2\nguid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", encoding="utf-8"
+            )
+            (base / "Assets" / "Prefabs" / "ShopPanel.prefab").write_text(
+                "%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n"
+                "  m_OnClick:\n    m_PersistentCalls:\n      m_Calls:\n      - m_MethodName: OnBuyClicked\n",
+                encoding="utf-8",
+            )
+            (base / "Assets" / "Prefabs" / "Cutscene.playable").write_text(
+                "%YAML 1.1\n  m_Script: {fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n",
+                encoding="utf-8",
+            )
+            self._commit_all(r)
+            listed = self.dk._m("gitio").tracked(r)
+            cfg = self.dk._m("config").load(r)
+
+            au = urefs.asset_users(r, listed, {"ShopUI.cs": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, time.time() + 15)
+            self.assertIn("Game/Assets/Prefabs/ShopPanel.prefab", au["users"]["ShopUI.cs"])
+            self.assertIn("Game/Assets/Prefabs/Cutscene.playable", au["users"]["ShopUI.cs"])
+            # Warm cache hit must succeed cleanly
+            au2 = urefs.asset_users(r, listed, {"ShopUI.cs": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, time.time() + 15)
+            self.assertEqual(au["users"], au2["users"])
+            # UnityEvent m_MethodName caught via method_users AND symbol_refs
+            mu = urefs.method_users(r, listed, ["OnBuyClicked"], time.time() + 15)
+            self.assertIn("Game/Assets/Prefabs/ShopPanel.prefab", mu["users"]["OnBuyClicked"])
+            sr = refs.symbol_refs(r, cfg, "OnBuyClicked")
+            self.assertIn("Game/Assets/Prefabs/ShopPanel.prefab", sr["assets"]["hits"])
+
+    def test_v051_unity_meta_integrity_gate_orphan_move_duplicate_and_tilde_ignore(self):
+        gc = self.dk._m("gate_checks")
+        prof = self.dk._m("profiles")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            self._init_git(r)
+            base = self._make_unity_project(r, sub="App")
+            (base / "Assets" / "Scripts" / "A.cs").write_text("public class A {}\n", encoding="utf-8")
+            (base / "Assets" / "Scripts" / "A.cs.meta").write_text("guid: 11111111111111111111111111111111\n", encoding="utf-8")
+            (base / "Assets" / "Scripts" / "B.cs").write_text("public class B {}\n", encoding="utf-8")
+            (base / "Assets" / "Scripts" / "B.cs.meta").write_text("guid: 22222222222222222222222222222222\n", encoding="utf-8")
+            # Samples~ ignored folder should never trigger meta warnings
+            (base / "Assets" / "Samples~" / "Demo").mkdir(parents=True)
+            (base / "Assets" / "Samples~" / "Demo" / "X.cs").write_text("public class X {}\n", encoding="utf-8")
+            self._commit_all(r)
+            listed = self.dk._m("gitio").tracked(r)
+
+            # 1) Orphan .meta (A.cs deleted, A.cs.meta kept)
+            f_orphan = gc.unity_meta_findings(
+                r, [{"path": "App/Assets/Scripts/A.cs", "old_path": "App/Assets/Scripts/A.cs", "status": "D", "binary": False}],
+                "HEAD", "WORKTREE", prof.PROFILES["unity"], listed,
+            )
+            self.assertTrue(any(f["item"] == "unity_meta" and f["cls"] == "warn" for f in f_orphan), f_orphan)
+
+            # 2) Unpaired move (B.cs moved without B.cs.meta)
+            f_move = gc.unity_meta_findings(
+                r, [{"path": "App/Assets/Scripts/B2.cs", "old_path": "App/Assets/Scripts/B.cs", "status": "R", "binary": False}],
+                "HEAD", "WORKTREE", prof.PROFILES["unity"], listed,
+            )
+            self.assertTrue(any("B.cs.meta" in f["detail"] for f in f_move), f_move)
+
+            # 3) Duplicate GUID (new C.cs.meta reusing A.cs.meta's guid) -> block!
+            (base / "Assets" / "Scripts" / "C.cs").write_text("public class C {}\n", encoding="utf-8")
+            (base / "Assets" / "Scripts" / "C.cs.meta").write_text("guid: 11111111111111111111111111111111\n", encoding="utf-8")
+            f_dup = gc.unity_meta_findings(
+                r, [
+                    {"path": "App/Assets/Scripts/C.cs", "old_path": "App/Assets/Scripts/C.cs", "status": "A", "binary": False},
+                    {"path": "App/Assets/Scripts/C.cs.meta", "old_path": "App/Assets/Scripts/C.cs.meta", "status": "A", "binary": False, "rev": "WORKTREE"},
+                ],
+                "HEAD", "WORKTREE", prof.PROFILES["unity"], listed,
+            )
+            self.assertTrue(any(f["item"] == "unity_meta" and f["cls"] == "block" for f in f_dup), f_dup)
+
+            # 4) Samples~ ignored folder produces 0 findings
+            f_tilde = gc.unity_meta_findings(
+                r, [{"path": "App/Assets/Samples~/Demo/X.cs", "old_path": "App/Assets/Samples~/Demo/X.cs", "status": "D", "binary": False}],
+                "HEAD", "WORKTREE", prof.PROFILES["unity"], listed,
+            )
+            self.assertEqual(f_tilde, [])
+
+    def test_v051_asmdef_guid_graph_and_delorder(self):
+        urefs = self.dk._m("unityrefs")
+        dorder = self.dk._m("delorder")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            self._init_git(r)
+            base = self._make_unity_project(r, sub="")
+            (base / "Assets" / "Core").mkdir(parents=True)
+            (base / "Assets" / "Core" / "MyCore.asmdef").write_text('{"name": "MyCore"}\n', encoding="utf-8")
+            (base / "Assets" / "Core" / "MyCore.asmdef.meta").write_text("guid: 33333333333333333333333333333333\n", encoding="utf-8")
+            (base / "Assets" / "Core" / "CoreModel.cs").write_text("public class CoreModel {}\n", encoding="utf-8")
+            (base / "Assets" / "Gameplay").mkdir(parents=True)
+            (base / "Assets" / "Gameplay" / "MyGameplay.asmdef").write_text(
+                '{"name": "MyGameplay", "references": ["GUID:33333333333333333333333333333333"]}\n', encoding="utf-8"
+            )
+            (base / "Assets" / "Gameplay" / "Player.cs").write_text("public class Player { CoreModel m; }\n", encoding="utf-8")
+            self._commit_all(r)
+            listed = self.dk._m("gitio").tracked(r)
+            cfg = self.dk._m("config").load(r)
+
+            asm = urefs.parse_asmdefs(r, listed)
+            self.assertEqual(asm["edges"].get("Assets/Gameplay/MyGameplay.asmdef"), ["Assets/Core/MyCore.asmdef"])
+            rm = self.dk._m("repomap").load(r, cfg)
+            self.assertTrue(any(dep == "Assets/Core/CoreModel.cs" for dep, _ in rm["edges"].get("Assets/Gameplay/Player.cs", ())))
+            imp = dorder.remove_impact(r, cfg, ["Assets/Core/MyCore.asmdef"], time.time() + 15)
+            self.assertIn("Assets/Gameplay/MyGameplay.asmdef", imp["outside"])
+
+    def test_v051_unity_quicklint_and_unity6_checks(self):
+        ql = self.dk._m("quicklint")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            base = self._make_unity_project(r, sub="", version="6000.3.14f1")
+            # Invalid .asmdef JSON
+            bad_asm = base / "Assets" / "Bad.asmdef"
+            bad_asm.write_text('{"name": "Bad",}\n', encoding="utf-8")
+            self.assertIsNotNone(ql.check_file(bad_asm))
+
+            # Clean Unity 6 MonoBehaviour -> None
+            good_cs = base / "Assets" / "Scripts" / "GoodMover.cs"
+            good_cs.write_text(
+                "using UnityEngine;\n#if UNITY_EDITOR\nusing UnityEditor;\n#endif\n"
+                "public class GoodMover : MonoBehaviour {\n"
+                "    [field: SerializeField] public int Speed { get; private set; }\n"
+                "    Rigidbody2D rb;\n"
+                "    void Start() { var x = FindFirstObjectByType<GoodMover>(); rb.linearVelocity = Vector2.zero; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(ql.check_file(good_cs))
+
+            # Mismatched filename
+            mis = base / "Assets" / "Scripts" / "WrongFile.cs"
+            mis.write_text("using UnityEngine;\npublic class RealBehaviour : MonoBehaviour {}\n", encoding="utf-8")
+            self.assertIn("does not match file name", ql.check_file(mis) or "")
+
+            # Unguarded using UnityEditor in runtime script
+            ed_leak = base / "Assets" / "Scripts" / "RuntimeLeak.cs"
+            ed_leak.write_text("using UnityEditor;\npublic class RuntimeLeak {}\n", encoding="utf-8")
+            self.assertIn("UNITY_EDITOR", ql.check_file(ed_leak) or "")
+
+            # [SerializeField] on auto-property
+            prop = base / "Assets" / "Scripts" / "PropBad.cs"
+            prop.write_text("using UnityEngine;\npublic class PropBad { [SerializeField] public int Hp { get; set; } }\n", encoding="utf-8")
+            self.assertIn("field: SerializeField", ql.check_file(prop) or "")
+
+            # Unity 6 deprecated FindObjectOfType + Rigidbody2D.velocity + Cinemachine 2
+            u6_fo = base / "Assets" / "Scripts" / "OldFind.cs"
+            u6_fo.write_text("using UnityEngine;\npublic class OldFind : MonoBehaviour { void F() { FindObjectOfType<OldFind>(); } }\n", encoding="utf-8")
+            self.assertIn("FindFirstObjectByType", ql.check_file(u6_fo) or "")
+
+            u6_rb = base / "Assets" / "Scripts" / "OldVel.cs"
+            u6_rb.write_text("using UnityEngine;\npublic class OldVel : MonoBehaviour { Rigidbody2D body; void F() { body.velocity = Vector2.one; } }\n", encoding="utf-8")
+            self.assertIn("linearVelocity", ql.check_file(u6_rb) or "")
+
+            u6_cm = base / "Assets" / "Scripts" / "OldCam.cs"
+            u6_cm.write_text("using Cinemachine;\npublic class OldCam {}\n", encoding="utf-8")
+            self.assertIn("Unity.Cinemachine", ql.check_file(u6_cm) or "")
+
+    def test_v051_unity_trim_lockfile_nunit_and_editor_log(self):
+        tr = self.dk._m("trim")
+        ulog = self.dk._m("unitylog")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Lockfile + CS0246 hint in trim.process_output
+            out_lock = tr.process_output(
+                'Unity.exe -batchmode -projectPath "C:/P" -logFile -',
+                "It looks like another Unity instance is running with this project open.\nMultiple Unity instances cannot open the same project.\nAssets/Foo.cs(10,5): error CS0246: The type or namespace name 'Bar' could not be found\n",
+                1,
+            )
+            self.assertIsNotNone(out_lock)
+            self.assertIn("UnityLockfile", out_lock)
+            self.assertRegex(out_lock, r"API|CS0246")
+
+            # NUnit 3 XML parsing & rendering via trim + unitylog
+            xml = d / "TestResults-EditMode.xml"
+            xml.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<test-run total="2" passed="1" failed="1">\n'
+                '  <test-case fullname="Game.Tests.PassTest" result="Passed" />\n'
+                '  <test-case fullname="Game.Tests.FailTest" result="Failed">\n'
+                '    <failure><message>Expected: 5 But was: 3</message><stack-trace>at Game.Tests.FailTest() in Assets/Tests/FailTest.cs:14</stack-trace></failure>\n'
+                '  </test-case>\n'
+                '</test-run>\n',
+                encoding="utf-8",
+            )
+            rep = ulog.parse_nunit_xml(xml)
+            self.assertEqual((rep["passed"], rep["failed_count"]), (1, 1))
+            out_test = tr.process_output(f'Unity.exe -batchmode -runTests -testResults "{xml}"', "Tests finished with failure", 2)
+            self.assertIn("Game.Tests.FailTest", out_test or "")
+            self.assertIn("Expected: 5", out_test or "")
+
+            # Editor.log tail extraction
+            edlog = d / "Editor.log"
+            edlog.write_text(
+                "Initialize engine version: 6000.3.14f1\n"
+                "Assets/Scripts/A.cs(5,1): error CS1061: 'Rigidbody2D' does not contain a definition for 'foo'\n"
+                "NullReferenceException: Object reference not set to an instance of an object\n"
+                "  at Hero.Update () [0x00001] in Assets/Scripts/Hero.cs:22\n",
+                encoding="utf-8",
+            )
+            ex = ulog.extract(edlog)
+            txt = ulog.render(ex)
+            self.assertIn("CS1061", txt)
+            self.assertIn("NullReferenceException", txt)
+
+    def test_v051_local_unity_api_lookup_xml_and_package_cache(self):
+        uapi = self.dk._m("unityapi")
+        cl = self.dk._m("claims")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            base = self._make_unity_project(r, sub="Proj", version="6000.3.14f1")
+            # Fake Unity Editor install with XML docs
+            ed = r / "Editor" / "6000.3.14f1" / "Editor"
+            (ed / "Data" / "Managed" / "UnityEngine").mkdir(parents=True)
+            fake_exe = ed / "Unity.exe"
+            fake_exe.write_text("", encoding="utf-8")
+            (ed / "Data" / "Managed" / "UnityEngine" / "UnityEngine.Physics2DModule.xml").write_text(
+                '<doc><members><member name="P:UnityEngine.Rigidbody2D.linearVelocity">'
+                '<summary>Linear velocity of the Rigidbody in units per second.</summary></member></members></doc>\n',
+                encoding="utf-8",
+            )
+            # Fake Library/PackageCache C# source
+            pkg = base / "Library" / "PackageCache" / "com.unity.cinemachine@3.1.6" / "Runtime"
+            pkg.mkdir(parents=True)
+            (pkg / "CinemachineCamera.cs").write_text(
+                "namespace Unity.Cinemachine {\n    public class CinemachineCamera : CinemachineVirtualCameraBase {}\n}\n",
+                encoding="utf-8",
+            )
+
+            res_xml = uapi.lookup(r, "Rigidbody2D.linearVelocity", cfg={"unity_editor": str(fake_exe)})
+            self.assertEqual(len(res_xml["xml_hits"]), 1, res_xml)
+            self.assertIn("Linear velocity", uapi.render(res_xml))
+
+            res_pkg = uapi.lookup(r, "CinemachineCamera", cfg={"unity_editor": str(fake_exe)})
+            self.assertEqual(len(res_pkg["pkg_hits"]), 1, res_pkg)
+            self.assertIn("PackageCache/com.unity.cinemachine@3.1.6", uapi.render(res_pkg))
+
+            # Calling unity_api_lookup marks Opened.engine_checked = True
+            opened = cl.Opened()
+            self.assertFalse(opened.engine_checked)
+            opened.call("unity_api_lookup", {"query": "MonoBehaviour.OnDestroy"}, str(r))
+            self.assertTrue(opened.engine_checked)
+
+    def test_v051_live_polish_claims_license_and_logwarning(self):
+        tr = self.dk._m("trim")
+        cl = self.dk._m("claims")
+        uprof = self.dk._m("profiles").unity
+        # 1) Unity exit 198 license detection works even when wrapped in shell echo (returncode=0) or cat *.log
+        out_lic = tr.process_output(
+            "cat /tmp/SaveManagerTests.log",
+            "No valid Unity Editor license found. Please activate your license.\n"
+            "Exiting without the bug reporter. Application will terminate with return code 198\n",
+            0,
+        )
+        self.assertIsNotNone(out_lic)
+        self.assertIn("198", out_lic)
+        self.assertRegex(out_lic, r"Unity Hub|라이선스")
+        out_lic2 = tr.process_output(
+            '"C:/Program Files/Unity/Hub/Editor/6000.3.14f1/Editor/Unity.exe" -batchmode -runTests; echo EXIT:$?',
+            "EXIT:198\n[Licensing::Module] Error: Access token is unavailable; failed to update\n",
+            0,
+        )
+        self.assertIsNotNone(out_lic2)
+        self.assertIn("198", out_lic2)
+        # But grep over source code must not trigger license hint
+        out_grep = tr.process_output(
+            'grep -rn "return code 198" plugins/',
+            "plugins/dev-kit/devkit/trim.py:42: terminate with return code 198",
+            0,
+        )
+        self.assertIsNone(out_grep)
+
+        # 2) Debug.LogWarning is not flagged as stray debug print, Debug.Log still is
+        dbg_re = re.compile(uprof.DEBUG)
+        self.assertIsNone(dbg_re.search('Debug.LogWarning("[Save] cleanup failed");'))
+        self.assertIsNotNone(dbg_re.search('Debug.Log("hello");'))
+
+        # 3) claims.note suppresses asset warning when the referencing scene/prefab is already explicitly named in the answer
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            base = self._make_unity_project(r, sub="Game", version="6000.3.14f1")
+            g_note = "a1b2c3d4e5f60718293a4b5c6d7e8f01"
+            (base / "Assets" / "Scripts" / "CircleNote.cs").write_text("public class CircleNote : MonoBehaviour {}\n", encoding="utf-8")
+            (base / "Assets" / "Scripts" / "CircleNote.cs.meta").write_text(f"fileFormatVersion: 2\nguid: {g_note}\n", encoding="utf-8")
+            (base / "Assets" / "Scenes").mkdir(parents=True, exist_ok=True)
+            (base / "Assets" / "Scenes" / "0.unity").write_text(
+                f"%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  m_Script: {{fileID: 11500000, guid: {g_note}, type: 3}}\n",
+                encoding="utf-8",
+            )
+            self._init_git(r)
+            self._commit_all(r)
+            # Without mentioning 0.unity -> warns!
+            n_miss = cl.note("CircleNote는 미사용이므로 삭제한다.", r, {}, None, False, 5.0)
+            self.assertIsNotNone(n_miss)
+            self.assertIn("0.unity", n_miss)
+            # When 0.unity IS explicitly cited and handled -> no false positive!
+            n_known = cl.note(
+                "CircleNote는 미사용이지만 0.unity에서 참조한다. 먼저 0.unity를 삭제하고 CircleNote를 삭제한다.",
+                r, {}, None, False, 5.0,
+            )
+            self.assertIsNone(n_known, f"Unexpected false positive: {n_known}")
+
+
+
 if __name__ == "__main__":
     unittest.main()

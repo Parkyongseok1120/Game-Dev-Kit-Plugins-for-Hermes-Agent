@@ -30,10 +30,14 @@ from .lang import SKIP_DIRS, Lang, chain_at, code_mask, units_of
 from .msg import t
 from .util import Fail, read_json, say, short
 
-ASSET_EXTS = (".uasset", ".umap", ".asset", ".prefab", ".unity", ".mat", ".anim", ".controller", ".tscn", ".tres", ".scn",
-              ".res", ".pck", ".godot", ".blend", ".fbx", ".json", ".ini", ".cfg", ".xml", ".yaml", ".yml", ".txt", ".md", ".csv")
-TEXT_ASSET = (".prefab", ".unity", ".mat", ".anim", ".controller", ".asset", ".tscn", ".tres", ".godot", ".json", ".ini", ".cfg", ".xml",
-              ".yaml", ".yml", ".txt", ".md", ".csv")
+ASSET_EXTS = (".uasset", ".umap", ".asset", ".prefab", ".unity", ".mat", ".anim", ".controller", ".overridecontroller",
+              ".playable", ".shadergraph", ".vfx", ".uxml", ".uss", ".inputactions", ".preset", ".mixer", ".lighting",
+              ".terrainlayer", ".asmdef", ".asmref", ".tscn", ".tres", ".scn", ".res", ".pck", ".godot", ".blend", ".fbx",
+              ".json", ".ini", ".cfg", ".xml", ".yaml", ".yml", ".txt", ".md", ".csv")
+TEXT_ASSET = (".prefab", ".unity", ".mat", ".anim", ".controller", ".overridecontroller", ".playable", ".shadergraph",
+              ".vfx", ".uxml", ".uss", ".inputactions", ".preset", ".mixer", ".lighting", ".terrainlayer", ".asmdef",
+              ".asmref", ".asset", ".tscn", ".tres", ".godot", ".json", ".ini", ".cfg", ".xml", ".yaml", ".yml", ".txt",
+              ".md", ".csv")
 SETTINGS = (".json", ".ini", ".cfg", ".xml", ".yaml", ".yml", ".txt", ".md", ".csv")       # looked through with the assets, but none
 ASSET_SKIP = (SKIP_DIRS - {"content", "packages", "external"}) | {".git"}     # Unreal keeps its assets in Content
 MAX_ASSET_BYTES = 64 * 1024 * 1024
@@ -146,6 +150,34 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
         return out
     whole = [f for f in assets if not f.lower().endswith(assetindex.PACKAGE_EXTS)]
     skipped, bodies, missing = 0, set(), []
+    # Unity incremental reverse index: answer GUID + UnityEvent method lookups in ms without re-reading 100s of MB of YAML
+    is_unity = not full and any(f.lower().endswith(".meta") for f in files)
+    if is_unity:
+        u_assets = [f for f in whole if os.path.splitext(f)[1].lower() in unityrefs.UNITY_ASSET_EXTS]
+        if u_assets:
+            u_items, _u_tot, u_unread = unityrefs.update_asset_index(repo, u_assets, deadline)
+            skipped += u_unread
+            u_set = set(u_assets)
+            whole = [f for f in whole if f not in u_set]
+            guid_keys: dict[str, list[str]] = defaultdict(list)
+            word_keys: dict[str, list[str]] = defaultdict(list)
+            for key, probes in groups.items():
+                for pr in probes:
+                    if re.fullmatch(r"[0-9a-fA-F]{32}", pr):
+                        guid_keys[pr.lower()].append(key)
+                    elif len(pr) >= 2:
+                        word_keys[pr].append(key)
+            for rel, entry in u_items.items():
+                for g in entry[2]:
+                    for key in guid_keys.get(g, ()):
+                        out[key]["hits"][rel] = out[key]["hits"].get(rel, 0) + 1
+                for mn in entry[3]:
+                    for key in word_keys.get(mn, ()):
+                        out[key]["hits"][rel] = out[key]["hits"].get(rel, 0) + 1
+                        via = out[key]["via"].setdefault(rel, [])
+                        tag = f"UnityEvent:{mn}"
+                        if tag not in via and len(via) < 3:
+                            via.append(tag)
     if packages:
         index = assetindex.Index(repo)
         index.update(packages, deadline)

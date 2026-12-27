@@ -22,7 +22,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from . import uecrash, verify
+from . import uecrash, unitylog, verify
 from .gitio import kit_home, state_dir
 from .msg import t
 from .util import mask_secrets, short
@@ -34,9 +34,16 @@ _API_HALLUCINATION = re.compile(
     r"|no member named\s+['\"]|is not a member of\s+['\"]|no matching member function"
     r"|cannot find symbol\b|Property '[^']+' does not exist on type\b"
     r"|is not a function\b|unexpected keyword argument\b"
-    r"|\b(?:fatal\s+)?error\s+(?:C2039|C2661|C3861|C2065|C2504|C1083|CS0117|CS0103|CS1061|E0599|E0425)\b"
+    r"|\b(?:fatal\s+)?error\s+(?:C2039|C2661|C3861|C2065|C2504|C1083|CS0117|CS0103|CS1061|CS0246|CS0234|CS1501|CS1503|CS0115|CS0535|E0599|E0425)\b"
     r"|\bTS2339\b",
     re.IGNORECASE,
+)
+_UNITY_LOCK_RE = re.compile(r"Multiple Unity instances cannot open the same project|Temp[/\\]UnityLockfile|\bUnityLockfile\b", re.I)
+_UNITY_LICENSE_RE = re.compile(
+    r"No valid Unity Editor license found|terminate with return code 198\b|"
+    r"(?:UNITY_)?EXIT\s*[:=]\s*198\b|Error:\s*'com\.unity\.editor\.headless'\s+was not found|"
+    r"\[Licensing::Module\]\s*Error:\s*Access token is unavailable",
+    re.I,
 )
 
 # Compiler / linker / UBT / UHT / C# root error patterns
@@ -46,6 +53,7 @@ _COMPILER_ERR_RE = re.compile(
     r"|(?:^|\s)(?:error|fatal error)\s+(?:LNK|C|CS)\d+\s*:"
     r"|^\S+\.(?:h|hpp|hh|cpp|cc|cxx|c|cs|inl|rs|go):\d+(?::\d+)?:\s*(?:fatal\s+)?error\s*:"
     r"|^\s*(?:LogCompile|LogUObjectGlobals|UnrealHeaderTool|UnrealBuildTool)[^:\n]*:\s*Error\s*:"
+    r"|^\s*Script compilation failed\b"
     r"|undefined reference to\s+[`'\"].+"
     r")",
     re.IGNORECASE,
@@ -186,7 +194,7 @@ def _collapse_compiler_noise(lines: list[str]) -> list[tuple[int, str]]:
 # `grep -rn "go test" docs` is a search.
 _LOG_TOOL = re.compile(
     r"(?i)^(?:\S*[\\/])?(?:"
-    r"(?:build|rebuild|runuat|runubt|generateprojectfiles)\.(?:bat|cmd|sh)|(?:unrealeditor|ue4editor)(?:-cmd)?(?:\.exe)?"
+    r"(?:build|rebuild|runuat|runubt|generateprojectfiles)\.(?:bat|cmd|sh)|(?:unrealeditor|ue4editor)(?:-cmd)?(?:\.exe)?|unity(?:\.exe)?"
     r"|unrealbuildtool(?:\.exe)?|msbuild(?:\.exe)?|devenv(?:\.com|\.exe)?|cl(?:\.exe)?|clang(?:\+\+)?(?:-\d+)?|g?cc|[gc]\+\+"
     r"|make|gmake|ninja|cmake|ctest|meson|scons|bazel|mvn|gradlew?(?:\.bat)?|pytest|py\.test|tox|nox|jest|vitest|tsc|webpack"
     r"|(?:npm|pnpm|yarn|bun)(?:\.cmd)? (?:run|test|t|install|i|ci|add|build|update)|yarn"
@@ -397,6 +405,12 @@ def process_output(
         notes.append(t("trim.loop", streak, short(err_line.strip(), 140)))
     if returncode and _API_HALLUCINATION.search(cleaned):
         notes.append(t("trim.api_hint"))
+    unity_ctx = bool(returncode) or bool(re.search(r"(?i)\bunity(?:\.exe)?\b|\.log\b|-batchmode|-runTests", command or ""))
+    not_search = not any(_SEARCH.search(p) for p in _programs(command or ""))
+    if unity_ctx and not_search and _UNITY_LOCK_RE.search(cleaned):
+        notes.append(t("trim.unity.lock"))
+    if unity_ctx and not_search and _UNITY_LICENSE_RE.search(cleaned):
+        notes.append(t("trim.unity.license"))
     if _ENGINE_SOURCE_RE.search(command or "") and any(_FIND_OR_SEARCH.search(p) for p in _programs(command or "")):
         notes.append(t("trim.engine_grep_hint"))
 
@@ -414,6 +428,10 @@ def process_output(
         tests = uecrash.test_report(lines, ended=returncode is not None)
         if tests:
             blocks.append(uecrash.render_tests(tests))
+    if re.search(r"(?i)\bunity(?:\.exe)?\b|-runTests|-testResults", command or ""):
+        utests = unitylog.test_report(lines, command=command or "", repo=repo)
+        if utests:
+            blocks.append(unitylog.render_tests(utests))
     if comp_errs and (should_trim or comp_noise >= 6 or len(lines) >= 25):
         blocks.append("\n".join([t("trim.compile_head", len(comp_errs), comp_total, comp_noise)]
                                 + [f"  - {e}" for e in comp_errs]))

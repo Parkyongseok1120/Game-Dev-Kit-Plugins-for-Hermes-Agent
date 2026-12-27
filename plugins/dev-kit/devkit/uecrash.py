@@ -442,6 +442,14 @@ def add_parser(sub) -> None:
 
 def run(args) -> int:
     target = (getattr(args, "target", "") or "").strip() or getattr(args, "repo", ".")
-    data = summarize(target, max_lines=max(5, min(60, getattr(args, "lines", 25) or 25)))
+    max_lines = max(5, min(60, getattr(args, "lines", 25) or 25))
+    if find_ue_project_root(target) is None:
+        from . import unitylog
+        from .profiles import unity as unity_prof
+        p = Path(native_path(target))
+        if p.is_dir() and unity_prof.find_project_dir(p) is not None:
+            say(unitylog.render(unitylog.extract(None, max_lines=max_lines)))
+            return 0
+    data = summarize(target, max_lines=max_lines)
     say(render(data))
     return 0

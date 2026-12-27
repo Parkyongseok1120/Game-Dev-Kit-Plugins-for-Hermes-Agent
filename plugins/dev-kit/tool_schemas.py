@@ -149,3 +149,39 @@ PLAN_CHECK = {
         },
     },
 }
+
+UNITY_LOG_TAIL = {
+    "name": "unity_log_tail",
+    "description": (
+        "Read-only compact extractor for Unity Editor.log, Player.log, crash stack traces, and Unity Test Framework "
+        "NUnit 3 XML results (`-testResults *.xml`). Reads only the tail (512 KiB) of large logs and pulls CS compile "
+        "errors, exceptions, crash frames, and failed test messages in ~25 lines."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "Optional specific .log or NUnit .xml file, or folder. Omit for the OS default Unity Editor.log."},
+            "lines": {"type": "integer", "description": "Max error lines to extract (default 25, max 60)."},
+        },
+    },
+}
+
+UNITY_API_LOOKUP = {
+    "name": "unity_api_lookup",
+    "description": (
+        "Lightweight local lookup for Unity Engine C# APIs and installed project packages (no server/daemon). "
+        "Searches the installed Unity Editor's XML docs (`Editor/Data/Managed/UnityEngine/*.xml`, `UnityEditor.xml`) "
+        "and the project's `Library/PackageCache` / `Packages` C# sources to verify exact Unity 6 / package signatures "
+        "(e.g. `FindFirstObjectByType`, `Rigidbody2D.linearVelocity`, `CinemachineCamera`, `UniTask`, `Addressables`). Read-only."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Class, method, or Owner.Member name (e.g. 'FindFirstObjectByType', 'Rigidbody2D.linearVelocity', 'CinemachineCamera')."},
+            "scope": {"type": "string", "enum": ["all", "engine", "packages"], "description": "Default all."},
+            "limit": {"type": "integer", "description": "Max results per source (default 10, max 30)."},
+            "repo": {"type": "string", "description": "Absolute path of the Unity repo/project folder. Omit for the session folder."},
+        },
+        "required": ["query"],
+    },
+}
