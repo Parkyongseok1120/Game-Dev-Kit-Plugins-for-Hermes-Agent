@@ -1,7 +1,7 @@
 ---
 name: plan-preview
 description: "Write a content-named plan in Korean under Plan/ and preview it."
-version: 0.5.0
+version: 0.5.2
 author: Park Yong-seok, Hermes Agent
 license: MIT
 platforms: [linux, macos, windows]
@@ -49,7 +49,7 @@ metadata:
 위치 규칙:
 
 - 사용자가 경로를 지정했으면 그 경로를 쓴다.
-- 프로젝트 루트 찾기: 현재 작업 디렉터리에서 시작해 위쪽 폴더로 올라가며, 프로젝트 표지(예: `.git`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `*.sln`, `*.uproject`)가 있는 가장 가까운 폴더를 루트로 본다.
+- 프로젝트 루트 찾기: 현재 작업 디렉터리에서 시작해 위쪽 폴더로 올라가며, 프로젝트 표지(예: `.git`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `*.sln`, `*.uproject`, `ProjectSettings/ProjectVersion.txt`, `project.godot`)가 있는 가장 가까운 폴더를 루트로 본다.
 - 계획 폴더: 루트에 이미 계획 폴더가 있으면(`Plan/`, `plans/`처럼 이름만 다른 것 포함) 그 폴더를 쓴다. 없으면 `Plan/`을 만든다. 한 프로젝트에 계획 폴더를 두 개 만들지 않는다.
 - 프로젝트 루트를 찾지 못하면 Hermes outbox의 `Plan/` 폴더에 쓴다. Windows에서는 `$LOCALAPPDATA/hermes/outbox/Plan/`, 그 외에서는 `$HERMES_HOME/outbox/Plan/`(`$HERMES_HOME`이 없으면 `~/.hermes/outbox/Plan/`).
 - git 저장소 안이면, 계획 파일은 사용자가 요청하지 않는 한 커밋에 넣지 않는다.

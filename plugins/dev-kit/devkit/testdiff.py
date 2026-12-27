@@ -14,9 +14,9 @@ def analyze_tests(repo, old: str | None, new: str, files: list[dict]) -> dict:
     res = {"new_tests": [], "skips": [], "removed": [], "changed": [], "markers": [], "deleted_files": [],
            "no_units": [], "mixed": []}
     for f in files:
-        if f["binary"] or f["kind"] not in ("테스트", "코드"):
+        if f["binary"] or f["kind"] not in ("test", "code"):
             continue
-        pure = f["kind"] == "테스트"
+        pure = f["kind"] == "test"
         if f["status"] == "D":
             if pure:
                 res["deleted_files"].append(f["path"])

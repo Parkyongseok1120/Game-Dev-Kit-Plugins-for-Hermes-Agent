@@ -201,7 +201,7 @@ def evaluate(repo, cfg: dict, *, info: dict | None = None, target: str | None = 
     else:
         names = {os.path.basename(x) for x in files_all}
 
-    texts = [f for f in files if not f["binary"] and f["kind"] in ("코드", "테스트")]
+    texts = [f for f in files if not f["binary"] and f["kind"] in ("code", "test")]
     wanted = [(f.get("rev", new), f["path"]) for f in texts if f["status"] != "D"]
     wanted += [(old, f["old_path"]) for f in texts if f["status"] != "A"]
     with blobs_read(repo, wanted):
@@ -241,7 +241,7 @@ def evaluate(repo, cfg: dict, *, info: dict | None = None, target: str | None = 
 def import_findings_range(repo, old, new, files, profile) -> list[dict]:
     """For commits already made: imports added in the range that the new revision cannot resolve."""
     out = []
-    code = [f for f in files if not f["binary"] and f["status"] != "D" and f["kind"] in ("코드", "테스트") and f["add_lines"]]
+    code = [f for f in files if not f["binary"] and f["status"] != "D" and f["kind"] in ("code", "test") and f["add_lines"]]
     if not code:
         return out
     listed = tracked(repo, new)

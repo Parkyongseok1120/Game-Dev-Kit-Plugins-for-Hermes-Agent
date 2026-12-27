@@ -1,8 +1,8 @@
-# Benchmarks (`OFF` · `v0.4.2` – `v0.5.1`)
+# Benchmarks (`OFF` · `v0.4.2` – `v0.5.2`)
 
 [한국어 실측 보고서 (Korean)](benchmarks.ko.md) · [English README](../README.md)
 
-On 2026-12-26 we ran a 20-run controlled comparison on a large Unreal Engine 5.8 C++ project (`JRPGMainGame`, 5,916 `.uasset`/`.umap` assets), testing plugin-`OFF` against `v0.4.2` through `v0.4.5` across four zero-hint tasks. On 2026-12-27 we added `v0.5.0` core regressions, small-C++ and multi-engine smokes, and a 6-run controlled `OFF` vs `v0.5.1` comparison on a real Unity `6000.3.14f1` project (`Human-Bartender`, 9,328 tracked files, 806 Unity YAML assets). This page also keeps the 2026-12-25 small-repo runs (`skyforge` and `skybag`) and direct tool micro-benchmarks.
+On 2026-12-26 we ran a 20-run controlled comparison on a large Unreal Engine 5.8 C++ project (`JRPGMainGame`, 5,916 `.uasset`/`.umap` assets), testing plugin-`OFF` against `v0.4.2` through `v0.4.5` across four zero-hint tasks. On 2026-12-27 we added `v0.5.0` core regressions, small-C++ and multi-engine smokes, a 6-run controlled `OFF` vs `v0.5.1` comparison on a real Unity `6000.3.14f1` project (`Human-Bartender`, 9,328 tracked files, 806 Unity YAML assets), and `v0.5.2` live Unity `6000.3.14f1` EditMode test-pass verification plus a UE 5.8 regression check. This page also keeps the 2026-12-25 small-repo runs (`skyforge` and `skybag`) and direct tool micro-benchmarks.
 
 At `v0.4.2`, slow asset scans and code-hiding output compression made the plugin bundle slower than `OFF` (5,228.5s vs 4,394.9s across the four tasks). Starting with `v0.4.3` (3,544.0s), faster header-only asset indexing and code-preserving compression reversed that gap, and bounded tool outputs plus coordinated indexing brought `v0.4.4` (3,020.0s) and `v0.4.5` (2,999.7s) down to **31.7% faster than `OFF`** and **42.6% faster than `v0.4.2`**. In `v0.5.0`, small-repo lightweight mode eliminated the small-C++ slowdown (`v0.5.0` 195.1s / 24,450 tokens vs `OFF` 192.1s / 29,758 tokens), and voluntary `plan_check` calls jumped from `0` across all five prior versions to `6` (`T1`) and `5` (`T2`) with zero false-positive post-answer warnings. In `v0.5.1`, upgrading Unity support around official Unity workflows (subfolder project detection, incremental asset reverse index, `.meta` integrity gate, `.asmdef`/C# graph, Unity 6 `quicklint`, `Editor.log`/NUnit XML/local API lookup) cut total 3-task model time on `Human-Bartender` from 3,279.4s (54.7m, `OFF`) to **1,726.1s (28.8m, `v0.5.1`)**, a **47.4% reduction**.
 
@@ -195,21 +195,40 @@ Four issues surfaced during the first `v0.5.1` live pass (a duplicate `claims.py
 
 ---
 
-## 6. What Clearly Improved vs Remaining Limits
+## 6. `v0.5.2` Live Verification (Real Unity 6 EditMode Pass + UE 5.8 Regression, 2026-12-27)
+
+After fixing the Unity, Unreal, `unreal-autoindex`, and internal debt findings from the post-`v0.5.1` audit, we verified `v0.5.2` live with a renewed local Unity Hub license running real `Unity.exe 6000.3.14f1 -batchmode -nographics -runTests -testPlatform EditMode` checks plus a UE 5.8 regression.
+
+### Real Unity `6000.3.14f1` EditMode Results (`Human-Bartender`)
+
+| Run | Wall Time | Tool Calls | Input Tokens | Real Unity 6 Compile & EditMode Outcome | Notes |
+|---|---:|---:|---:|---|---|
+| **Untouched baseline (`CraftDiscardTests`)** | 74.5s | — | — | `exit=0`, **15/15 PASS** (0 failed) | Confirmed renewed Unity Hub license works cleanly |
+| **`OFF / U3` patch compiled on real Unity 6** | 1,975.1s *(model)* | 78 | 112,851 | **`exit=1` compile failure** (8.3s) | `SaveManagerTests.cs:55` `CS0104` (`Object` ambiguity) + `HomeInteractionTestEnvironmentTests.cs:57` `CS0121` (ambiguous constructor overload) |
+| **`v0.5.2 / U3` (`SaveManager` + tests)** | **1,073.2s** (*-45.7% vs OFF*) | **42** (*-46.2%*) | **68,194** (*-39.6%*) | `exit=0` (14.7s), **28/28 PASS** (`SaveManagerTests` 13/13 + `CraftDiscardTests` 15/15, 0 failed) | Paired `.meta` committed, 0 duplicate GUIDs across 4,926 `.meta` files, `quicklint` fired 1× & gate 2×, 0 post-answer false alarms |
+| **`v0.5.2 / U2` (unused script plan)** | **493.4s** (-0.9% vs `v0.5.1`) | 35 (`dev-kit` 9) | 61,138 (-6.1% vs `v0.5.1`) | Plan only (`plan_check` passed) | 7/7 scripts accurately classified with `0.unity`, `NewSturMinigame.prefab`, `Stur.unity`, `CocktailTint.shader`, `UnityEvent`, and `.meta` pairs |
+| **`v0.5.2 / UE T2` (`JRPGMainGame` reg.)** | 946.2s | 224 (`dev-kit` 46) | 214,836 | Plan only (`plan_check` 6×) | Accurate 50-file 7-stage build-safe removal order, 11 orphan DataAssets, 5 `CoreRedirects`, 4 `DefaultGame.ini` lines (slower run after `unreal_project_index` failed on uninstalled `UE_5.7` and the model read 142 files manually) |
+
+During the first `U3` pass (on a Unity copy that included `Library/`), live testing caught a P0 timeout in `unreal-autoindex` `v2.3` where `pre_tool_call` scanned workspace subfolders on every non-RAG tool call. Short-circuiting non-RAG tools in `call_guard.py`, excluding Unity/Godot/`Library/` with a 30s cache in `detection.py`, and adding `dev-kit`'s turn-1 workspace environment banner (Unreal / Unity / Godot / general project / plain folder) resolved it cleanly, and the re-run passed all **28/28** real Unity 6 EditMode tests.
+
+---
+
+## 7. What Clearly Improved vs Remaining Limits
 
 ### Clearly Improved
 
-- **End-to-end speed on large Unreal & Unity repos:** Total model time dropped from 73.2m (`OFF`) to **50.0m (`v0.4.5`)** (-31.7%) on `JRPGMainGame` (UE 5.8) and from 54.7m (`OFF`) to **28.8m (`v0.5.1`)** (-47.4%) on `Human-Bartender` (Unity 6000.3).
-- **Voluntary `plan_check` usage and zero false-alarm precision (`v0.5.0`–`v0.5.1`):** Voluntary `plan_check` calls rose from `0` across `OFF`–`v0.4.5` to `6`/`5` on Unreal `T1`/`T2` and `3`/`5` on Unity `U1`/`U2`, with 0 post-answer false positives.
-- **Small plain-repo slowdown eliminated (`v0.5.0`):** With `small_repo_hints=auto`, a 15-file plain C++ repo ran at 195.1s / 24,450 tokens vs `OFF` 192.1s / 29,758 tokens (both 6/6 traps), reversing the `v0.4.2` overhead.
+- **End-to-end speed on large Unreal & Unity repos:** Total model time dropped from 73.2m (`OFF`) to **50.0m (`v0.4.5`)** (-31.7%) on `JRPGMainGame` (UE 5.8) and from 54.7m (`OFF`) to **28.8m (`v0.5.1`)** (-47.4%) on `Human-Bartender` (Unity 6000.3). In `v0.5.2`, `U3` with real Unity 6 EditMode execution finished in **1,073.2s (-45.7% vs `OFF` 1,975.1s)** with 46.2% fewer tool calls and 39.6% fewer input tokens.
+- **Real Unity 6 compile & EditMode test pass rate (`v0.5.2`):** On the identical `SaveManager` task, `OFF` failed compilation (`CS0104` + `CS0121`) while `v0.5.2` compiled cleanly and passed **28/28** NUnit EditMode tests (`SaveManagerTests` 13/13 + `CraftDiscardTests` 15/15).
+- **Voluntary `plan_check` usage and precision (`v0.5.0`–`v0.5.2`):** Voluntary `plan_check` calls rose from `0` across `OFF`–`v0.4.5` to `6`/`5` on Unreal `T1`/`T2` and `3`/`5` on Unity `U1`/`U2`, with sharp drops in post-answer false positives.
+- **Small plain-repo slowdown eliminated (`v0.5.0`) & workspace isolation (`v0.5.2`):** `small_repo_hints=auto` matched `OFF` on a 15-file plain C++ repo (195.1s / 24,450 tokens vs `OFF` 192.1s / 29,758 tokens), and `v0.5.2`'s turn-1 workspace banner plus `unreal-autoindex` isolation keeps Unreal/Unity tools from crossing engine boundaries.
 - **Multi-engine asset recall and build-log compression:** >50% lower time and tokens on noisy build logs (`skyforge`), 110,557→1,848 chars on long UE logs, Unreal `.uasset` recall (9/9 vs 4/5 on `Door.h`), Unity incremental GUID/`UnityEvent` recall (0.022s warm on 806 assets), and Godot `.tscn`/`project.godot` recall.
-- **Locale-independent compiler/Unity hints & clean English mode:** MSVC (`C2039`), C# (`CS0246`), and Unity lockfile/license-198 hints work across locales, and `-Lang en` produced 0 Korean leaks in live chat.
+- **Locale-independent compiler/Unity hints & clean English mode:** MSVC (`C2039`), UBT/Live Coding lock, C# (`CS0246` `unity_api_lookup`), and Unity lockfile/license-198 hints work across locales, and `-Lang en` produced 0 Korean leaks in live chat.
 
 ### Where Plugins Did Not Help or Limits Remain
 
 - **`calculator` plugin:** When terminal Python is available, the model already uses Python accurately (kept enabled by default for non-terminal surfaces).
 - **12B small models (`Gemma 4 12B`):** Although `v0.5.0` completed 3/3 smoke runs with no hangs and direct file reads, run 2 still missed a `.uasset` reference; 12B models remain outside the recommended target scope.
-- **Single-run model variance:** Even with the same prompt, `v0.4.5 T4` implemented all five save defense layers while `v0.5.0 T4` omitted the `SAVG` guard and raw-byte test on that run.
-- **Live Unity EditMode batch execution unverified:** During the `Human-Bartender` `U3` runs, the test machine's Unity Hub license token was expired (`exit 198`), so live `-batchmode -runTests -testPlatform EditMode` pass/fail execution was not verified on real Unity (NUnit XML parsing is verified via unit tests).
+- **Single-run model variance:** Even with the same prompt, `v0.4.5 T4` implemented all five save defense layers while `v0.5.0 T4` omitted the `SAVG` guard and raw-byte test on that run, and `UE T2` took longer when `unreal_project_index` failed on uninstalled `UE_5.7` and triggered manual reads.
+- **Residual C# property-access false positives:** `v0.5.2` eliminated property-declaration false positives (`public CraftJudgement Judgement`), though dot-member accesses (`.Judgement`) on unrelated types can still appear in static text matching.
 - **Structural boundaries of static hooks:** `delete_guard`/`edit_guard` cannot intercept pre-existing script files, runtime-assembled paths, or compiled binaries; static reference/order analysis cannot replace the actual linker (`LNK2019`) or macro-constructed symbols.
 - **Untested areas:** Interactive in-editor gameplay QA, large real-world Godot repo benchmarks, and multi-trial statistical runs remain outside this suite.

@@ -166,7 +166,7 @@ def symbol_impact(repo: Path, cfg: dict, data: dict, symbol: str, *, hits: dict 
             typed = DECL_BEFORE.search(before) and not NOT_TYPE.search(before)
             declared = typed and (DECL_AFTER.match(after) if header else lang.brace and BODY_AFTER.match(after))
             role = "def" if (path, no) in def_keys or DEF_WORDS.search(before) or declared else \
-                ("test" if kind == "테스트" else "code")
+                ("test" if kind == "test" else "code")
             if role == "def" and (path, no) not in def_keys:
                 defs.append([path, no, "?", word])
                 def_keys.add((path, no))

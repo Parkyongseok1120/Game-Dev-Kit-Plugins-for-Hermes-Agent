@@ -338,7 +338,8 @@ def asset_users(repo, listed: list, types: dict, until: float) -> dict:
                 if moved and not full and path in found.get("/Script/" + moved, {}):
                     continue                           # it names both modules: the type may be the one that stays
                 users.setdefault(key, []).append(path)
-    unread = len(index.left) + len(index.gone) + len(lost) + sum(1 for _ in index.odd())
+    real_odd = sum(1 for p in index.odd() if not assetindex.is_pointer(Path(repo) / p))
+    unread = len(index.left) + len(index.gone) + len(lost) + real_odd
     return {"users": users, "of": len(packages), "unread": unread, "late": late or unread > 0}
 
 

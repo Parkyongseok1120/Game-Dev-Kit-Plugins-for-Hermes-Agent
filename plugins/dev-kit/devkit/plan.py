@@ -767,7 +767,7 @@ def gate_check(repo, cfg, *, files=None, target=None, task=None, **_):
     except OSError:
         text = ""
     inside = set(plan["files"])
-    paths = [f["path"] for f in files if f["kind"] in ("코드", "테스트", "설정", "빌드", "스크립트")]
+    paths = [f["path"] for f in files if f["kind"] in ("code", "test", "settings", "build", "script")]
     outside = [p for p in paths if p not in inside and p not in text and os.path.basename(p) not in text]
     if outside:
         out.append(gate._finding("plan_files", "warn", outside[0], 0, "", t("plan.g.outside", plan["label"], len(outside),

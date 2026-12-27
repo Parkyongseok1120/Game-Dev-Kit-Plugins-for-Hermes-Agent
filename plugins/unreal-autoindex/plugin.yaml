@@ -1,5 +1,5 @@
 name: unreal-autoindex
-version: "2.2"
+version: "2.3"
 requires_hermes: ">=1.0.0"
 description: >-
   Makes Unreal project questions work without manual setup. Carries the Unreal search server and

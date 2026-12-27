@@ -20,7 +20,7 @@ from . import anchor, config, gate, verify
 from .cite import check_cite, cites as read_cites
 from .gitio import current_branch, default_base, find_repo, git, head, state_dir
 from .lang import kind_of
-from .msg import lang, t
+from .msg import kind_label, lang, t
 from .tasktext import lead_id
 from .util import Fail, decode, native_path, read_json, say, short, when
 
@@ -70,10 +70,10 @@ def facts(repo: Path, cfg: dict, target: str | None) -> dict:
     kinds: dict = {}
     for added, removed, path in numstat:
         kinds.setdefault(kind_of(path), []).append((path, added, removed))
-    L.append(t("report.f.files", len(numstat), ", ".join("%s %d" % (k, len(v)) for k, v in sorted(kinds.items()))))
+    L.append(t("report.f.files", len(numstat), ", ".join("%s %d" % (kind_label(k), len(v)) for k, v in sorted(kinds.items()))))
     for k, rows in sorted(kinds.items()):
         for path, added, removed in rows[:15]:
-            L.append("    [%s] %s (+%s -%s)" % (k, path, added, removed))
+            L.append("    [%s] %s (+%s -%s)" % (kind_label(k), path, added, removed))
     if dirty:
         L.append(t("report.f.dirty", len(dirty), ", ".join(x[3:] for x in dirty[:8])))
     # verification

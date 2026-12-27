@@ -191,14 +191,27 @@ def start_engine_job(project: Path, info: dict) -> dict:
 
 
 def _assoc_version(project: Path) -> str | None:
-    """"5.8" for EngineAssociation 5.8 / 5.8.1; None for a GUID (source build) or anything else."""
+    """"5.8" for EngineAssociation 5.8 / 5.8.1, or read from Engine/Build/Build.version for source-build {GUID}."""
     try:
         data = json.loads(project.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     assoc = str(data.get("EngineAssociation") or "").strip() if isinstance(data, dict) else ""
     m = re.fullmatch(r"(\d+)\.(\d+)(?:\.\d+)*", assoc)
-    return f"{m.group(1)}.{m.group(2)}" if m else None
+    if m:
+        return f"{m.group(1)}.{m.group(2)}"
+    if assoc.startswith("{"):
+        ed = h._engine_dir(assoc) if h is not None else None
+        if ed is not None:
+            vf = ed / "Engine" / "Build" / "Build.version"
+            try:
+                vdata = json.loads(vf.read_text(encoding="utf-8-sig"))
+                maj, mn = vdata.get("MajorVersion"), vdata.get("MinorVersion")
+                if maj is not None and mn is not None:
+                    return f"{maj}.{mn}"
+            except (OSError, ValueError):
+                pass
+    return None
 
 
 def _catalog_wait(timeout: float) -> list[Path]:

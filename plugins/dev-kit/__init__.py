@@ -801,6 +801,70 @@ def _is_small_repo(repo):
     return small
 
 
+def _find_godot_dir(base: Path) -> Path | None:
+    if (base / "project.godot").is_file():
+        return base
+    try:
+        for i, child in enumerate(sorted(base.iterdir())):
+            if i >= 30:
+                break
+            if child.is_dir() and not child.name.startswith(".") and (child / "project.godot").is_file():
+                return child
+    except OSError:
+        pass
+    return None
+
+
+def _workspace_env_banner(folder: str, repo: Path | None, cfg: dict) -> str | None:
+    """Classify the active workspace (Unreal / Unity / Godot / general project / plain folder) on turn 1
+    so the model uses matching engine tools and never calls mismatched game-engine tools."""
+    base = Path(repo) if repo is not None else (Path(folder) if folder and os.path.isdir(folder) else None)
+    if base is None:
+        return None
+    try:
+        if rootfinder._too_broad(base.resolve()):
+            return None
+    except OSError:
+        return None
+
+    ue_root = uecrash.find_ue_project_root(str(base))
+    if ue_root is not None:
+        ups = sorted(ue_root.glob("*.uproject"))
+        up_name = ups[0].name if ups else "*.uproject"
+        ver = "?"
+        if ups:
+            try:
+                meta = json.loads(ups[0].read_text(encoding="utf-8-sig"))
+                assoc = str((meta or {}).get("EngineAssociation") or "").strip()
+                if assoc:
+                    ver = assoc
+            except (OSError, ValueError):
+                pass
+        rel_ue = os.path.relpath(str(ue_root), str(base)).replace("\\", "/") if repo is not None else ue_root.name
+        return t("hook.ue.env", ver, rel_ue, up_name)
+
+    uprof = _m("profiles").unity
+    updir = uprof.find_project_dir(base)
+    if updir is not None:
+        uver = uprof.editor_version(base) or "?"
+        ued_info = uprof.find_editor(base, cfg=cfg)
+        ued = ued_info[0] if isinstance(ued_info, tuple) else (ued_info or "(not found)")
+        rel_proj = os.path.relpath(str(updir), str(base)).replace("\\", "/")
+        env_line = t("hook.unity.env", uver, rel_proj, ued)
+        if uprof.is_editor_locked(base):
+            env_line += " " + t("prof.unity.locked")
+        return env_line
+
+    gdir = _find_godot_dir(base)
+    if gdir is not None:
+        rel_gd = os.path.relpath(str(gdir), str(base)).replace("\\", "/")
+        return t("hook.godot.env", rel_gd)
+
+    is_plain = repo is None or rootfinder.is_plain(base)
+    label = t("hook.generic.plain") if is_plain else t("hook.generic.repo")
+    return t("hook.generic.env", label, base.name)
+
+
 def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=False, turn_id="", **kwargs):
     try:
         try:
@@ -817,6 +881,10 @@ def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=Fa
         _remember_cwd(session_id, folder)
         repo = _repo_of(folder)
         if repo is None:
+            if first and folder and os.path.isdir(folder):
+                cfg = _load_cfg(None)
+                env_line = _workspace_env_banner(folder, None, cfg)
+                return {"context": env_line} if env_line else None
             return None
         cfg = _load_cfg(repo)
         box = {}
@@ -832,31 +900,17 @@ def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=Fa
             asks = refs.about(user_message) if isinstance(user_message, str) else {}
             if first:
                 box["handoff"] = handoff.take_for_new_session(repo)
+                box["ws_env"] = _workspace_env_banner(folder, repo, cfg)
             if first or any(asks.values()):
                 if uecrash.find_ue_project_root(folder) is not None:
                     _m("deltypes").warm(repo)              # so that the first commit, edit or plan need not wait
                     includes.warm(folder, cfg)
-                else:
-                    uprof = _m("profiles").unity
-                    updir = uprof.find_project_dir(repo)
-                    if updir is not None:
-                        _m("deltypes").warm(repo)
-                        if first and isinstance(user_message, str) and re.search(
-                            r"테스트|빌드|컴파일|에러|오류|로그|unity|test|build|compile|editmode|playmode",
-                            user_message, re.I,
-                        ):
-                            uver = uprof.editor_version(repo) or "?"
-                            ued_info = uprof.find_editor(repo, cfg=cfg)
-                            ued = ued_info[0] if isinstance(ued_info, tuple) else (ued_info or "(not found)")
-                            rel_proj = os.path.relpath(str(updir), str(repo)).replace("\\", "/")
-                            env_line = t("hook.unity.env", uver, rel_proj, ued)
-                            if uprof.is_editor_locked(repo):
-                                env_line += " " + t("prof.unity.locked")
-                            box["unity_env"] = env_line
+                elif _m("profiles").unity.find_project_dir(repo) is not None:
+                    _m("deltypes").warm(repo)
         _, err = gate.run_budgeted(lambda: work(), min(_budget(cfg), 2.0))
         if err:
             _note_error("pre_llm_call", err)
-        text = "\n".join(x for x in (box.get("started"), box.get("handoff"), box.get("text"), box.get("unity_env"), box.get("refs")) if x)
+        text = "\n".join(x for x in (box.get("ws_env"), box.get("started"), box.get("handoff"), box.get("text"), box.get("refs")) if x)
         return {"context": text} if text else None
     except Exception as exc:
         _note_error("pre_llm_call", exc)

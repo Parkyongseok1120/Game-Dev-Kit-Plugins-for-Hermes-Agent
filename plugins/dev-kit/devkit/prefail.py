@@ -64,7 +64,7 @@ def new_tests(repo: Path, base: str) -> list:
     """Test files that differ from the base: changed in commits since, changed and not committed, or untracked."""
     names = set(x for x in git(repo, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=AM", base, check=False).split("\0") if x)
     names |= set(x for x in git(repo, "ls-files", "--others", "--exclude-standard", "-z", check=False).split("\0") if x)
-    return sorted(p for p in names if kind_of(p) == "테스트" and (repo / p).is_file())
+    return sorted(p for p in names if kind_of(p) == "test" and (repo / p).is_file())
 
 
 def _remove(repo: Path, folder: Path) -> None:

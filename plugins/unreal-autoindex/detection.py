@@ -89,7 +89,9 @@ _GENERIC_PROJECT_NAMES = frozenset({
     "practice", "homework", "portfolio", "untitled", "myproject", "mygame",
     "sandbox", "prototype", "debug", "release", "alpha", "beta",
 })
-_WIN_PATH = re.compile(r"(?:[A-Za-z]:[\\/]|~[\\/])[^\s\"'<>|*?`]+")
+_WIN_PATH = re.compile(
+    r"(?:[A-Za-z]:[\\/]|~[\\/]|(?<![\w.])/(?:Users|home|opt|mnt|Volumes|workspaces?|srv|data)/)[^\s\"'<>|*?`]+"
+)
 
 
 def _text_of(message) -> str:
@@ -200,6 +202,8 @@ _SKIP_DIRS = frozenset({
     "$recycle.bin", "system volume information", "recovery", "perflogs", "msocache", "intel", "amd",
     "nvidia", "drivers", "onedrivetemp", "$windows.~bt", "$winreagent", "xboxgames", "steamlibrary",
     "node_modules", "intermediate", "saved", "binaries", "deriveddatacache", "__pycache__", "venv",
+    "library", "assets", "packages", "projectsettings", "usersettings", "temp", "logs", "builds",
+    "obj", "bin", "build", "dist", "target", "content", "source", "plugins",
 })
 _COMMON_HOME_ROOTS = (
     ("Documents", "Unreal Projects"), ("Documents",), ("Documents", "Git"), ("Documents", "GitHub"),
@@ -423,8 +427,28 @@ def _generic_workspace_roots() -> set[str]:
     return out
 
 
+_uproject_dir_cache: dict[str, tuple[float, Path | None]] = {}
+
+
+def _is_non_unreal_engine_dir(folder: Path) -> bool:
+    """True when *folder* (or one non-skipped direct subfolder) is a Unity or Godot project."""
+    try:
+        if (folder / "ProjectSettings" / "ProjectVersion.txt").is_file() or (folder / "project.godot").is_file():
+            return True
+        for i, child in enumerate(sorted(folder.iterdir())):
+            if i >= 30:
+                break
+            if not child.is_dir() or child.name.startswith(".") or child.name.casefold() in _SKIP_DIRS:
+                continue
+            if (child / "ProjectSettings" / "ProjectVersion.txt").is_file() or (child / "project.godot").is_file():
+                return True
+    except OSError:
+        pass
+    return False
+
+
 def _uproject_for_dir(folder: Path) -> Path | None:
-    """Find a .uproject in *folder* or its nearest ancestor (never crossing generic roots)."""
+    """Find a .uproject in *folder*, its nearest ancestor (never crossing generic roots), or 1-2 subfolders down."""
     generic = _generic_workspace_roots()
     try:
         cur = folder.expanduser().resolve()
@@ -432,15 +456,64 @@ def _uproject_for_dir(folder: Path) -> Path | None:
         return None
     if not cur.is_dir():
         return None
+    cache_key = str(cur).casefold().rstrip("\\/")
+    now = time.monotonic()
+    hit_c = _uproject_dir_cache.get(cache_key)
+    if hit_c is not None and now - hit_c[0] < 30.0:
+        return hit_c[1]
+
+    def _remember(val: Path | None) -> Path | None:
+        if len(_uproject_dir_cache) > 64:
+            _uproject_dir_cache.clear()
+        _uproject_dir_cache[cache_key] = (now, val)
+        return val
+
+    start = cur
     for _ in range(5):
         key = str(cur).casefold().rstrip("\\/")
         if cur.parent == cur or key in generic:
             break
         hit = _project_in_dir(cur)
         if hit:
-            return hit.resolve()
+            return _remember(hit.resolve())
         cur = cur.parent
-    return None
+    # Subfolder Unreal repo layout (e.g. <Repo>/Game/MyGame.uproject) — only when not a generic root.
+    # Bounded tightly (max 40 children, max 40 grandchildren, 0.2s budget) and skips Unity/Godot roots
+    # so large non-Unreal workspaces (e.g. Unity Library/) can never slow down hooks.
+    if cache_key not in generic:
+        if (start / "ProjectSettings" / "ProjectVersion.txt").is_file() or (start / "project.godot").is_file():
+            return _remember(None)
+        found: list[Path] = []
+        deadline = time.monotonic() + 0.2
+        try:
+            for ci, child in enumerate(sorted(start.iterdir())):
+                if ci >= 40 or time.monotonic() > deadline:
+                    break
+                if not child.is_dir() or child.name.startswith(".") or child.name.casefold() in _SKIP_DIRS:
+                    continue
+                if (child / "ProjectSettings" / "ProjectVersion.txt").is_file() or (child / "project.godot").is_file():
+                    continue
+                hit = _project_in_dir(child)
+                if hit:
+                    found.append(hit.resolve())
+                    if len(found) > 1:
+                        return _remember(None)
+                    continue
+                for gi, grand in enumerate(sorted(child.iterdir())):
+                    if gi >= 40 or time.monotonic() > deadline:
+                        break
+                    if not grand.is_dir() or grand.name.startswith(".") or grand.name.casefold() in _SKIP_DIRS:
+                        continue
+                    hit2 = _project_in_dir(grand)
+                    if hit2:
+                        found.append(hit2.resolve())
+                        if len(found) > 1:
+                            return _remember(None)
+        except OSError:
+            return _remember(None)
+        if len(found) == 1:
+            return _remember(found[0])
+    return _remember(None)
 
 
 def _session_workspace_dir(platform: str = "", task_id: str = "") -> Path | None:
@@ -503,11 +576,19 @@ def detect_projects(
     for p in given:
         if all(str(p).casefold() != str(q).casefold() for q in projects):
             projects.append(p)
-    for p in _projects_by_name(prompt, has_ue_context=any_ue, prefer=workspace_uproject):
-        # a path already says which copy of that project is meant
-        if all(p.stem.casefold() != q.stem.casefold() for q in given) and all(
-                str(p).casefold() != str(q).casefold() for q in projects):
-            projects.append(p)
+    # Inside a Unity/Godot workspace, do not match unrelated Unreal project names unless the user
+    # explicitly mentions Unreal/UE signals (explicit .uproject paths above still work).
+    in_other_engine = (
+        workspace_dir is not None
+        and workspace_uproject is None
+        and _is_non_unreal_engine_dir(workspace_dir)
+    )
+    if not in_other_engine or any_ue:
+        for p in _projects_by_name(prompt, has_ue_context=any_ue, prefer=workspace_uproject):
+            # a path already says which copy of that project is meant
+            if all(p.stem.casefold() != q.stem.casefold() for q in given) and all(
+                    str(p).casefold() != str(q).casefold() for q in projects):
+                projects.append(p)
     if projects:
         return projects[:2], True
     if workspace_uproject is not None:

@@ -156,6 +156,7 @@ class TestDevKitFeatures(unittest.TestCase):
                 '// comment with { unbalanced (\n'
                 'UCLASS()\n'
                 'class AGood : public AActor {\n'
+                '    GENERATED_BODY()\n'
                 '    const char* s = R"raw(unbalanced {{{ )raw";\n'
                 '};\n',
                 encoding="utf-8",
@@ -3142,6 +3143,7 @@ class TestV044Improvements(_Game):
                 "#pragma once\n"
                 "UCLASS()\n"
                 "class GAME_API AHero : public AActor {\n"
+                "    GENERATED_BODY()\n"
                 "public:\n"
                 "    void MemberMethod(int x) { Health = x; }\n"
                 "    int Health;\n"
@@ -4024,6 +4026,593 @@ class TestV051UnitySupport(unittest.TestCase):
             )
             self.assertIsNone(n_known, f"Unexpected false positive: {n_known}")
 
+
+class TestV052FixesAndPolish(unittest.TestCase):
+    """Regression suite for v0.5.2 (Phases 1-4): P0 Unity fixes, Unreal & autoindex fixes,
+    quicklint expansions, Unity tool discovery, claims particle parsing, canonical kinds & i18n."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dk = _load("devkit_v052_test", PLUGINS / "dev-kit" / "__init__.py")
+        cls.ua = _load("uai_v052_test", PLUGINS / "unreal-autoindex" / "__init__.py")
+
+    def _init_git(self, r: Path):
+        subprocess.run(["git", "init", "-q"], cwd=str(r), check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(r), check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(r), check=True)
+
+    def _commit_all(self, r: Path, msg: str = "init"):
+        subprocess.run(["git", "add", "-A"], cwd=str(r), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", msg], cwd=str(r), check=True)
+
+    def _make_unity_project(self, root: Path, sub: str = "", version: str = "6000.3.14f1") -> Path:
+        base = root / sub if sub else root
+        (base / "ProjectSettings").mkdir(parents=True, exist_ok=True)
+        (base / "Assets" / "Scripts").mkdir(parents=True, exist_ok=True)
+        (base / "Packages").mkdir(parents=True, exist_ok=True)
+        (base / "ProjectSettings" / "ProjectVersion.txt").write_text(
+            f"m_EditorVersion: {version}\n", encoding="utf-8",
+        )
+        (base / "Packages" / "manifest.json").write_text(
+            '{"dependencies": {"com.unity.test-framework": "1.4.5"}}\n', encoding="utf-8",
+        )
+        return base
+
+    def test_v052_p0_unity_verify_case_nunit_xml_and_temp_path(self):
+        vf = self.dk._m("verify")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td) / "repo"
+            base = self._make_unity_project(r, sub="Game")
+            (base / "Assets" / "Scripts" / "A.cs").write_text("public class A {}\n", encoding="utf-8")
+            (base / "Assets" / "Scripts" / "A.cs.meta").write_text(
+                "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\n", encoding="utf-8",
+            )
+            (r / "Game.sln").write_text("Microsoft Visual Studio Solution File\n", encoding="utf-8")
+            self._init_git(r)
+            self._commit_all(r)
+
+            fake_unity = Path(td) / "Unity.exe"
+            fake_unity.write_text("", encoding="utf-8")
+            cmd, how = vf.detect(r, "test", {"unity_editor": str(fake_unity)})
+            self.assertIn("-runTests", cmd)
+            self.assertNotIn("dotnet test", cmd)
+            self.assertNotIn("Game/Temp/", cmd.replace("\\", "/"))
+            self.assertIn("TestResults-EditMode.xml", cmd)
+
+            xml = Path(td) / "TestResults-EditMode.xml"
+            xml.write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<test-run total="3" passed="2" failed="1" skipped="0">\n'
+                '  <test-case fullname="Tests.SaveTests.SaveWorks" result="Passed" />\n'
+                '  <test-case fullname="Tests.SaveTests.BackupWorks" result="Passed" />\n'
+                '  <test-case fullname="Tests.SaveTests.CorruptFails" result="Failed">\n'
+                '    <failure><message>Expected true</message></failure>\n'
+                '  </test-case>\n'
+                '</test-run>\n',
+                encoding="utf-8",
+            )
+            res = vf.analyze(
+                "Batchmode log without test counts\n",
+                1,
+                command=f'"{fake_unity}" -batchmode -runTests -testResults "{xml}"',
+                repo=r,
+            )
+            self.assertEqual(res["passed"], 2)
+            self.assertEqual(res["failed_count"], 1)
+            self.assertIn("Tests.SaveTests.CorruptFails", res["failed"])
+            self.assertIn("unity_tests", res)
+
+    def test_v052_p0_unity_refs_non_guid_text_cache_merge_and_utf16(self):
+        urefs = self.dk._m("unityrefs")
+        rf = self.dk._m("refs")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td) / "repo"
+            base = self._make_unity_project(r)
+            g1 = "11111111222222223333333344444441"
+            g2 = "11111111222222223333333344444442"
+            (base / "Assets" / "Scripts" / "One.cs").write_text("public class One {}\n", encoding="utf-8")
+            (base / "Assets" / "Scripts" / "One.cs.meta").write_text(f"fileFormatVersion: 2\nguid: {g1}\n", encoding="utf-8")
+            (base / "Assets" / "Scripts" / "Two.cs").write_text("public class Two {}\n", encoding="utf-8")
+            (base / "Assets" / "Scripts" / "Two.cs.meta").write_text(f"fileFormatVersion: 2\nguid: {g2}\n", encoding="utf-8")
+            (base / "Assets" / "Prefabs").mkdir(parents=True, exist_ok=True)
+            # UTF-16 LE BOM YAML prefab
+            utf16_prefab = base / "Assets" / "Prefabs" / "Wide.prefab"
+            utf16_prefab.write_bytes(
+                (f"%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  m_Script: {{fileID: 11500000, guid: {g1}, type: 3}}\n"
+                 "  m_MethodName: OnSpecialClick\n").encode("utf-16")
+            )
+            # Plain YAML material with custom shader token (non-GUID query target)
+            (base / "Assets" / "Mat.mat").write_text(
+                "%YAML 1.1\nMaterial:\n  m_Name: CustomMat\n  m_ShaderTag: SpecialLitShaderToken\n",
+                encoding="utf-8",
+            )
+            self._init_git(r)
+            self._commit_all(r)
+            listed = sorted(str(p.relative_to(r)).replace("\\", "/") for p in r.rglob("*") if p.is_file() and ".git" not in p.parts)
+
+            # Full build then subset call -> subset must NOT wipe full cache on disk!
+            full_map = urefs.load_guid_map(r, listed)
+            self.assertIn("Assets/Scripts/One.cs", full_map)
+            self.assertIn("Assets/Scripts/Two.cs", full_map)
+            sub_map = urefs.load_guid_map(r, ["Assets/Scripts/One.cs", "Assets/Scripts/One.cs.meta"])
+            self.assertIn("Assets/Scripts/One.cs", sub_map)
+            cached_guids = json.loads((self.dk._m("gitio").state_dir(r) / "unity-guids.json").read_text(encoding="utf-8"))
+            self.assertIn("Assets/Scripts/Two.cs.meta", cached_guids["items"])
+
+            # UTF-16 prefab indexed cleanly
+            items, total, unread = urefs.update_asset_index(r, listed, time.time() + 10.0)
+            self.assertEqual(unread, 0)
+            self.assertIn(g1, items["Assets/Prefabs/Wide.prefab"][2])
+            self.assertIn("OnSpecialClick", items["Assets/Prefabs/Wide.prefab"][3])
+            # Subset update preserves untouched existing asset entries on disk
+            urefs.update_asset_index(r, ["Assets/Mat.mat"], time.time() + 10.0)
+            cached_assets = json.loads((self.dk._m("gitio").state_dir(r) / "unity-asset-index.json").read_text(encoding="utf-8"))
+            self.assertIn("Assets/Prefabs/Wide.prefab", cached_assets["items"])
+
+            # Non-GUID text query still searches Unity text assets
+            res = rf.symbol_refs(r, {}, "SpecialLitShaderToken", assets=True, keep=False)
+            self.assertIn("Assets/Mat.mat", res["assets"]["hits"])
+
+    def test_v052_p0_delorder_csharp_member_and_unityevent_precision(self):
+        do = self.dk._m("delorder")
+        rm = self.dk._m("repomap")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td) / "repo"
+            base = self._make_unity_project(r)
+            g_old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            g_other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            (base / "Assets" / "Scripts" / "Judgement.cs").write_text(
+                "public enum Judgement { Good, Bad }\n", encoding="utf-8",
+            )
+            (base / "Assets" / "Scripts" / "Judgement.cs.meta").write_text(
+                f"fileFormatVersion: 2\nguid: {g_old}\n", encoding="utf-8",
+            )
+            (base / "Assets" / "Scripts" / "CraftFlow.cs").write_text(
+                "public enum CraftJudgement { Perfect, Fail }\n"
+                "public class CraftFlow {\n"
+                "    public CraftJudgement Judgement { get; private set; }\n"
+                "    public void Awake() {}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (base / "Assets" / "Scripts" / "CraftFlow.cs.meta").write_text(
+                f"fileFormatVersion: 2\nguid: {g_other}\n", encoding="utf-8",
+            )
+            (base / "Assets" / "Scripts" / "OldHandler.cs").write_text(
+                "public class OldHandler {\n"
+                "    public void Awake() {}\n"
+                "    public void Init() {}\n"
+                "    public void HandleRareAction() {}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (base / "Assets" / "Scripts" / "OldHandler.cs.meta").write_text(
+                f"fileFormatVersion: 2\nguid: {g_old}\n", encoding="utf-8",
+            )
+            (base / "Assets" / "Scenes").mkdir(parents=True, exist_ok=True)
+            # Unrelated scene calls Awake & HandleRareAction on g_other (NOT g_old)
+            (base / "Assets" / "Scenes" / "Other.unity").write_text(
+                f"%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  m_Script: {{fileID: 11500000, guid: {g_other}, type: 3}}\n"
+                "  m_MethodName: Awake\n  m_MethodName: HandleRareAction\n",
+                encoding="utf-8",
+            )
+            # Scene that DOES reference g_old + HandleRareAction
+            (base / "Assets" / "Scenes" / "Real.unity").write_text(
+                f"%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  m_Script: {{fileID: 11500000, guid: {g_old}, type: 3}}\n"
+                "  m_MethodName: HandleRareAction\n",
+                encoding="utf-8",
+            )
+            self._init_git(r)
+            self._commit_all(r)
+            data = rm.load(r, {}, rebuild=True)
+
+            # 1) `public CraftJudgement Judgement` must NOT depend on Judgement.cs
+            imp_j = do.remove_impact(r, {}, ["Assets/Scripts/Judgement.cs"], time.time() + 10.0)
+            self.assertNotIn("Assets/Scripts/CraftFlow.cs", imp_j["outside"], imp_j["outside"])
+
+            # 2) UnityEvent check: skips Awake/Init and skips Other.unity (wrong GUID), catches Real.unity
+            imp_h = do.remove_impact(r, {}, ["Assets/Scripts/OldHandler.cs"], time.time() + 10.0)
+            ev_hits = imp_h["assets"].get("UnityEvent:HandleRareAction", [])
+            self.assertIn("Assets/Scenes/Real.unity", ev_hits)
+            self.assertNotIn("Assets/Scenes/Other.unity", ev_hits)
+            self.assertNotIn("UnityEvent:Awake", imp_h["assets"])
+            self.assertNotIn("UnityEvent:Init", imp_h["assets"])
+
+    def test_v052_p0_gate_unity_meta_new_file_and_unpaired_move(self):
+        gt = self.dk._m("gate")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td) / "repo"
+            base = self._make_unity_project(r, sub="Sub/Game")
+            (base / "Assets" / "Scripts" / "Old.cs").write_text("public class Old {}\n", encoding="utf-8")
+            (base / "Assets" / "Scripts" / "Old.cs.meta").write_text(
+                "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\n", encoding="utf-8",
+            )
+            self._init_git(r)
+            self._commit_all(r)
+
+            # Case 1: New .cs added without .meta -> warns
+            (base / "Assets" / "Scripts" / "BrandNew.cs").write_text("public class BrandNew {}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "Sub/Game/Assets/Scripts/BrandNew.cs"], cwd=str(r), check=True)
+            res1 = gt.evaluate(r, {}, source="test")
+            meta1 = [f for f in res1["findings"] if f["item"] == "unity_meta"]
+            self.assertTrue(any("BrandNew.cs" in f["file"] for f in meta1), meta1)
+
+            # Adding its .meta clears the warning
+            (base / "Assets" / "Scripts" / "BrandNew.cs.meta").write_text(
+                "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\n", encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "Sub/Game/Assets/Scripts/BrandNew.cs.meta"], cwd=str(r), check=True)
+            res2 = gt.evaluate(r, {}, source="test")
+            self.assertFalse(any("BrandNew.cs" in f["file"] for f in res2["findings"] if f["item"] == "unity_meta"))
+
+            # Case 2: Unpaired D+A move (git rm Old.cs + add Moved/Old.cs with new content, leaving Old.cs.meta behind)
+            (base / "Assets" / "Scripts" / "Moved").mkdir(parents=True, exist_ok=True)
+            (base / "Assets" / "Scripts" / "Old.cs").unlink()
+            (base / "Assets" / "Scripts" / "Moved" / "Old.cs").write_text(
+                "public class Old { public int X; public int Y; public int Z; }\n", encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "-A"], cwd=str(r), check=True)
+            res3 = gt.evaluate(r, {}, source="test")
+            meta3 = [f for f in res3["findings"] if f["item"] == "unity_meta"]
+            self.assertTrue(len(meta3) >= 1, meta3)
+
+    def test_v052_p1_unreal_subfolder_launcher_nongit_ubt_includes_and_lfs(self):
+        uc = self.dk._m("uecrash")
+        uprof = self.dk._m("profiles").unreal
+        tr = self.dk._m("trim")
+        inc = self.dk._m("includes")
+        dt = self.dk._m("deltypes")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td) / "ws"
+            sub = r / "GameProj"
+            (sub / "Source" / "GameProj").mkdir(parents=True, exist_ok=True)
+            (sub / "Content").mkdir(parents=True, exist_ok=True)
+            (sub / "GameProj.uproject").write_text('{"FileVersion": 3, "EngineAssociation": "5.8"}\n', encoding="utf-8")
+            (sub / "Source" / "GameProj" / "MyTest.cpp").write_text(
+                'IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMyT, "MyGame.Save.Basic", EAutomationTestFlags::EditorContext)\n',
+                encoding="utf-8",
+            )
+            # 1) uecrash finds nested .uproject
+            self.assertEqual(uc.find_ue_project_root(r).resolve(), sub.resolve())
+            # 2) non-git test_filter fallback finds MyGame
+            self.assertEqual(
+                uprof.test_filter(r, ["GameProj/GameProj.uproject", "GameProj/Source/GameProj/MyTest.cpp"]),
+                "MyGame",
+            )
+            # 3) _launcher_engines parses LauncherInstalled.dat
+            from unittest import mock
+            eng_dir = Path(td) / "CustomUE58"
+            (eng_dir / "Engine" / "Build" / "BatchFiles").mkdir(parents=True, exist_ok=True)
+            (eng_dir / "Engine" / "Build" / "BatchFiles" / "Build.bat").write_text("", encoding="utf-8")
+            (eng_dir / "Engine" / "Build" / "Build.version").write_text(
+                '{"MajorVersion": 5, "MinorVersion": 8, "PatchVersion": 1}\n', encoding="utf-8",
+            )
+            ld = Path(td) / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat"
+            ld.parent.mkdir(parents=True, exist_ok=True)
+            ld.write_text(
+                json.dumps({"InstallationList": [{"InstallLocation": str(eng_dir), "AppName": "UE_5.8"}]}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"PROGRAMDATA": str(td)}):
+                found = uprof._launcher_engines()
+            if os.name == "nt":
+                self.assertIn("5.8", found)
+                self.assertEqual(found["5.8"].resolve(), eng_dir.resolve())
+
+            # 4) trim detects UBT lock & Live Coding active
+            ubt_out = tr.process_output(
+                "Build.bat GameEditor Win64 Development",
+                "Log file: UBT.txt\nA conflicting instance of UnrealBuildTool is already running.\n",
+                1,
+            )
+            self.assertIsNotNone(ubt_out)
+            self.assertRegex(ubt_out, r"UnrealBuildTool|Live Coding")
+            lc_out = tr.process_output(
+                "Build.bat GameEditor Win64 Development",
+                "Unable to build while Live Coding is active. Exit the editor and game, or press Ctrl+Alt+F11.\n",
+                1,
+            )
+            self.assertIsNotNone(lc_out)
+            self.assertRegex(lc_out, r"Live Coding|Ctrl\+Alt\+F11")
+
+            # 5) includes.included() skips non-host #if PLATFORM_* blocks
+            src = (
+                '#include "CoreMinimal.h"\n'
+                '#if PLATFORM_LINUX\n'
+                '#include "Linux/LinuxOnly.h"\n'
+                '#endif\n'
+                '#include "Game/Real.h"\n'
+            )
+            incs = [h for _, h in inc.included(src)]
+            self.assertIn("CoreMinimal.h", incs)
+            self.assertIn("Game/Real.h", incs)
+            if os.name == "nt":
+                self.assertNotIn("Linux/LinuxOnly.h", incs)
+
+            # 6) deltypes.asset_users skips Git LFS pointer files without counting unread/late
+            lfs = sub / "Content" / "BigAsset.uasset"
+            lfs.write_text(
+                "version https://git-lfs.github.com/spec/v1\n"
+                "oid sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+                "size 123456\n",
+                encoding="utf-8",
+            )
+            res_dt = dt.asset_users(
+                r,
+                ["GameProj/Content/BigAsset.uasset"],
+                {"AHero": ("Hero", "/Script/GameProj", "")},
+                time.time() + 10.0,
+            )
+            self.assertEqual(res_dt["unread"], 0)
+            self.assertFalse(res_dt["late"])
+
+    def test_v052_p1_unreal_autoindex_subfolder_guid_posix_and_subagent(self):
+        from unittest import mock
+        det = self.ua._det
+        idx = self.ua._idx
+        gui = self.ua._gui
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td) / "ws"
+            sub = r / "NestedUE"
+            sub.mkdir(parents=True, exist_ok=True)
+            up = sub / "Demo.uproject"
+            up.write_text('{"FileVersion": 3, "EngineAssociation": "{12345678-ABCD-1234-ABCD-1234567890AB}"}\n', encoding="utf-8")
+            # 1) subfolder .uproject discovery
+            self.assertEqual(det._uproject_for_dir(r).resolve(), up.resolve())
+            # 2) POSIX path regex recognition
+            self.assertTrue(det._WIN_PATH.search("check /Users/dev/Demo/Demo.uproject please"))
+            self.assertTrue(det._WIN_PATH.search("check /home/dev/proj/Source/A.cpp please"))
+            # 3) {GUID} source-build EngineAssociation resolved via Build.version
+            eng = Path(td) / "UE_Source"
+            (eng / "Engine" / "Build").mkdir(parents=True, exist_ok=True)
+            (eng / "Engine" / "Build" / "Build.version").write_text(
+                '{"MajorVersion": 5, "MinorVersion": 8, "PatchVersion": 0}\n', encoding="utf-8",
+            )
+            with mock.patch.object(idx.h, "_engine_dir", return_value=eng):
+                self.assertEqual(idx._assoc_version(up), "5.8")
+            # 4) subagent hook runs read-only without spawning background indexing
+            self.assertTrue(callable(gui.on_pre_llm_call))
+            src_guidance = Path(gui.__file__).read_text(encoding="utf-8")
+            self.assertIn("if parent_session_id:", src_guidance)
+            self.assertIn("Subagents stay read-only", src_guidance)
+            # 5) on_pre_tool_call short-circuits immediately for non-RAG tools without scanning workspace
+            cg = self.ua._cg
+            with mock.patch.object(cg.h, "_workspace_context", side_effect=AssertionError("must not scan workspace")):
+                self.assertIsNone(cg.on_pre_tool_call("terminal", {"command": "ls"}, session_id="s1"))
+                self.assertIsNone(cg.on_pre_tool_call("read_file", {"path": "a.cs"}, session_id="s1"))
+            # 6) _uproject_for_dir skips Unity projects (ProjectSettings/ProjectVersion.txt) and Library/
+            u_ws = Path(td) / "unity_ws"
+            (u_ws / "Game" / "ProjectSettings").mkdir(parents=True, exist_ok=True)
+            (u_ws / "Game" / "ProjectSettings" / "ProjectVersion.txt").write_text("m_EditorVersion: 6000.3.14f1\n", encoding="utf-8")
+            (u_ws / "Game" / "Library" / "Fake.uproject").parent.mkdir(parents=True, exist_ok=True)
+            (u_ws / "Game" / "Library" / "Fake.uproject").write_text("{}", encoding="utf-8")
+            self.assertIsNone(det._uproject_for_dir(u_ws))
+            self.assertTrue(det._is_non_unreal_engine_dir(u_ws))
+            # 7) detect_projects inside a Unity workspace ignores incidental Unreal project name mentions
+            with mock.patch.object(det.h, "_catalog", return_value=[up]):
+                projs_casual, sig_casual = det.detect_projects(
+                    "NestedUE 폴더가 아니라 여기 유니티 스크립트 봐줘",
+                    workspace_dir=u_ws, workspace_uproject=None,
+                )
+                self.assertEqual(projs_casual, [])
+                self.assertFalse(sig_casual)
+                # Explicit Unreal signal still resolves it
+                projs_ue, sig_ue = det.detect_projects(
+                    "언리얼 NestedUE 프로젝트의 AActor 코드 확인해줘",
+                    workspace_dir=u_ws, workspace_uproject=None,
+                )
+                self.assertEqual([p.resolve() for p in projs_ue], [up.resolve()])
+                self.assertTrue(sig_ue)
+
+    def test_v052_p3_workspace_env_classification_banner(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1) Unreal workspace -> Unreal banner forbidding Unity tools
+            ue_dir = root / "ue_ws"
+            (ue_dir / "MyGame").mkdir(parents=True)
+            (ue_dir / "MyGame" / "MyGame.uproject").write_text('{"FileVersion": 3, "EngineAssociation": "5.8"}\n', encoding="utf-8")
+            b_ue = self.dk._workspace_env_banner(str(ue_dir), ue_dir, {})
+            self.assertIsNotNone(b_ue)
+            self.assertIn("Unreal Engine 5.8", b_ue)
+            self.assertIn("unity_api_lookup", b_ue)
+
+            # 2) Unity workspace -> Unity banner forbidding Unreal tools & dotnet build
+            u_dir = root / "unity_ws"
+            self._make_unity_project(u_dir, sub="Client", version="6000.3.14f1")
+            b_u = self.dk._workspace_env_banner(str(u_dir), u_dir, {})
+            self.assertIsNotNone(b_u)
+            self.assertIn("Unity 6000.3.14f1", b_u)
+            self.assertIn("unreal_project_index", b_u)
+            self.assertIn("unity_api_lookup", b_u)
+
+            # 3) Godot workspace -> Godot banner forbidding Unreal & Unity tools
+            gd_dir = root / "godot_ws"
+            gd_dir.mkdir()
+            (gd_dir / "project.godot").write_text("[application]\n", encoding="utf-8")
+            b_gd = self.dk._workspace_env_banner(str(gd_dir), gd_dir, {})
+            self.assertIsNotNone(b_gd)
+            self.assertIn("Godot", b_gd)
+            self.assertIn("unreal_project_index", b_gd)
+
+            # 4) General git repo -> General project banner forbidding Unreal & Unity tools
+            gen_dir = root / "web_repo"
+            gen_dir.mkdir()
+            (gen_dir / "app.py").write_text("print('hi')\n", encoding="utf-8")
+            self._init_git(gen_dir)
+            self._commit_all(gen_dir)
+            b_gen = self.dk._workspace_env_banner(str(gen_dir), gen_dir, {})
+            self.assertIsNotNone(b_gen)
+            self.assertRegex(b_gen, r"일반 프로젝트|General project")
+            self.assertIn("unreal_project_index", b_gen)
+
+            # 5) Plain non-git folder -> Plain folder banner forbidding Unreal & Unity tools
+            plain_dir = root / "plain_notes"
+            plain_dir.mkdir()
+            (plain_dir / "notes.txt").write_text("hello\n", encoding="utf-8")
+            b_plain = self.dk._workspace_env_banner(str(plain_dir), None, {})
+            self.assertIsNotNone(b_plain)
+            self.assertRegex(b_plain, r"일반 폴더|Plain folder")
+            self.assertIn("unreal_project_index", b_plain)
+
+            # 6) Home folder (too broad) -> None (never injects spurious banner)
+            self.assertIsNone(self.dk._workspace_env_banner(str(Path.home()), None, {}))
+
+    def test_v052_p2_quicklint_ue_unity_multi_warning_and_unity_api_hint(self):
+        ql = self.dk._m("quicklint")
+        tr = self.dk._m("trim")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # 1) UE C++ header rules + multi-warning collection
+            bad_ue = d / "BadUE.h"
+            bad_ue.write_text(
+                '#pragma once\n'
+                '#include "BadUE.generated.h"\n'
+                '#include "Extra.h"\n'
+                'UCLASS()\n'
+                'class AMyActor : public AActor {\n'
+                'public:\n'
+                '    int32 Hp;\n'
+                '};\n',
+                encoding="utf-8",
+            )
+            w_ue = ql.check_file(bad_ue, {"quicklint": "on"})
+            self.assertIsNotNone(w_ue)
+            self.assertIn(".generated.h", w_ue)
+            self.assertIn("GENERATED_BODY", w_ue)
+
+            # Forward decl UCLASS/USTRUCT must NOT false-fire
+            fwd_ue = d / "FwdUE.h"
+            fwd_ue.write_text("#pragma once\nclass AMyActor;\nstruct FMyStruct;\n", encoding="utf-8")
+            self.assertIsNone(ql.check_file(fwd_ue, {"quicklint": "on"}))
+
+            # UE_LOG missing TEXT() & FName without *ToString()
+            bad_log = d / "BadLog2.cpp"
+            bad_log.write_text(
+                'void Test(FName RowName) {\n'
+                '    UE_LOG(LogTemp, Warning, "Row=%s", RowName);\n'
+                '    UE_LOG(LogTemp, Warning, TEXT("Row=%s"), RowName);\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            w_log = ql.check_file(bad_log, {"quicklint": "on"})
+            self.assertIsNotNone(w_log)
+            self.assertIn("TEXT(", w_log)
+            self.assertIn("FName", w_log)
+
+            # 2) Unity C# quicklint: CS0104 Object ambiguity, multi-MonoBehaviour, GetComponent<Rigidbody2D>().velocity
+            u_repo = d / "uproj"
+            base = self._make_unity_project(u_repo, version="6000.3.14f1")
+            cs_bad = base / "Assets" / "Scripts" / "MultiBad.cs"
+            cs_bad.write_text(
+                "using System;\n"
+                "using UnityEngine;\n"
+                "public class FirstComp : MonoBehaviour {\n"
+                "    void Test(GameObject go) {\n"
+                "        Object.DestroyImmediate(go);\n"
+                "        GetComponent<Rigidbody2D>().velocity = Vector2.zero;\n"
+                "    }\n"
+                "}\n"
+                "public class SecondComp : MonoBehaviour {}\n",
+                encoding="utf-8",
+            )
+            w_cs = ql.check_file(cs_bad, {"quicklint": "on"})
+            self.assertIsNotNone(w_cs)
+            self.assertIn("CS0104", w_cs)
+            self.assertIn("MonoBehaviour", w_cs)
+            self.assertIn("linearVelocity", w_cs)
+
+            # With `using Object = UnityEngine.Object;` CS0104 must NOT fire
+            cs_ok = base / "Assets" / "Scripts" / "CleanObj.cs"
+            cs_ok.write_text(
+                "using System;\n"
+                "using UnityEngine;\n"
+                "using Object = UnityEngine.Object;\n"
+                "public class CleanObj : MonoBehaviour {\n"
+                "    void Cleanup(GameObject go) { Object.DestroyImmediate(go); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertIsNone(ql.check_file(cs_ok, {"quicklint": "on"}))
+
+            # 3) Unity CS0246 error triggers unity_api_lookup tool_call hint
+            err_log = (
+                "Assets/Scripts/Foo.cs(12,5): error CS0246: The type or namespace name 'MissingApi' could not be found\n"
+                + ("other line\n" * 60)
+            )
+            hint = tr.process_output("Unity.exe -batchmode -quit", err_log, 1, repo=u_repo)
+            self.assertIsNotNone(hint)
+            self.assertIn("unity_api_lookup", hint)
+
+    def test_v052_p3_claims_korean_particle_canonical_kinds_and_tr_parity(self):
+        cl = self.dk._m("claims")
+        ac = self.dk._m("answercheck")
+        lg = self.dk._m("lang")
+        msg = self.dk._m("msg")
+        en_mod = self.dk._m("en")
+
+        # 1) claims.to_remove handles Korean particles directly attached to file extensions
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td) / "repo"
+            (r / "Assets" / "Scripts").mkdir(parents=True, exist_ok=True)
+            (r / "Assets" / "Scripts" / "CircleNote.cs").write_text("public class CircleNote {}\n", encoding="utf-8")
+            (r / "Assets" / "Scripts" / "OldHelper.cs").write_text("public class OldHelper {}\n", encoding="utf-8")
+            (r / "Assets" / "Scripts" / "KeepMe.cs").write_text("public class KeepMe {}\n", encoding="utf-8")
+            listed = [
+                "Assets/Scripts/CircleNote.cs",
+                "Assets/Scripts/OldHelper.cs",
+                "Assets/Scripts/KeepMe.cs",
+            ]
+            by = ac._index(listed)
+            for pos in (
+                "CircleNote.cs는 미사용이므로 삭제합니다.",
+                "## 삭제할 파일\n- CircleNote.cs는 미사용이므로 삭제합니다.",
+                "- 삭제: CircleNote.cs는 미사용입니다.",
+                "Assets/Scripts/CircleNote.cs를 삭제합니다.",
+            ):
+                with self.subTest(pos=pos):
+                    self.assertIn("Assets/Scripts/CircleNote.cs", cl.to_remove(r, pos, by))
+            for neg in (
+                "KeepMe.cs에서 OldHelper 호출을 삭제합니다.",
+                "KeepMe.cs의 안 쓰는 using 줄만 제거합니다.",
+                "KeepMe.cs는 삭제하지 않고 유지합니다.",
+            ):
+                with self.subTest(neg=neg):
+                    self.assertNotIn("Assets/Scripts/KeepMe.cs", cl.to_remove(r, neg, by))
+
+        # 2) Canonical English internal kinds + localized display labels
+        self.assertEqual(lg.kind_of("src/foo.cpp"), "code")
+        self.assertEqual(lg.kind_of("tests/test_foo.py"), "test")
+        self.assertEqual(lg.kind_of("Config/DefaultGame.ini"), "settings")
+        self.assertEqual(lg.kind_of("build.ps1"), "script")
+        self.assertEqual(lg.kind_of("README.md"), "document")
+        self.assertEqual(lg.kind_of("asset.uasset", binary=True), "binary")
+        prev = os.environ.get("DEVKIT_LANG")
+        try:
+            os.environ["DEVKIT_LANG"] = "ko"
+            self.assertEqual(msg.kind_label("code"), "코드")
+            self.assertEqual(msg.kind_label("test", plural=True), "테스트")
+            os.environ["DEVKIT_LANG"] = "en"
+            self.assertEqual(msg.kind_label("code"), "code")
+            self.assertEqual(msg.kind_label("test"), "test")
+            self.assertEqual(msg.kind_label("test", plural=True), "tests")
+        finally:
+            if prev is None:
+                os.environ.pop("DEVKIT_LANG", None)
+            else:
+                os.environ["DEVKIT_LANG"] = prev
+
+        # 3) Every static tr("...") call in devkit has a translation in en.EN
+        import ast
+        missing = []
+        devkit_dir = ROOT / "plugins" / "dev-kit" / "devkit"
+        for p in sorted(devkit_dir.rglob("*.py")):
+            tree = ast.parse(p.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "tr":
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        if node.args[0].value not in en_mod.EN:
+                            missing.append((p.name, node.lineno, node.args[0].value))
+        self.assertEqual(missing, [])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@
 #   --hermes-home PATH   --repo OWNER/REPO   --ref BRANCH_OR_TAG   --restart yes|no   --quiet
 #   --lang ko|en           language of the dev-kit skills and messages (default: HERMES_PLUGINS_LANG, else the locale)
 #   --lock-skills yes|no   stop Hermes from rewriting the dev-kit skills on its own (default: leave as is)
+#   --checkpoints yes|no   set Hermes built-in checkpoints.enabled (default: leave as is)
 set -euo pipefail
 
 REPO="${HERMES_PLUGINS_REPO:-Parkyongseok1120/Game-Dev-Kit-Plugins-for-Hermes-Agent}"
@@ -15,6 +16,7 @@ HERMES_HOME_ARG="${HERMES_HOME:-$HOME/.hermes}"
 PLUGINS_ARG="${HERMES_PLUGINS_SELECT:-calculator,fresh-facts,dev-kit}"
 RESTART="no"
 LOCK_SKILLS=""
+CHECKPOINTS=""
 QUIET=0
 LANG_ARG="${HERMES_PLUGINS_LANG:-}"
 
@@ -30,9 +32,13 @@ while [[ $# -gt 0 ]]; do
       LOCK_SKILLS="${2:-}"
       [[ "$LOCK_SKILLS" == "yes" || "$LOCK_SKILLS" == "no" ]] || { echo "--lock-skills takes yes or no" >&2; exit 1; }
       shift 2 ;;
+    --checkpoints)
+      CHECKPOINTS="${2:-}"
+      [[ "$CHECKPOINTS" == "yes" || "$CHECKPOINTS" == "no" ]] || { echo "--checkpoints takes yes or no" >&2; exit 1; }
+      shift 2 ;;
     --quiet|-q) QUIET=1; shift ;;
     -h|--help)
-      echo "Usage: install.sh [--plugins calculator,fresh-facts,dev-kit] [--hermes-home PATH] [--restart yes|no] [--lang ko|en] [--lock-skills yes|no] [--quiet]"
+      echo "Usage: install.sh [--plugins calculator,fresh-facts,dev-kit] [--hermes-home PATH] [--restart yes|no] [--lang ko|en] [--lock-skills yes|no] [--checkpoints yes|no] [--quiet]"
       exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -163,6 +169,15 @@ for p in "${SELECTED[@]}"; do
   [[ -z "$p" ]] && continue
   "$HERMES_BIN" plugins enable "$p" </dev/null || true
 done
+
+if [[ -n "$CHECKPOINTS" ]]; then
+  CP_VAL="false"; [[ "$CHECKPOINTS" == "yes" ]] && CP_VAL="true"
+  if "$HERMES_BIN" config set checkpoints.enabled "$CP_VAL" </dev/null >/dev/null 2>&1; then
+    echo "Set checkpoints.enabled = $CP_VAL"
+  else
+    echo "Warning: could not set checkpoints.enabled = $CP_VAL" >&2
+  fi
+fi
 
 if [[ -n "$LOCK_SKILLS" && " ${SELECTED[*]} " == *" dev-kit "* ]]; then
   VERB="lock"; [[ "$LOCK_SKILLS" == "no" ]] && VERB="unlock"

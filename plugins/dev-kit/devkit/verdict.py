@@ -34,7 +34,7 @@ from .gitio import (branch_tip, commits_in, default_base, find_repo, first_paren
                     rev)
 from .logs import log_files, read_logs
 from .en import CONFIDENCE_RE, VERDICT_RE, inside
-from .msg import tr
+from .msg import kind_label, tr
 from .tasktext import find_task_text, id_regex, lead_id, parse_task_text
 from .testdiff import analyze_tests
 from .util import (Fail, command_line, decode, locate, norm, read_file, safe_label, same_file, short, span, to_lines, when,
@@ -281,13 +281,13 @@ def cmd_facts(args) -> int:
     say(tr("    종류       +줄   -줄  상태  파일"))
     kinds: dict = {}
     for f in files[:60]:
-        say("    %-9s%7d%6d   %s    %s" % (tr(f["kind"]), f["added"], f["removed"], f["status"], f["path"]))
+        say("    %-9s%7d%6d   %s    %s" % (kind_label(f["kind"]), f["added"], f["removed"], f["status"], f["path"]))
     if len(files) > 60:
         say(tr("    ... 외 %d개") % (len(files) - 60))
     for f in files:
         k = kinds.setdefault(f["kind"], [0, 0, 0])
         k[0], k[1], k[2] = k[0] + 1, k[1] + f["added"], k[2] + f["removed"]
-    say(tr("- 합계: ") + (", ".join(tr("%s %d개 (+%d -%d)") % (tr(k), v[0], v[1], v[2]) for k, v in kinds.items()) or tr("바뀐 파일 없음")))
+    say(tr("- 합계: ") + (", ".join(tr("%s %d개 (+%d -%d)") % (kind_label(k), v[0], v[1], v[2]) for k, v in kinds.items()) or tr("바뀐 파일 없음")))
 
     say("")
     say(tr("[4] 지시서와 비교 (지시서 글에서 기계적으로 뽑았다)"))
@@ -302,7 +302,7 @@ def cmd_facts(args) -> int:
         in_repo = [s for s in sheet["files"] if os.path.basename(s) in names]
         outside = [s for s in sheet["files"] if s not in in_repo]
         hit = [s for s in in_repo if any(same_file(f["path"], s) for f in files)]
-        extra = ["%s (%s)" % (f["path"], f["kind"]) for f in files if not any(same_file(f["path"], s) for s in sheet["files"])]
+        extra = ["%s (%s)" % (f["path"], kind_label(f["kind"])) for f in files if not any(same_file(f["path"], s) for s in sheet["files"])]
         say(tr("- 지시서에 나온 저장소 파일 %d개 중 이 범위에서 바뀐 것: %d개 (지시서는 읽기만 할 파일도 적으므로, 안 바뀐 파일이 곧 잘못은 아니다)")
             % (len(in_repo), len(hit)))
         say(tr("    바뀜: ") + (", ".join(hit) or tr("없음")))

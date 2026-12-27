@@ -43,7 +43,7 @@ python "${HERMES_SKILL_DIR}/scripts/dev_kit.py" plan new <task ID or title>
 3. For every function, type or variable to change, call `code_impact` with `target=<name>`. It gives definitions, uses and public surface (replication, RPC, serialization, exports) as `file:line`.
 4. Open the file itself for every line you will use in the plan. After the conversation was summarized or compacted, do not use names, values or line numbers from memory; read them again.
 5. When you build on claims from a review or an older plan, check those lines in the original again too. If one is wrong, tell the user instead of quietly leaving it out.
-6. When a problem rests on how an engine or library function behaves, open that function in the installed source and write it in section 2 as `<absolute path>:line >> text`. If there is no source, or you could not check it, say so in section 8.
+6. When a problem rests on how an engine or library function behaves, open that function in the installed source and write it in section 2 as `<absolute path>:line >> text`. In a Unity project, use `unity_api_lookup` to check installed editor/package signatures and `unity_log_tail` for recent compile or test errors. If there is no source, or you could not check it, say so in section 8.
 
 ## Step 3. Fill in the form
 
@@ -67,6 +67,7 @@ Open the plan file and fill every `< >`. Do not change the section titles and nu
 - A step that goes on "when the search finds nothing" first runs the same search for one name that is surely there. Assets store names without the U/A/F prefix, so a search with the prefix always finds nothing.
 - Open the files that will change or go before you write the plan. The check lists the ones you did not open as a note.
 - To check removal steps with a build, arrange them in the order that `code_impact remove=[...]` gave, with the files in `[ ]` in one step (a step that only removes may have more than 5 files). In any other order, do not build in the removal steps; build once after everything is gone.
+- In a Unity project, include paired `.meta` files and GUID/`UnityEvent` checks via `symbol_refs`/`code_impact` in any step that deletes or moves files or folders. In a Godot project, check `.tscn`/`.tres`/`.uid` and `[autoload]` references in `project.godot`.
 - Separate bug fixes from structural changes into different steps. Mixed in one step, nobody can tell what changed the behavior.
 - If a step or section 6 sets a limit ("values do not change", "bug fix only"), read all steps again at the end to see that they keep it.
 - If a behavior may be intended, ask in section 8. Say also how the feel or the result would change.

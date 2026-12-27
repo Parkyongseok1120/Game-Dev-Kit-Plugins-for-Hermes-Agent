@@ -27,6 +27,9 @@ _ENGINE_FRAME_PREFIXES = (
     "UnrealEditor_Core", "UnrealEditor_CoreUObject", "UnrealEditor_Engine",
     "UnrealEditor_ApplicationCore", "UnrealEditor_Slate", "UnrealEditor_RenderCore",
     "UnrealEditor_RHI", "UnrealEditor_D3D12RHI", "UnrealEditor_Projects",
+    "UnrealGame_Core", "UnrealGame_CoreUObject", "UnrealGame_Engine",
+    "UE4Editor_Core", "UE4Editor_CoreUObject", "UE4Editor_Engine",
+    "libUnrealEditor", "libUnrealGame", "libsystem_", "libc.so", "libpthread", "dyld",
     "KERNEL32", "ntdll", "ucrtbase", "VCRUNTIME",
 )
 
@@ -156,14 +159,21 @@ def render_tests(rep: dict, max_tests: int = 12) -> str:
     return "\n".join(L)
 
 
+_UE_SCAN_SKIP = frozenset({
+    "saved", "intermediate", "binaries", "content", "deriveddatacache",
+    "node_modules", ".git", ".vs", ".idea", "__pycache__",
+})
+
+
 def find_ue_project_root(folder: str | Path) -> Path | None:
-    """Walk upward from folder to locate a directory containing a .uproject file."""
+    """Locate an Unreal project directory containing a .uproject file (upward 8 levels, then 1-2 subfolders down)."""
     try:
-        cur = Path(native_path(folder)).resolve()
+        start = Path(native_path(folder)).resolve()
     except (OSError, ValueError):
         return None
-    if cur.is_file():
-        cur = cur.parent
+    if start.is_file():
+        start = start.parent
+    cur = start
     for _ in range(8):
         try:
             if any(p.suffix.lower() == ".uproject" for p in cur.iterdir() if p.is_file()):
@@ -173,7 +183,23 @@ def find_ue_project_root(folder: str | Path) -> Path | None:
         if cur.parent == cur:
             break
         cur = cur.parent
-    return None
+    # Subfolder Unreal repo layout (e.g. <Repo>/Game/MyGame.uproject) — consistent with profiles/unreal.py
+    found: list[Path] = []
+    try:
+        for child in sorted(start.iterdir()):
+            if not child.is_dir() or child.name.startswith(".") or child.name.lower() in _UE_SCAN_SKIP:
+                continue
+            if any(p.suffix.lower() == ".uproject" for p in child.iterdir() if p.is_file()):
+                found.append(child)
+                continue
+            for grand in sorted(child.iterdir()):
+                if not grand.is_dir() or grand.name.startswith(".") or grand.name.lower() in _UE_SCAN_SKIP:
+                    continue
+                if any(p.suffix.lower() == ".uproject" for p in grand.iterdir() if p.is_file()):
+                    found.append(grand)
+    except OSError:
+        return None
+    return found[0] if len(found) == 1 else None
 
 
 def _read_tail_lines(path: Path, max_bytes: int = TAIL_BYTES) -> list[str]:

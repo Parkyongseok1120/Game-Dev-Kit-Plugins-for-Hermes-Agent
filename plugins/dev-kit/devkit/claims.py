@@ -488,7 +488,10 @@ def file_lists(text: str) -> list:
         if files is None and block != title and title and _ITEM.match(block) and _takes_away(title, _files(block)[:1]):
             m = FILE.search(block)
             rest = block[m.end():] if m else ""
-            if m and re.match(r"[`'\"*)\]]*\s*(?:[:(—–→]|-\s|$)", rest) and not _spared(rest) and not (_CHANGE.search(rest) and not _removes(rest)) and not (_REMOVE.search(rest) and re.search(_PART, rest, re.I)):
+            if m and (
+                re.match(r"[`'\"*)\]]*\s*(?:[:(—–→]|-\s|$)", rest)
+                or (re.match(r"[`'\"*)\]]*(?:은|는|이|가|을|를|도)\s", rest) and _removes(rest))
+            ) and not _spared(rest) and not (_CHANGE.search(rest) and not _removes(rest)) and not (_REMOVE.search(rest) and re.search(_PART, rest, re.I)):
                 out.append((_files(block[:m.end()]), True, True))
             continue
         if not files:
@@ -523,12 +526,31 @@ def to_change(text: str) -> list:
 
 
 def to_remove(repo: Path, text: str, by: dict) -> list:
-    """The files of this repository that a text announces to remove, from its lists of files."""
+    """The files of this repository that a text announces to remove, from its lists of files
+    and direct prose removal sentences (including Korean particles attached to file extensions)."""
     out = []
     for files, _, gone in file_lists(text):
         for given in files if gone else []:
             hits = answercheck._hits(repo, by, given)
             out += hits if len(hits) == 1 else []
+    raw_rows = _rows(text)
+    untouched = {f for block, _, section in raw_rows if _UNTOUCHED_SECTION.match(section) for f in _files(block)}
+    untouched_roots = _untouched_roots(text)
+    for block, title, section in raw_rows:
+        if _UNTOUCHED_SECTION.match(section):
+            continue
+        for s in ([block] if block == title else SENTENCE.split(block)):
+            if not s.strip() or _DEFERRED_LINE.search(s) or _STAYS.search(s):
+                continue
+            if not _removes(s) or re.search(_PART, s, re.I):
+                continue
+            for given in _files(s):
+                if given in untouched or any(given.lower().startswith(r + "/") for r in untouched_roots):
+                    continue
+                if not _goes(s, given):
+                    continue
+                hits = answercheck._hits(repo, by, given)
+                out += hits if len(hits) == 1 else []
     return list(dict.fromkeys(out))
 
 

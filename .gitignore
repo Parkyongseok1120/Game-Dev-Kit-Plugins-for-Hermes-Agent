@@ -19,3 +19,6 @@ desktop.ini
 
 # Written by the installer into installed plugins
 plugins/*/installed_lang
+
+# Local agent worktrees / scratch state
+.claude/

@@ -273,7 +273,31 @@ def on_pre_llm_call(session_id: str = "", user_message=None, platform: str = "",
             h._UE_CODE_SIGNAL.search(prompt) or (h._UE_WEAK_SIGNAL.search(prompt) and h._PROJECT_CODE_INTENT.search(prompt))
         ) else None
     if parent_session_id:
-        return None
+        # Subagents stay read-only (never spawn background indexing jobs), but still receive
+        # project binding and RAG tool guidance when working on an Unreal workspace/prompt.
+        if not prompt:
+            return None
+        try:
+            task_id = str(kwargs.get("task_id") or "")
+            ws_dir, ws_uproject = h._workspace_context(platform, task_id)
+            projects, signal = h.detect_projects(
+                raw_text, workspace_dir=ws_dir, workspace_uproject=ws_uproject,
+            )
+            if not projects and not signal:
+                return None
+            full = h.mode() == "full"
+            notes = []
+            for p in projects:
+                notes.append(f"[unreal-autoindex] {_search_hint(p)}." if full else h._note_lite(p))
+            if signal:
+                notes.append(_tool_guide() if full else h._t("guide.lite"))
+            symbol_note = _symbol_note(prompt) if full else None
+            if symbol_note:
+                notes.append(symbol_note)
+            return {"context": "\n".join(notes)} if notes else None
+        except Exception as exc:
+            logger.warning("[unreal-autoindex] subagent hook failed: %s", exc)
+            return None
     try:
         sid = str(session_id or "")
         task_id = str(kwargs.get("task_id") or "")

@@ -160,17 +160,25 @@ def load_guid_map(repo: Path, files: list[str]) -> dict[str, str]:
                 rows = list(pool.map(check_one, metas))
         else:
             rows = [check_one(m) for m in metas]
+        merged = dict(cached)
         for meta, entry, changed in rows:
             if entry is None:
+                merged.pop(meta, None)
+                dirty = True
                 continue
-            new_items[meta] = entry
+            merged[meta] = entry
             if changed:
                 dirty = True
             if entry[2]:
                 out[meta[:-5]] = entry[2]
+        # Prune only entries whose files were actually deleted from disk (never drop valid entries on subset calls)
+        stale_keys = [k for k in merged if k not in {m for m, e, _ in rows if e is not None} and not (repo / k).exists()]
+        for k in stale_keys:
+            merged.pop(k, None)
+            dirty = True
 
-        if dirty or len(new_items) != len(cached):
-            _atomic_write_json(cache_file, {"version": 1, "items": new_items})
+        if dirty:
+            _atomic_write_json(cache_file, {"version": 1, "items": merged})
         return out
 
 
@@ -210,6 +218,20 @@ def _scan_asset_file(p: Path, capture_events: bool) -> tuple[list[str], list[str
         methods: set[str] = set()
         with p.open("rb") as fh:
             first = fh.read(CHUNK_BYTES)
+            if first[:2] in (b"\xff\xfe", b"\xfe\xff"):
+                # UTF-16 text asset: decode to UTF-8 so GUID/UnityEvent regexes scan it instead of skipping as binary
+                rest = fh.read(MAX_ASSET_BYTES - len(first))
+                enc = "utf-16-le" if first[:2] == b"\xff\xfe" else "utf-16-be"
+                utf8 = (first[2:] + rest).decode(enc, errors="ignore").encode("utf-8", errors="ignore")
+                for g in _GUID_REF_BYTES.findall(utf8):
+                    guids.add(g.decode("ascii").lower())
+                if capture_events and b"m_MethodName:" in utf8:
+                    for m in _EVENT_METHOD_BYTES.findall(utf8):
+                        try:
+                            methods.add(m.decode("ascii"))
+                        except UnicodeDecodeError:
+                            pass
+                return sorted(guids), sorted(methods)
             if b"\x00" in first[:4096]:
                 return [], []  # binary Unity asset (not YAML text)
             chunk = first
@@ -272,7 +294,7 @@ def update_asset_index(repo: Path, listed: list[str], until: float) -> tuple[dic
                 cap_ev = os.path.splitext(rel)[1].lower() in UNITY_EVENT_EXTS
                 to_scan.append((rel, sig, cap_ev))
 
-        dirty = len(items) != len(cached)
+        dirty = False
         if to_scan:
             workers = min(4, max(1, (os.cpu_count() or 2) // 2))
 
@@ -300,8 +322,14 @@ def update_asset_index(repo: Path, listed: list[str], until: float) -> tuple[dic
                     items[rel] = entry
                     dirty = True
 
+        merged = dict(cached)
+        merged.update(items)
+        stale_keys = [k for k in merged if k not in items and not (repo / k).exists()]
+        for k in stale_keys:
+            merged.pop(k, None)
+            dirty = True
         if dirty:
-            _atomic_write_json(cache_file, {"version": 2, "items": items})
+            _atomic_write_json(cache_file, {"version": 2, "items": merged})
         return items, len(assets), unread
 
 

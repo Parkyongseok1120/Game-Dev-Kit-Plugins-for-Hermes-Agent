@@ -60,20 +60,61 @@ RETURN_RE = re.compile(r"(?<![\w.])return\b(?!\s+(?:false|False|FALSE)\b)")
 STRING_RE = re.compile(r'"((?:\\.|[^"\\])*)"')
 
 
+KIND_CODE = "code"
+KIND_TEST = "test"
+KIND_SCRIPT = "script"
+KIND_SETTINGS = "settings"
+KIND_DOC = "document"
+KIND_BINARY = "binary"
+KIND_OTHER = "other"
+KIND_BUILD = "build"
+CODE_TEST_KINDS = (KIND_CODE, KIND_TEST)
+
+
 def kind_of(path: str, binary: bool = False) -> str:
     if binary:
-        return "바이너리"
+        return KIND_BINARY
     stem, ext = os.path.splitext(os.path.basename(path))
     ext = ext.lower()
     if ext in SRC_EXT:
         if (re.search(r"(^|/)(tests?|specs?|__tests__|testing|unittests?)(/|$)", path, re.I)
                 or re.search(r"(Tests?|Specs?)$", stem) or re.search(r"^test_|[._-](tests?|specs?)$", stem, re.I)):
-            return "테스트"
-        return "코드"
-    for kind, exts in (("스크립트", SCRIPT_EXT), ("설정", CONFIG_EXT), ("문서", DOC_EXT)):
+            return KIND_TEST
+        return KIND_CODE
+    for kind, exts in ((KIND_SCRIPT, SCRIPT_EXT), (KIND_SETTINGS, CONFIG_EXT), (KIND_DOC, DOC_EXT)):
         if ext in exts:
             return kind
-    return "기타"
+    return KIND_OTHER
+
+
+_CS_DECL_MODS = frozenset({
+    "public", "private", "protected", "internal", "static", "readonly", "const", "volatile",
+    "virtual", "override", "abstract", "sealed", "new", "extern", "unsafe", "async", "ref",
+    "in", "out", "params", "return", "throw", "case", "is", "as", "using", "class", "struct",
+    "interface", "enum", "record", "namespace", "typeof", "sizeof", "nameof", "default", "var",
+})
+
+
+def cs_only_member_decl_name(code: str, name: str) -> bool:
+    """True when every occurrence of `name` on a C# line is solely a property/field/parameter
+    identifier declared after a different type (e.g. `public CraftJudgement Judgement { get; }`)."""
+    matches = list(re.finditer(r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])", code))
+    if not matches:
+        return False
+    for m in matches:
+        before = code[:m.start()].rstrip()
+        after = code[m.end():].lstrip()
+        prev_tok = re.search(r"([A-Za-z_]\w*(?:<[^<>]+>)?(?:\[\]|\?)?)$", before)
+        if not prev_tok:
+            return False
+        pt_base = re.split(r"[<\[\?]", prev_tok.group(1), maxsplit=1)[0]
+        if pt_base in _CS_DECL_MODS or pt_base == name:
+            return False
+        if before.endswith((".", ":", "<", "(", ",", "=", "=>", "new")):
+            return False
+        if after and after[0] not in ("{", ";", ",", ")", "=", ">"):
+            return False
+    return True
 
 
 class Lang:

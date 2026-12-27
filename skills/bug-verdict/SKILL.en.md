@@ -81,7 +81,7 @@ For every item, first ask **"if this were not true, where would it show?"** and 
 
 | Item | Where to look |
 |---|---|
-| A criterion that the build and tests pass | `facts[6]`. Without a log written in this range it is `unchecked`. The "latest log" may be another commit's result. If a new test is "not in this log", that test never ran. |
+| A criterion that the build and tests pass | `facts[6]`. Without a log written in this range (including Unity `-testResults` NUnit XML) it is `unchecked`. The "latest log" may be another commit's result. If a new test is "not in this log", that test never ran. |
 | A criterion that asks for tests | The list of new tests in `facts[5]` and the bodies of those tests. Read whether they really check the case the criterion names. A test with the right name that checks something else is `not met`. |
 | A criterion about behavior | The whole changed function. Follow which lines the input named by the criterion goes through. |
 | P1 is it the same work | `facts[4]`. If the sheet's files and identifiers hardly appear, read the diff and decide whether other work was done instead. |
@@ -90,7 +90,7 @@ For every item, first ask **"if this were not true, where would it show?"** and 
 | P4 test cases | Pair every case the task lists with the line of a new test that checks it. A case without a partner makes it `not met`. |
 | P5 fails before the change | `met` only with a record (log, command output) that the new tests failed on the code before the change. Otherwise `unchecked`. Do not run them yourself. |
 | P6 done differently | If you found something that differs from the task, see whether the commit message in `facts[2]` states it. If you found nothing, it is `met` and the evidence is `facts[4]`, which you compared with. |
-| P7 unrelated changes | "changed but not named in the sheet" in `facts[3]` and `facts[4]`. Read the diff of those files. Test files and declaration files are usually related. |
+| P7 unrelated changes | "changed but not named in the sheet" in `facts[3]` and `facts[4]`. Read the diff of those files. Test files, declaration files, and Unity paired `.meta` files are usually related; conversely, flag missing paired `.meta` files on Unity adds, moves, or deletes. |
 
 ### Bugs found (section 3 of the verdict)
 

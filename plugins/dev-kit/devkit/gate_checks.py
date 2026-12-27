@@ -49,7 +49,7 @@ def hygiene(repo, files: list[dict], cfg: dict, profile, default_rev: str = INDE
                     out.append(_finding("large_binary", "warn", f["path"], 0, "", t("gate.large_binary", size // 1024)))
             continue
         lang = Lang(f["path"])
-        code_file = f["kind"] in ("코드", "테스트")
+        code_file = f["kind"] in ("code", "test")
         run: list = []
         for no, text in sorted(f["add_lines"].items()):
             if CONFLICT_RE.match(text):
@@ -60,7 +60,7 @@ def hygiene(repo, files: list[dict], cfg: dict, profile, default_rev: str = INDE
             if not code_file:
                 continue
             code = lang.code(text)
-            if f["kind"] == "코드" and (DEBUG_RE.search(code) or (dbg and dbg.search(code))):
+            if f["kind"] == "code" and (DEBUG_RE.search(code) or (dbg and dbg.search(code))):
                 out.append(_finding("debug_output", "warn", f["path"], no, short(text, 90), t("gate.debug")))
             tm = TODO_RE.search(text)
             if tm:
@@ -215,7 +215,7 @@ def branch_finding(repo, base: str | None, start: str | None, branch: str, cfg: 
 
 def import_findings(repo, files: list[dict], profile) -> list[dict]:
     out = []
-    code = [f for f in files if not f["binary"] and f["status"] != "D" and f["kind"] in ("코드", "테스트") and f["add_lines"]]
+    code = [f for f in files if not f["binary"] and f["status"] != "D" and f["kind"] in ("code", "test") and f["add_lines"]]
     if not code:
         return out
     listed = tracked(repo) + [f["path"] for f in files if f["status"] == "A"]
@@ -262,18 +262,15 @@ def unity_meta_findings(repo, files: list[dict], old, new, profile, listed: list
     if proj_rel is None:
         return []
     assets_pfx = (proj_rel + "/Assets/") if proj_rel else "Assets/"
-    meta_pkg_dirs = {
-        "/".join(p.split("/")[:2]) + "/"
-        for p in listed
-        if p.lower().endswith(".meta") and ("/Packages/" in ("/" + p))
-    }
+    pkgs_pfx = (proj_rel + "/Packages/") if proj_rel else "Packages/"
+    has_pkg_metas = any(p.startswith(pkgs_pfx) and p.lower().endswith(".meta") for p in listed)
 
     def _in_meta_scope(path: str) -> bool:
         if unityrefs.is_unity_ignored(path):
             return False
         if path.startswith(assets_pfx):
             return True
-        return any(path.startswith(d) for d in meta_pkg_dirs)
+        return has_pkg_metas and path.startswith(pkgs_pfx)
 
     deleted_paths = {f["path"] for f in files if f["status"] == "D"} | {f["old_path"] for f in files if f["status"] == "R"}
     added_paths = {f["path"] for f in files if f["status"] in ("A", "R")}
@@ -281,8 +278,22 @@ def unity_meta_findings(repo, files: list[dict], old, new, profile, listed: list
     after = (listed_set - deleted_paths) | added_paths
     renamed_map = {f["old_path"]: f["path"] for f in files if f["status"] == "R"}
 
+    # Detect D+A same-basename moves when git rename similarity didn't classify as R
+    da_deleted_by_base: dict[str, list[str]] = {}
+    for f in files:
+        p = f["path"]
+        if f["status"] == "D" and not p.lower().endswith(".meta") and _in_meta_scope(p):
+            da_deleted_by_base.setdefault(os.path.basename(p).lower(), []).append(p)
+    da_added_by_base: dict[str, list[str]] = {}
+    for f in files:
+        p = f["path"]
+        if f["status"] == "A" and not p.lower().endswith(".meta") and _in_meta_scope(p):
+            da_added_by_base.setdefault(os.path.basename(p).lower(), []).append(p)
+    da_moved_added: set[str] = set()
+
     out: list[dict] = []
-    # 1. Orphan .meta when target file/folder was deleted, or newly added .meta with no matching target
+    # 1. Orphan .meta when target file/folder was deleted, newly added .meta with no target,
+    #    or newly added file/asset missing its paired .meta
     for f in files:
         p = f["path"]
         if not _in_meta_scope(p):
@@ -298,6 +309,22 @@ def unity_meta_findings(repo, files: list[dict], old, new, profile, listed: list
             if not has_target:
                 out.append(_finding("unity_meta", "warn", p, 0, "", t("gate.unity.meta_orphan", target),
                                     t("gate.unity.meta_orphan.fix"), "orphan:" + p))
+        elif f["status"] == "A" and not p.lower().endswith(".meta"):
+            base_low = os.path.basename(p).lower()
+            d_cands = da_deleted_by_base.get(base_low) or []
+            a_cands = da_added_by_base.get(base_low) or []
+            if len(d_cands) == 1 and len(a_cands) == 1 and d_cands[0] != p:
+                old_p = d_cands[0]
+                old_meta, new_meta = old_p + ".meta", p + ".meta"
+                da_moved_added.add(p)
+                if old_meta in listed_set and (old_meta in after or new_meta not in after):
+                    out.append(_finding("unity_meta", "warn", p, 0, "", t("gate.unity.meta_move", old_p, old_meta),
+                                        t("gate.unity.meta_move.fix"), "move:" + p))
+                    continue
+            meta = p + ".meta"
+            if meta not in after and not (Path(repo) / meta).is_file():
+                out.append(_finding("unity_meta", "warn", p, 0, "", t("gate.unity.meta_missing", p, meta),
+                                    t("gate.unity.meta_missing.fix"), "missing:" + p))
 
     # 2. Unpaired move (R) without moving its sibling .meta -> breaks GUID references
     for f in files:

@@ -21,7 +21,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import config, gate, profiles, uecrash
+from . import config, gate, profiles, uecrash, unitylog
 from .gitio import WORKTREE, empty_tree, find_repo, git, head, parallel, run_git, state_dir, tracked
 from .lang import kind_of
 from .logs import build_result, parse_test_log
@@ -29,7 +29,7 @@ from .msg import t, tr
 from .util import mask_file, Fail, decode, kill_tree, path_chunks, read_json, say, shell_group, short, span, when
 
 KEEP = 100                     # records kept per repository
-CODE_KINDS = ("코드", "테스트", "빌드")
+CODE_KINDS = ("code", "test", "build")
 
 
 # ------------------------------------------------------------------ which command
@@ -110,7 +110,7 @@ def detect(repo: Path, kind: str, cfg: dict, files: list | None = None) -> tuple
     if "go.mod" in top:
         return ("go test ./..." if kind == "test" else "go build ./..."), "go.mod"
     dotnet = [f for f in files if f.endswith((".sln", ".csproj", ".fsproj")) and f.count("/") <= 1]
-    if dotnet and not (prof is not None and prof.NAME == "unity"):
+    if dotnet and not (prof is not None and prof.NAME.lower() == "unity"):
         return ("dotnet test" if kind == "test" else "dotnet build"), dotnet[0]
     if "gradlew" in top or "gradlew.bat" in top or "build.gradle" in top or "build.gradle.kts" in top:
         wrapper = ("gradlew.bat" if os.name == "nt" else "./gradlew") if ("gradlew" in top or "gradlew.bat" in top) else "gradle"
@@ -235,10 +235,22 @@ def first_error(lines: list) -> int | None:
     return None
 
 
-def analyze(text: str, code: int) -> dict:
+def analyze(text: str, code: int, command: str = "", repo: Path | None = None) -> dict:
     lines = text.splitlines()
     i = first_error(lines)
     fmt, results, summary = parse_test_log(text)
+    if not fmt and command:
+        m_xml = unitylog._TEST_RESULTS_ARG.search(command)
+        if m_xml:
+            raw_xml = m_xml.group(1) or m_xml.group(2) or m_xml.group(3)
+            xp = Path(raw_xml)
+            if not xp.is_absolute() and repo is not None:
+                xp = Path(repo) / xp
+            if xp.is_file():
+                try:
+                    fmt, results, summary = parse_test_log(decode(xp.read_bytes()))
+                except OSError:
+                    pass
     failed = sorted(n for n, s in results.items() if s == "fail")
     passed = sum(1 for s in results.values() if s == "pass") if results else (summary[0] if summary else None)
     nfail = len(failed) if results else (summary[1] if summary else None)
@@ -249,6 +261,10 @@ def analyze(text: str, code: int) -> dict:
     ue = uecrash.test_report(lines) if not ok and "Log" in text else None
     if ue:
         out["ue_tests"] = ue
+    if not ok and command and re.search(r"(?i)\bunity(?:\.exe)?\b|-runTests|-testResults", command):
+        ut = unitylog.test_report(lines, command=command, repo=repo)
+        if ut:
+            out["unity_tests"] = ut
     if i is not None and not ok:
         lo, hi = max(0, i - 3), min(len(lines), i + 12)
         out["first_error"] = {"line": i + 1, "text": short(lines[i].strip(), 200),
@@ -347,7 +363,7 @@ def execute(repo: Path, kind: str, cfg: dict, extra: list, timeout: float | None
         text = decode(log_path.read_bytes())
     except OSError:
         text = ""
-    res = analyze(text, code)
+    res = analyze(text, code, command=command, repo=repo)
     if timed_out:
         res["ok"] = False
     after = work_state(repo)
@@ -381,6 +397,8 @@ def render(rec: dict) -> str:
         L.append(t("verify.failed", len(rec["failed"]), ", ".join(rec["failed"][:10]) + (" ..." if len(rec["failed"]) > 10 else "")))
     if rec.get("ue_tests"):
         L.append(uecrash.render_tests(rec["ue_tests"]))
+    if rec.get("unity_tests"):
+        L.append(unitylog.render_tests(rec["unity_tests"]))
     fe = rec.get("first_error")
     if fe:
         L.append(t("verify.first", fe["line"], rec["lines"]))

@@ -15,7 +15,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import claims, deltypes, fileuse, folder, godotrefs, impact, profiles, refs, repomap, unityrefs
-from .lang import Lang, code_mask
+from .lang import Lang, code_mask, cs_only_member_decl_name as _cs_only_member_decl_name
 from .msg import t
 from .util import Fail, strip_dot
 
@@ -213,6 +213,10 @@ def _by_name(repo: Path, data: dict, gone: set) -> list:
             for name in where:
                 if name not in seen and (name in modules) == listing and path not in where[name] and impact._word_in(code, name) \
                         and (name not in free or _calls(code, name, path, where[name])):
+                    # In C#, `public CraftJudgement Judgement { get; }` declares a property/field/param named `Judgement`
+                    # of a *different* type (`CraftJudgement`), not a reference to an unrelated `enum Judgement` type.
+                    if not listing and name not in free and _ext(path) == ".cs" and _cs_only_member_decl_name(code, name):
+                        continue
                     seen.add(name)
                     out.append((path, no, where[name], True))
     return out
@@ -527,6 +531,8 @@ def remove_impact(repo: Path, cfg: dict, given: list, until: float) -> dict:
             hits[name] = users
         for p in r["code"] + r["tests"] + r["defs"]:       # a "definition" out there is a forward declaration
             if p["path"] not in gone and (name not in twice or p["path"] in needing):      # another type of that name may be meant
+                if _ext(p["path"]) == ".cs" and _cs_only_member_decl_name(p.get("text") or "", name):
+                    continue
                 outside[p["path"]].setdefault(p["line"], p["text"])
     prof = profiles.active(cfg, list(data["files"]))
     pname = getattr(prof, "NAME", "")
@@ -548,15 +554,54 @@ def remove_impact(repo: Path, cfg: dict, given: list, until: float) -> dict:
                     hits[n] = sorted(set(hits.get(n, ())) | set(clean_u))
             skipped = max(skipped, got["unread"])
             checked = max(checked, got["of"])
-        # Also check UnityEvent m_MethodName callbacks for methods defined inside removed C# files
-        cs_methods = sorted({
-            _last(name) for f in files if f.lower().endswith(".cs")
-            for _, kind, name in data["defs"].get(f, ()) if kind != "type" and len(_last(name)) > 2
+        # Also check UnityEvent m_MethodName callbacks for methods defined inside removed C# files.
+        # Filter out universal Unity lifecycle / generic names, and require the asset to actually reference
+        # the removed script's GUID (when known) so unrelated prefabs with the same method name are not false-flagged.
+        _SKIP_UE_METHODS = frozenset({
+            "Awake", "Start", "Update", "FixedUpdate", "LateUpdate", "OnEnable", "OnDisable",
+            "OnDestroy", "OnValidate", "OnApplicationQuit", "OnApplicationPause", "OnGUI",
+            "Reset", "Init", "Initialize", "Setup", "Open", "Close", "Show", "Hide",
+            "Dispose", "Clear", "Refresh", "Run", "Play", "Stop", "Pause", "Resume", "Tick",
         })
-        if cs_methods:
-            mgot = unityrefs.method_users(repo, all_files, cs_methods, until)
+        _CS_PUB_METHOD = re.compile(
+            r"^\s*(?:public|internal|protected|private)\s+(?:(?:virtual|override|async|new|sealed)\s+)*"
+            r"(?:void|bool|int|float|double|string|IEnumerator|[A-Z][A-Za-z0-9_<>\[\]?]*)\s+([A-Za-z_]\w*)\s*\(",
+            re.M,
+        )
+        method_to_guids: dict[str, set[str]] = defaultdict(set)
+        for f in files:
+            if not f.lower().endswith(".cs"):
+                continue
+            fg = gmap.get(f, "")
+            found_mns = set()
+            for _, kind, name in data["defs"].get(f, ()):
+                if kind != "type":
+                    found_mns.add(_last(name))
+            cs_lines = impact._read(repo, f)
+            if cs_lines:
+                cs_mask = "\n".join(code_mask(cs_lines, Lang(f)))
+                for m in _CS_PUB_METHOD.finditer(cs_mask):
+                    found_mns.add(m.group(1))
+            for mn in found_mns:
+                if len(mn) > 2 and mn not in _SKIP_UE_METHODS:
+                    if fg:
+                        method_to_guids[mn].add(fg)
+                    else:
+                        method_to_guids.setdefault(mn, set())
+        if method_to_guids:
+            mgot = unityrefs.method_users(repo, all_files, sorted(method_to_guids), until)
+            u_items, _, _ = unityrefs.update_asset_index(repo, all_files, until)
             for mn, users in mgot["users"].items():
-                clean_u = [p for p in users if p not in gone]
+                req_guids = method_to_guids[mn]
+                clean_u = []
+                for p in users:
+                    if p in gone:
+                        continue
+                    if req_guids:
+                        asset_guids = set((u_items.get(p) or (0, 0, (), ()))[2])
+                        if not (asset_guids & req_guids):
+                            continue
+                    clean_u.append(p)
                 if clean_u:
                     key = f"UnityEvent:{mn}"
                     hits[key] = sorted(set(hits.get(key, ())) | set(clean_u))

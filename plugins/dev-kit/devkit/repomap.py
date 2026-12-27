@@ -21,11 +21,11 @@ from pathlib import Path
 
 from . import config, deps, folder, gate, profiles
 from .gitio import git, head, run_git, state_dir
-from .lang import SKIP_DIRS, Lang, code_mask, definitions, kind_of
-from .msg import names, t
+from .lang import SKIP_DIRS, Lang, code_mask, cs_only_member_decl_name, definitions, kind_of
+from .msg import kind_label, names, t
 from .util import Fail, decode, read_json, say, short, strip_dot
 
-VERSION = 4
+VERSION = 5
 MAX_BYTES = 1024 * 1024
 STRIP_SEGMENTS = {"public", "private", "classes", "internal", "src", "source", "include", "inc", "lib"}
 LANG_NAMES = {
@@ -406,7 +406,7 @@ def build(repo: Path, cfg: dict, rev: str) -> dict:
                         continue
                     for tok in ident_re.findall(ln):
                         tgt = unique_cs.get(tok)
-                        if tgt and tgt not in seen_t:
+                        if tgt and tgt not in seen_t and not cs_only_member_decl_name(ln, tok):
                             cur.append([tgt, no])
                             seen_t.add(tgt)
                             added_cs += 1
@@ -420,7 +420,7 @@ def build(repo: Path, cfg: dict, rev: str) -> dict:
     # entry points
     entries = []
     for p, lines in text.items():
-        if files[p]["skipped"] or files[p]["kind"] == "테스트":
+        if files[p]["skipped"] or files[p]["kind"] == "test":
             continue
         ext = os.path.splitext(p)[1].lower()
         pat = MAIN_RE.get("c" if ext in (".c", ".cc", ".cpp", ".cxx") else ext)
@@ -464,7 +464,7 @@ def build(repo: Path, cfg: dict, rev: str) -> dict:
         m = module_info[f["module"]]
         m["files"] += 1
         m["lines"] += f["lines"] or 0
-        m["tests" if f["kind"] == "테스트" else "code"] += 1
+        m["tests" if f["kind"] == "test" else "code"] += 1
     module_edges: Counter = Counter()
     for a, outs in edges.items():
         for b, _ in outs:
@@ -482,7 +482,7 @@ def build(repo: Path, cfg: dict, rev: str) -> dict:
         for b, _ in outs:
             incoming[b] += 1
 
-    tests = [p for p, f in files.items() if f["kind"] == "테스트" and f["lang"] and not f["skipped"]]
+    tests = [p for p, f in files.items() if f["kind"] == "test" and f["lang"] and not f["skipped"]]
     patterns: Counter = Counter()
     for p in tests:
         name = next((label for rx, label in TEST_NAMES if re.search(rx, p)), None)
@@ -562,7 +562,7 @@ def overview(data: dict, repo: Path, cfg: dict) -> str:
             langs[f["lang"]][0] += 1
             langs[f["lang"]][1] += f["lines"] or 0
     skipped = sum(1 for f in files.values() if f["skipped"] and f["lang"])
-    L.append(t("map.files", _n(len(files)), ", ".join("%s %s" % (t("kind." + k), _n(v)) for k, v in kinds.most_common())))
+    L.append(t("map.files", _n(len(files)), ", ".join("%s %s" % (kind_label(k, plural=True), _n(v)) for k, v in kinds.most_common())))
     L.append(t("map.langs", ", ".join(t("map.lang1", k, _n(v[0]), _n(v[1])) for k, v in
                                       sorted(langs.items(), key=lambda kv: -kv[1][1])[:8])))
     if skipped:
@@ -663,7 +663,7 @@ def related_tests(data: dict, members: set) -> list:
     stems = {os.path.splitext(os.path.basename(p))[0].lower().lstrip("_") for p in members}
     stems = {re.sub(r"^[auf](?=[A-Z])", "", s) for s in stems} | stems
     for p, f in data["files"].items():
-        if f["kind"] != "테스트" or not f["lang"]:
+        if f["kind"] != "test" or not f["lang"]:
             continue
         why = None
         if any(dep in members for dep, _ in data["edges"].get(p, ())):
@@ -677,7 +677,7 @@ def related_tests(data: dict, members: set) -> list:
             out.append((p, why))
     found = {p for p, _ in out}
     for p, f in data["files"].items():                    # one more step: tests that include a test helper found above
-        if f["kind"] == "테스트" and p not in found and any(dep in found for dep, _ in data["edges"].get(p, ())):
+        if f["kind"] == "test" and p not in found and any(dep in found for dep, _ in data["edges"].get(p, ())):
             out.append((p, t("map.why.helper")))
     return sorted(out)
 
@@ -694,7 +694,7 @@ def focus(data: dict, repo: Path, target: str) -> str:
     L = _header(data, repo)
     if kind == "file":
         f = files[key]
-        L.append(t("map.focus.file", key, f["lang"] or f["kind"], _n(f["lines"]), f["module"]))
+        L.append(t("map.focus.file", key, f["lang"] or kind_label(f["kind"]), _n(f["lines"]), f["module"]))
     else:
         lines = sum((files[p]["lines"] or 0) for p in members)
         L.append(t("map.focus.group", key, len(members), _n(lines)))
@@ -724,7 +724,7 @@ def focus(data: dict, repo: Path, target: str) -> str:
     changed = sum(hist["changes"].get(p, 0) for p in members)
     L.append(t("map.focus.changes", hist["commits"], changed))
     tests = related_tests(data, members)
-    inside = sorted(p for p in members if files[p]["kind"] == "테스트")
+    inside = sorted(p for p in members if files[p]["kind"] == "test")
     L.append(t("map.focus.tests", len(tests), len(inside)))
     L += ["    %s (%s)" % tuple(kv) for kv in tests[:20]]
     L += ["    %s" % p for p in inside[:20] if p not in dict(tests)]
@@ -862,7 +862,7 @@ def gate_check(repo, cfg, *, files=None, target=None, top=None, **_):
     out = []
     seen = set()
     for f in files:
-        if f["status"] == "D" or f["kind"] not in ("코드", "테스트", "설정", "빌드"):
+        if f["status"] == "D" or f["kind"] not in ("code", "test", "settings", "build"):
             continue
         for other, n, c in partners(hist, f["path"]):
             if other in changed or other in seen or frozenset((f["path"], other)) in weak:

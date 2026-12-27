@@ -527,14 +527,88 @@ def _extract_fmt_string(arg: str) -> str | None:
     return "".join(parts) if parts else None
 
 
-def _check_ue_log_printf(p: Path, no_comments: str, masked: str) -> str | None:
-    """Warn on GetName().ToString() (C2039) and un-dereferenced FString passed to %s in UE_LOG / FString::Printf."""
+_UE_GENERATED_INC = re.compile(r'^\s*#\s*include\s+"[^"\n]+\.generated\.h"')
+_UE_ANY_INC = re.compile(r'^\s*#\s*include\s+[<"][^"\n>]+[>"]')
+_UE_REFLECT_MACRO = re.compile(r"^[ \t]*(UCLASS|USTRUCT)\s*\(", re.M)
+_UE_GEN_BODY = re.compile(r"\bGENERATED_(?:UCLASS_|USTRUCT_|IINTERFACE_)?BODY\s*\(")
+
+
+def _check_ue_header_rules(p: Path, no_comments: str, masked: str) -> list[str]:
+    """Low-false-positive Unreal UHT header checks: *.generated.h last include, missing GENERATED_BODY()."""
+    warns: list[str] = []
+    # 1. *.generated.h must be the last #include in a UHT header
+    if ".generated.h" in no_comments:
+        gen_line = 0
+        if0_depth = 0
+        for idx, ln in enumerate(no_comments.splitlines(), 1):
+            s = ln.strip()
+            if re.match(r"^#\s*if\s+0\b", s):
+                if0_depth += 1
+                continue
+            if if0_depth:
+                if re.match(r"^#\s*if", s):
+                    if0_depth += 1
+                elif re.match(r"^#\s*endif\b", s):
+                    if0_depth -= 1
+                continue
+            if _UE_GENERATED_INC.match(ln):
+                gen_line = idx
+            elif gen_line and _UE_ANY_INC.match(ln):
+                warns.append(f"{p.name}:{idx}: #include after *.generated.h (line {gen_line}) fails UHT; move *.generated.h to the last #include")
+                break
+
+    # 2. UCLASS(...) / USTRUCT(...) definition body must contain GENERATED_BODY()
+    if "UCLASS" in masked or "USTRUCT" in masked:
+        n = len(masked)
+        for m in _UE_REFLECT_MACRO.finditer(masked):
+            macro = m.group(1)
+            depth, i = 1, m.end()
+            while i < n and depth:
+                ch = masked[i]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                i += 1
+            # Find opening '{' before ';' (skip forward declarations)
+            j = i
+            brace = -1
+            while j < n:
+                ch = masked[j]
+                if ch == ";":
+                    break
+                if ch == "{":
+                    brace = j
+                    break
+                j += 1
+            if brace < 0:
+                continue
+            # Scan balanced class/struct body
+            bdepth, k = 1, brace + 1
+            while k < n and bdepth:
+                if masked[k] == "{":
+                    bdepth += 1
+                elif masked[k] == "}":
+                    bdepth -= 1
+                k += 1
+            body = masked[brace:k]
+            if not _UE_GEN_BODY.search(body):
+                line_no = masked.count("\n", 0, m.start()) + 1
+                warns.append(f"{p.name}:{line_no}: {macro} body is missing GENERATED_BODY()")
+                if len(warns) >= 3:
+                    break
+    return warns
+
+
+def _check_ue_log_printf(p: Path, no_comments: str, masked: str) -> list[str]:
+    """Warn on GetName().ToString() (C2039), UE_LOG missing TEXT(), and un-dereferenced FString/FName passed to %s."""
+    warns: list[str] = []
     m_gn = _GETNAME_TOSTRING.search(masked)
     if m_gn:
         line_no = masked.count("\n", 0, m_gn.start()) + 1
-        return f"{p.name}:{line_no}: GetName() already returns FString; remove '.ToString()' (C2039)"
+        warns.append(f"{p.name}:{line_no}: GetName() already returns FString; remove '.ToString()' (C2039)")
     if "UE_LOG" not in no_comments and "FString::Printf" not in no_comments:
-        return None
+        return warns
     for m in _UE_FMT_CALL.finditer(no_comments):
         parsed = _split_call_args(no_comments, m.end() - 1)
         if not parsed:
@@ -542,9 +616,17 @@ def _check_ue_log_printf(p: Path, no_comments: str, masked: str) -> str | None:
         args, _ = parsed
         is_log = m.group(1) == "UE_LOG"
         fmt_idx = 2 if is_log else 0
+        if len(args) <= fmt_idx:
+            continue
+        fmt_arg = args[fmt_idx].strip()
+        if is_log and fmt_arg.startswith('"'):
+            line_no = no_comments.count("\n", 0, m.start()) + 1
+            warns.append(f"{p.name}:{line_no}: UE_LOG format literal must be wrapped in TEXT(...)")
+            if len(warns) >= 3:
+                return warns
         if len(args) <= fmt_idx + 1:
             continue
-        fmt = _extract_fmt_string(args[fmt_idx])
+        fmt = _extract_fmt_string(fmt_arg)
         if not fmt or "%s" not in fmt or re.search(r"%[-+ #0-9.]*\*", fmt):
             continue
         specs = [sm.group(1) for sm in re.finditer(r"%(?:%|[-+ #0-9.]*[hlLzjt]*([a-zA-Z]))", fmt) if sm.group(1)]
@@ -555,19 +637,30 @@ def _check_ue_log_printf(p: Path, no_comments: str, masked: str) -> str | None:
             if not a or a.startswith(("*", 'TEXT(', '"', 'L"', 'u"')) or "?" in a or "GetData(" in a or ".c_str(" in a:
                 continue
             bad_expr = bool(_FSTRING_EXPR.search(a))
+            is_fname = False
             if not bad_expr and re.fullmatch(r"[A-Za-z_]\w*", a):
                 bad_expr = bool(
                     re.search(r"(?<![\w*&])FString(?:\s+const)?\s+" + re.escape(a) + r"\b", masked)
                     and not re.search(r"\b(?:TCHAR|char|ANSICHAR|WIDECHAR)\s*\*\s*" + re.escape(a) + r"\b", masked)
                 )
-            if bad_expr:
+                if not bad_expr:
+                    is_fname = bool(
+                        re.search(r"(?<![\w*&])FName(?:\s+const)?\s+" + re.escape(a) + r"\b", masked)
+                        and not re.search(r"\b(?:TCHAR|char|ANSICHAR|WIDECHAR)\s*\*\s*" + re.escape(a) + r"\b", masked)
+                    )
+            if bad_expr or is_fname:
                 line_no = no_comments.count("\n", 0, m.start()) + 1
-                return f"{p.name}:{line_no}: %s expects TCHAR* — dereference FString with '*' (e.g. *{a})"
-    return None
+                if is_fname:
+                    warns.append(f"{p.name}:{line_no}: %s expects TCHAR* — convert FName with '*{a}.ToString()'")
+                else:
+                    warns.append(f"{p.name}:{line_no}: %s expects TCHAR* — dereference FString with '*' (e.g. *{a})")
+                if len(warns) >= 3:
+                    return warns
+    return warns
 
 
 def _check_cpp_pitfalls(p: Path) -> str | None:
-    """Low-false-positive C++/Unreal checks after bracket balance passes."""
+    """Low-false-positive C++/Unreal checks after bracket balance passes (collects up to 3 warnings)."""
     if p.suffix.lower() not in _CPP_EXTS:
         return None
     try:
@@ -575,12 +668,16 @@ def _check_cpp_pitfalls(p: Path) -> str | None:
     except OSError:
         return None
     masked = _scan_cpp_clean(src, mask_strings=True, mask_preproc=True)
-    if p.suffix.lower() in _CPP_HEADER_EXTS:
-        warn = _check_header_non_inline(p, masked)
-        if warn:
-            return warn
     no_comments = _scan_cpp_clean(src, mask_strings=False, mask_preproc=False)
-    return _check_ue_log_printf(p, no_comments, masked)
+    warns: list[str] = []
+    if p.suffix.lower() in _CPP_HEADER_EXTS:
+        w = _check_header_non_inline(p, masked)
+        if w:
+            warns.append(w)
+        warns.extend(_check_ue_header_rules(p, no_comments, masked))
+    if len(warns) < 3:
+        warns.extend(_check_ue_log_printf(p, no_comments, masked))
+    return "; ".join(warns[:3]) if warns else None
 
 
 def _find_unity_project_for_file(p: Path) -> Path | None:
@@ -634,8 +731,15 @@ _CS_SER_PROP = re.compile(
 _CS_UNITY_EDITOR_USING = re.compile(r"^\s*(?:global\s+)?using\s+(?:static\s+)?UnityEditor(?:\s*[.;])")
 _CS_FINDOBJ = re.compile(r"\bFindObjects?OfType\s*(?:<|\()")
 _CS_RB_DECL = re.compile(r"\bRigidbody(?:2D)?\s+([A-Za-z_]\w*)\b")
+_CS_GETCOMP_RB_VEL = re.compile(r"\bGetComponent\s*<\s*Rigidbody(?:2D)?\s*>\s*\(\s*\)\s*\.velocity\b")
 _CS_CM2_USING = re.compile(r"^\s*using\s+Cinemachine\s*;")
 _CS_CM2_TYPE = re.compile(r"\bCinemachineVirtualCamera\b")
+_CS_USING_SYS = re.compile(r"(?m)^\s*using\s+System\s*;")
+_CS_USING_UE = re.compile(r"(?m)^\s*using\s+UnityEngine\s*;")
+_CS_OBJ_ALIAS = re.compile(r"(?m)^\s*(?:global\s+)?using\s+Object\s*=")
+_CS_BARE_UE_OBJECT = re.compile(
+    r"(?<![.\w])Object\.(?:Destroy(?:Immediate)?|Instantiate|Find(?:First|Any)?Objects?(?:ByType|OfType)?|DontDestroyOnLoad)\s*(?:<|\()"
+)
 
 
 def _mask_cs(src: str) -> str:
@@ -684,7 +788,7 @@ def _mask_cs(src: str) -> str:
 
 
 def _check_unity_cs(p: Path) -> str | None:
-    """Low-false-positive Unity C# & Unity 6 checks after bracket balance passes."""
+    """Low-false-positive Unity C# & Unity 6 checks after bracket balance passes (collects up to 3 warnings)."""
     unity_root = _find_unity_project_for_file(p)
     if unity_root is None:
         return None
@@ -694,6 +798,7 @@ def _check_unity_cs(p: Path) -> str | None:
         return None
     masked = _mask_cs(src)
     lines = masked.split("\n")
+    warns: list[str] = []
 
     # 1. Runtime script using UnityEditor outside `#if UNITY_EDITOR`
     if not _is_unity_editor_script(p, unity_root):
@@ -715,21 +820,28 @@ def _check_unity_cs(p: Path) -> str | None:
                     ed_stack.pop()
                 continue
             if _CS_UNITY_EDITOR_USING.match(ln) and not any(ed_stack):
-                return f"{p.name}:{idx}: 'using UnityEditor' outside '#if UNITY_EDITOR' in runtime script (breaks player builds)"
+                warns.append(f"{p.name}:{idx}: 'using UnityEditor' outside '#if UNITY_EDITOR' in runtime script (breaks player builds)")
+                break
 
     # 2. [SerializeField] placed on an auto-property instead of [field: SerializeField]
     m_sp = _CS_SER_PROP.search(masked)
     if m_sp:
         line_no = masked.count("\n", 0, m_sp.start()) + 1
-        return f"{p.name}:{line_no}: [SerializeField] on auto-property '{m_sp.group(1)}' is ignored; use [field: SerializeField]"
+        warns.append(f"{p.name}:{line_no}: [SerializeField] on auto-property '{m_sp.group(1)}' is ignored; use [field: SerializeField]")
 
-    # 3. Top-level MonoBehaviour / ScriptableObject class name must match filename; no `new MonoBehaviour()`
+    # 3. CS0104 ambiguity: `using System;` + `using UnityEngine;` + bare `Object.Destroy...` without `using Object = UnityEngine.Object;`
+    if _CS_USING_SYS.search(masked) and _CS_USING_UE.search(masked) and not _CS_OBJ_ALIAS.search(masked):
+        m_obj = _CS_BARE_UE_OBJECT.search(masked)
+        if m_obj:
+            line_no = masked.count("\n", 0, m_obj.start()) + 1
+            warns.append(f"{p.name}:{line_no}: ambiguous 'Object' between System.Object and UnityEngine.Object (CS0104); add 'using Object = UnityEngine.Object;' or qualify 'UnityEngine.Object'")
+
+    # 4. Top-level MonoBehaviour / ScriptableObject class name must match filename; multiple MonoBehaviours; no `new MonoBehaviour()`
     stem = p.stem
     unity_classes: list[tuple[str, str, int]] = []
     brace_depth = 0
     in_ns_depth = 0
     for idx, ln in enumerate(lines, 1):
-        # Track namespace opening before class check
         if re.match(r"^\s*namespace\s+[\w.]+\s*(?:\{|$)", ln) and ";" not in ln:
             in_ns_depth = max(in_ns_depth, 1)
         if brace_depth <= in_ns_depth and not _CS_SKIP_CLASS.search(ln):
@@ -744,35 +856,47 @@ def _check_unity_cs(p: Path) -> str | None:
         all_declared = set(re.findall(r"\b(?:class|struct|interface|enum|record)\s+([A-Za-z_]\w*)", masked))
         if stem not in all_declared and not re.search(r"\bpartial\s+class\s+" + re.escape(stem) + r"\b", masked):
             cname, base, ln = unity_classes[0]
-            return f"{p.name}:{ln}: {base} '{cname}' does not match file name '{p.name}' (Unity cannot attach mismatched script names)"
+            warns.append(f"{p.name}:{ln}: {base} '{cname}' does not match file name '{p.name}' (Unity cannot attach mismatched script names)")
+        else:
+            extra_mbs = [(c, ln) for c, b, ln in unity_classes if b == "MonoBehaviour" and c != stem]
+            if extra_mbs:
+                cname, ln = extra_mbs[0]
+                warns.append(f"{p.name}:{ln}: extra MonoBehaviour '{cname}' in '{p.name}' cannot be attached by Unity (move to '{cname}.cs')")
         for cname, base, _ in unity_classes:
             m_new = re.search(r"\bnew\s+" + re.escape(cname) + r"\s*\(", masked)
             if m_new:
                 line_no = masked.count("\n", 0, m_new.start()) + 1
                 fix = f"AddComponent<{cname}>()" if base == "MonoBehaviour" else f"ScriptableObject.CreateInstance<{cname}>()"
-                return f"{p.name}:{line_no}: avoid 'new {cname}()' for {base}; use {fix}"
+                warns.append(f"{p.name}:{line_no}: avoid 'new {cname}()' for {base}; use {fix}")
+                break
 
-    # 4. Unity 6 (6000.x) deprecated API checks (strictly gated on ProjectVersion.txt >= 6000)
+    # 5. Unity 6 (6000.x) deprecated API checks (strictly gated on ProjectVersion.txt >= 6000)
     from .profiles import unity as unity_prof
-    if unity_prof.is_unity6(unity_root):
+    if len(warns) < 3 and unity_prof.is_unity6(unity_root):
         m_fo = _CS_FINDOBJ.search(masked)
         if m_fo:
             line_no = masked.count("\n", 0, m_fo.start()) + 1
-            return f"{p.name}:{line_no}: {m_fo.group(0).rstrip('<(')} is deprecated in Unity 6; use FindFirstObjectByType / FindAnyObjectByType / FindObjectsByType"
-        rb_vars = {v for v in _CS_RB_DECL.findall(masked) if v not in ("if", "for", "while", "return", "new")}
-        for v in sorted(rb_vars):
-            m_vel = re.search(r"\b" + re.escape(v) + r"\.velocity\b", masked)
-            if m_vel:
-                line_no = masked.count("\n", 0, m_vel.start()) + 1
-                return f"{p.name}:{line_no}: Rigidbody.velocity is deprecated in Unity 6; use '{v}.linearVelocity'"
+            warns.append(f"{p.name}:{line_no}: {m_fo.group(0).rstrip('<(')} is deprecated in Unity 6; use FindFirstObjectByType / FindAnyObjectByType / FindObjectsByType")
+        m_gc_vel = _CS_GETCOMP_RB_VEL.search(masked)
+        if m_gc_vel:
+            line_no = masked.count("\n", 0, m_gc_vel.start()) + 1
+            warns.append(f"{p.name}:{line_no}: Rigidbody.velocity is deprecated in Unity 6; use '.linearVelocity'")
+        else:
+            rb_vars = {v for v in _CS_RB_DECL.findall(masked) if v not in ("if", "for", "while", "return", "new")}
+            for v in sorted(rb_vars):
+                m_vel = re.search(r"\b" + re.escape(v) + r"\.velocity\b", masked)
+                if m_vel:
+                    line_no = masked.count("\n", 0, m_vel.start()) + 1
+                    warns.append(f"{p.name}:{line_no}: Rigidbody.velocity is deprecated in Unity 6; use '{v}.linearVelocity'")
+                    break
         pkgs = unity_prof.manifest_packages(unity_root)
         cm_ver = pkgs.get("com.unity.cinemachine", "")
         if cm_ver.startswith("3."):
             m_cm = _CS_CM2_USING.search(masked) or _CS_CM2_TYPE.search(masked)
             if m_cm:
                 line_no = masked.count("\n", 0, m_cm.start()) + 1
-                return f"{p.name}:{line_no}: Cinemachine 3 uses 'using Unity.Cinemachine;' and 'CinemachineCamera' (not Cinemachine 2 API)"
-    return None
+                warns.append(f"{p.name}:{line_no}: Cinemachine 3 uses 'using Unity.Cinemachine;' and 'CinemachineCamera' (not Cinemachine 2 API)")
+    return "; ".join(warns[:3]) if warns else None
 
 
 def _check_gdscript(p: Path) -> str | None:

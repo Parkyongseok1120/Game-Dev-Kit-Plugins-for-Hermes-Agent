@@ -45,6 +45,13 @@ _UNITY_LICENSE_RE = re.compile(
     r"\[Licensing::Module\]\s*Error:\s*Access token is unavailable",
     re.I,
 )
+_UE_UBT_LOCK_RE = re.compile(
+    r"A conflicting instance of UnrealBuildTool is already running|"
+    r"Unable to build while Live Coding is active|"
+    r"Live Coding is enabled.*cannot build|"
+    r"Waiting for .*UnrealBuildTool.*mutex",
+    re.I,
+)
 
 # Compiler / linker / UBT / UHT / C# root error patterns
 _COMPILER_ERR_RE = re.compile(
@@ -404,13 +411,21 @@ def process_output(
     if streak >= 2 and err_line:
         notes.append(t("trim.loop", streak, short(err_line.strip(), 140)))
     if returncode and _API_HALLUCINATION.search(cleaned):
-        notes.append(t("trim.api_hint"))
+        is_cs_err = bool(re.search(r"\berror\s+CS(?:0117|0103|1061|0246|0234|1501|1503|0115|0535)\b", cleaned, re.I))
+        is_unity_ctx = bool(re.search(r"(?i)\bunity(?:\.exe)?\b|Assets[/\\]|Library[/\\]PackageCache", (command or "") + "\n" + cleaned[:2000]))
+        if not is_unity_ctx and repo is not None:
+            from .profiles import unity as unity_prof
+            is_unity_ctx = unity_prof.find_project_dir(repo) is not None
+        notes.append(t("trim.unity.api_hint") if (is_cs_err and is_unity_ctx) else t("trim.api_hint"))
     unity_ctx = bool(returncode) or bool(re.search(r"(?i)\bunity(?:\.exe)?\b|\.log\b|-batchmode|-runTests", command or ""))
     not_search = not any(_SEARCH.search(p) for p in _programs(command or ""))
     if unity_ctx and not_search and _UNITY_LOCK_RE.search(cleaned):
         notes.append(t("trim.unity.lock"))
     if unity_ctx and not_search and _UNITY_LICENSE_RE.search(cleaned):
         notes.append(t("trim.unity.license"))
+    ue_ctx = bool(returncode) or bool(re.search(r"(?i)build\.(?:bat|sh)|unrealbuildtool|runuat|\.log\b", command or ""))
+    if ue_ctx and not_search and _UE_UBT_LOCK_RE.search(cleaned):
+        notes.append(t("trim.ue.lock"))
     if _ENGINE_SOURCE_RE.search(command or "") and any(_FIND_OR_SEARCH.search(p) for p in _programs(command or "")):
         notes.append(t("trim.engine_grep_hint"))
 

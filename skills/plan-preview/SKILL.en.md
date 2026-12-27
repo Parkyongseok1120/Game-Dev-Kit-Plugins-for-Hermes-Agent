@@ -1,7 +1,7 @@
 ---
 name: plan-preview
 description: "Write a content-named plan under Plan/ and preview it."
-version: 0.5.0
+version: 0.5.2
 author: Park Yong-seok, Hermes Agent
 license: MIT
 platforms: [linux, macos, windows]
@@ -49,7 +49,7 @@ Write the plan file with `write_file`. Do not use the fixed names `plan.md` or `
 Where:
 
 - If the user gave a path, use it.
-- Finding the project root: start at the current working directory and go up; the nearest folder with a project marker (such as `.git`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `*.sln`, `*.uproject`) is the root.
+- Finding the project root: start at the current working directory and go up; the nearest folder with a project marker (such as `.git`, `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `*.sln`, `*.uproject`, `ProjectSettings/ProjectVersion.txt`, `project.godot`) is the root.
 - Plan folder: if the root already has one (also under a similar name such as `Plan/` or `plans/`), use it. Otherwise make `Plan/`. Never make two plan folders in one project.
 - If you find no project root, write into the `Plan/` folder of the Hermes outbox: `$LOCALAPPDATA/hermes/outbox/Plan/` on Windows, elsewhere `$HERMES_HOME/outbox/Plan/` (`~/.hermes/outbox/Plan/` when `$HERMES_HOME` is not set).
 - Inside a git repository, do not commit the plan file unless the user asks.

@@ -48,7 +48,7 @@ def cites(text: str) -> list:
         before = re.search(r"`+$", text[max(0, m.start() - 4):m.start()])
         fence = own.group(0) if own else before.group(0) if before and "`" not in text[m.end("line"):start] else ""
         skip = len(fence) if own else 0
-        close = re.search(r"(?<!`)" + fence + r"(?!`)", quote[skip:]) if fence else None
+        close = re.search(r"(?<!\x60)" + fence + r"(?!\x60)", quote[skip:]) if fence else None
         if close:
             short, at = quote[skip:skip + close.start()], start + skip + close.end()
         else:                                              # no backticks: up to the next citation that has a quote

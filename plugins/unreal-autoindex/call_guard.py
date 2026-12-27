@@ -223,12 +223,15 @@ def correct_args(tool_name: str, args: dict, session_id: str = "",
 
 
 def on_pre_tool_call(tool_name: str = "", args=None, session_id: str = "", **kwargs):
+    tname = str(tool_name or "")
+    if tname not in {h.SYMBOL_TOOL, h.SEARCH_TOOL} or not isinstance(args, dict):
+        return None
     try:
         task_id = str(kwargs.get("task_id") or "")
         _, ws_uproject = h._workspace_context("", task_id)
         change = correct_args(
-            str(tool_name or ""),
-            args if isinstance(args, dict) else {},
+            tname,
+            args,
             str(session_id or ""),
             workspace_uproject=ws_uproject,
         )
@@ -237,7 +240,7 @@ def on_pre_tool_call(tool_name: str = "", args=None, session_id: str = "", **kwa
         return None
     if not change:
         return None
-    logger.info("[unreal-autoindex] %s args corrected: %s", tool_name, change)
+    logger.info("[unreal-autoindex] %s args corrected: %s", tname, change)
     return {"action": "modify", "args": change}
 
 

@@ -36,14 +36,39 @@ _lists: dict = {}                      # engine folder -> (time it was made, {lo
 _lock = threading.Lock()
 
 
+_IF_DIR = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
+_NON_HOST_PLATFORM = (
+    re.compile(r"\b(?:PLATFORM_(?:LINUX|MAC|IOS|ANDROID|UNIX|APPLE|TVOS|PS4|PS5|XBOXONE|XSX|SWITCH)|__APPLE__|__linux__|__ANDROID__)\b|!\s*PLATFORM_WINDOWS\b")
+    if os.name == "nt"
+    else re.compile(r"\b(?:PLATFORM_WINDOWS|PLATFORM_WIN64|PLATFORM_IOS|PLATFORM_ANDROID|PLATFORM_PS4|PLATFORM_PS5|PLATFORM_XBOXONE|PLATFORM_XSX|PLATFORM_SWITCH|_WIN32)\b")
+)
+
+
 def included(text: str) -> list:
-    """[(line number, path)] of the quoted includes, without those in comments."""
+    """[(line number, path)] of the quoted includes, skipping comments and non-host `#if PLATFORM_*` blocks."""
     clean = _COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)) if m.group(0).startswith("/*") else "", text)
-    out, at, line = [], 0, 1
-    for m in _INCLUDE.finditer(clean):
-        line += clean.count("\n", at, m.start())
-        at = m.start()
-        out.append((line, m.group(1).strip().replace("\\", "/")))
+    out = []
+    # Track simple conditional platform stack: each entry is True when currently inside a non-host platform branch
+    skip_stack: list[bool] = []
+    for no, ln in enumerate(clean.splitlines(), 1):
+        dm = _IF_DIR.match(ln)
+        if dm:
+            kw, expr = dm.group(1), dm.group(2)
+            if kw in ("if", "ifdef", "ifndef"):
+                is_other = kw != "ifndef" and bool(_NON_HOST_PLATFORM.search(expr)) and "||" not in expr
+                skip_stack.append(is_other)
+            elif kw == "elif" and skip_stack:
+                skip_stack[-1] = bool(_NON_HOST_PLATFORM.search(expr)) and "||" not in expr
+            elif kw == "else" and skip_stack:
+                skip_stack[-1] = False
+            elif kw == "endif" and skip_stack:
+                skip_stack.pop()
+            continue
+        if any(skip_stack):
+            continue
+        m = _INCLUDE.match(ln)
+        if m:
+            out.append((no, m.group(1).strip().replace("\\", "/")))
     return out
 
 

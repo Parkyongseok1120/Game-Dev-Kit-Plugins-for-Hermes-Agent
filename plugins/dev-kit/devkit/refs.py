@@ -150,8 +150,12 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
         return out
     whole = [f for f in assets if not f.lower().endswith(assetindex.PACKAGE_EXTS)]
     skipped, bodies, missing = 0, set(), []
-    # Unity incremental reverse index: answer GUID + UnityEvent method lookups in ms without re-reading 100s of MB of YAML
+    # Unity incremental reverse index: answer GUID + UnityEvent method lookups in ms without re-reading 100s of MB of YAML.
+    # For pure non-GUID text probes (e.g. shader/package/setting names), keep Unity text assets in a scoped fallback scan
+    # so non-GUID queries never return false 0-hits.
     is_unity = not full and any(f.lower().endswith(".meta") for f in files)
+    unity_text_groups: dict = {}
+    unity_text_assets: list[str] = []
     if is_unity:
         u_assets = [f for f in whole if os.path.splitext(f)[1].lower() in unityrefs.UNITY_ASSET_EXTS]
         if u_assets:
@@ -162,11 +166,15 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
             guid_keys: dict[str, list[str]] = defaultdict(list)
             word_keys: dict[str, list[str]] = defaultdict(list)
             for key, probes in groups.items():
+                has_guid = False
                 for pr in probes:
                     if re.fullmatch(r"[0-9a-fA-F]{32}", pr):
                         guid_keys[pr.lower()].append(key)
+                        has_guid = True
                     elif len(pr) >= 2:
                         word_keys[pr].append(key)
+                if not has_guid:
+                    unity_text_groups[key] = probes
             for rel, entry in u_items.items():
                 for g in entry[2]:
                     for key in guid_keys.get(g, ()):
@@ -178,6 +186,8 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
                         tag = f"UnityEvent:{mn}"
                         if tag not in via and len(via) < 3:
                             via.append(tag)
+            if unity_text_groups:
+                unity_text_assets = u_assets
     if packages:
         index = assetindex.Index(repo)
         index.update(packages, deadline)
@@ -203,7 +213,7 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
     exact_re = {key: re.compile(rb"(?<![A-Za-z0-9_])(?:Default__)?(?:" + b"|".join(re.escape(n) for n in nd[0]) + rb")(?:_C)?(?![A-Za-z0-9_])")
                 for key, nd in needles.items()} if exact else {}
 
-    def read(rel: str):
+    def read(rel: str, subset_keys=None):
         """-> {key: count}, None when the file was not looked at, "gone" when it is not there"""
         if time.time() > deadline:
             return None
@@ -214,16 +224,17 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
                 return None
             if size > MAX_ASSET_BYTES:
                 with open(repo / rel, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                    return counts(data, ext)
-            return counts((repo / rel).read_bytes(), ext)
+                    return counts(data, ext, subset_keys)
+            return counts((repo / rel).read_bytes(), ext, subset_keys)
         except FileNotFoundError:
             return "gone"
         except (OSError, ValueError):
             return None
 
-    def counts(data, ext: str) -> dict:
+    def counts(data, ext: str, subset_keys=None) -> dict:
         got = {}
-        for key, (plain, wide) in needles.items():
+        items = ((k, needles[k]) for k in subset_keys) if subset_keys is not None else needles.items()
+        for key, (plain, wide) in items:
             if exact:
                 n = len(exact_re[key].findall(data))
             else:
@@ -248,6 +259,17 @@ def asset_search(repo: Path, files: list, groups: dict, *, full: bool = False, e
                 continue
             for key, n in got.items():
                 out[key]["hits"].setdefault(rel, n)
+        if unity_text_assets and unity_text_groups:
+            ut_keys = tuple(unity_text_groups)
+            for rel, got in zip(unity_text_assets, pool.map(lambda r: read(r, ut_keys), unity_text_assets)):
+                if got is None:
+                    skipped += 1
+                    continue
+                if got == "gone":
+                    missing.append(rel)
+                    continue
+                for key, n in got.items():
+                    out[key]["hits"].setdefault(rel, n)
     skipped += _left_out(repo, missing)
     for res in out.values():
         res.update(checked=len(assets) - skipped, skipped=skipped, bodies=len(bodies) - unread, unread=unread)

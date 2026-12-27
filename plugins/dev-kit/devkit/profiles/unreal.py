@@ -132,10 +132,39 @@ def _registry_engines() -> dict[str, Path]:
     return found
 
 
+def _launcher_engines() -> dict[str, Path]:
+    """Read Epic Games Launcher's official LauncherInstalled.dat ({'5.8': Path(...)}) on Windows."""
+    found: dict[str, Path] = {}
+    if os.name != "nt":
+        return found
+    pd = os.environ.get("PROGRAMDATA") or os.environ.get("ALLUSERSPROFILE")
+    if not pd:
+        return found
+    dat = Path(pd) / "Epic" / "UnrealEngineLauncher" / "LauncherInstalled.dat"
+    if not dat.is_file():
+        return found
+    try:
+        data = json.loads(dat.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return found
+    for item in (data or {}).get("InstallationList") or []:
+        if not isinstance(item, dict):
+            continue
+        app = str(item.get("AppName") or "").strip()
+        loc = str(item.get("InstallLocation") or "").strip()
+        if not app.startswith("UE_") or not loc:
+            continue
+        p = Path(loc)
+        if _is_engine_dir(p):
+            found[app[3:]] = p
+    return found
+
+
 def installed_engines(reg: dict[str, Path] | None = None) -> list[Path]:
     """Every Unreal Engine folder of this computer that can be found, each once."""
     reg = _registry_engines() if reg is None else reg
-    candidates: list[Path] = list(reg.values())
+    launcher = _launcher_engines()
+    candidates: list[Path] = list(reg.values()) + list(launcher.values())
     for root in _settings_engine_roots():
         if _is_engine_dir(root):
             candidates.append(root)
@@ -192,6 +221,9 @@ def find_engine(repo: Path | None, proj_rel: str, cfg: dict | None = None) -> st
     reg = _registry_engines()
     if assoc and assoc in reg:
         return str(reg[assoc])
+    launcher = _launcher_engines()
+    if assoc and assoc in launcher:
+        return str(launcher[assoc])
 
     uniq = installed_engines(reg)
     if not uniq:
@@ -242,6 +274,7 @@ def commands(files: list[str], cfg: dict, repo: Path | None = None) -> dict:
 def test_filter(repo, files: list[str]) -> str:
     """The automation test filter: the first word of the test names most tests in the repository share
     (IMPLEMENT_SIMPLE_AUTOMATION_TEST(F, "Word.Rest", ...)), else the project name."""
+    import re
     import subprocess
     from collections import Counter
     words: Counter = Counter()
@@ -250,6 +283,24 @@ def test_filter(repo, files: list[str]) -> str:
                         capture_output=True, creationflags=0x08000000 if os.name == "nt" else 0)
     for line in cp.stdout.decode("utf-8", "replace").splitlines():
         words[line.rsplit('"', 1)[-1]] += 1
+    if not words and repo is not None:
+        # Non-git fallback: scan Source/ and Plugins/ directly (capped for speed)
+        pat = re.compile(r'AUTOMATION_TEST[A-Z_]*\([^,]*,\s*"([^".]+)')
+        scanned = 0
+        for rel in files:
+            low = rel.lower()
+            if not low.endswith((".cpp", ".h")) or ("source/" not in low and "plugins/" not in low):
+                continue
+            scanned += 1
+            if scanned > 600:
+                break
+            try:
+                txt = (Path(repo) / rel).read_text(encoding="utf-8", errors="ignore")
+                if "AUTOMATION_TEST" in txt:
+                    for m in pat.finditer(txt):
+                        words[m.group(1)] += 1
+            except OSError:
+                continue
     if words:
         return words.most_common(1)[0][0]
     projects = sorted((f for f in files if f.lower().endswith(".uproject") and f.count("/") <= 1), key=len)

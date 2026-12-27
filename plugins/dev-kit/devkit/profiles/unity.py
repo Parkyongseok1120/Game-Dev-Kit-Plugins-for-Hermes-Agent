@@ -282,7 +282,13 @@ def commands(files: list[str], cfg: dict, repo: Path | None = None) -> dict:
         re.search(r"(?:^|/)(?:Tests?|Editor)/[^/]*Tests?\.cs$", f, re.I) for f in files
     )
     if has_tests:
-        results_xml = str(pdir / "Temp" / "TestResults-EditMode.xml")
+        import tempfile
+        from ..gitio import state_dir
+        results_xml = str(
+            (state_dir(repo, make=False) / "TestResults-EditMode.xml")
+            if repo is not None
+            else (Path(tempfile.gettempdir()) / "devkit-unity-TestResults-EditMode.xml")
+        )
         out["test"] = (
             '"%s" -batchmode -nographics -projectPath "%s" -runTests -testPlatform EditMode '
             '-testResults "%s" -logFile -' % (exe, proj_arg, results_xml)
