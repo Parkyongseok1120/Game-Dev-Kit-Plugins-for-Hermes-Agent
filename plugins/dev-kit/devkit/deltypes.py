@@ -15,7 +15,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import assetindex, gate, refs
+from . import assetindex, gate, godotrefs, refs, unityrefs
 from .gitio import INDEX, WORKTREE, Timeout, file_at, git, left, tracked
 from .msg import t
 from .util import decode
@@ -157,11 +157,76 @@ def warm(repo, again: float = 600.0) -> bool:
 
 
 # ------------------------------------------------------------------ the check
+def _gate_unity(repo, files, old, deleted, listed, until):
+    gone_cs = {}
+    for f in files:
+        was = f.get("old_path") or f["path"]
+        if f["status"] in ("D", "R") and was.lower().endswith(".cs"):
+            meta = was + ".meta"
+            meta_lines = file_at(repo, old, meta) or (_disk(repo, meta).splitlines() if (Path(repo) / meta).is_file() else [])
+            guid = unityrefs.guid_from_meta_text("\n".join(meta_lines))
+            if guid:
+                gone_cs[was] = guid
+    if not gone_cs:
+        return []
+    keep_listed = [p for p in listed if p not in deleted]
+    got = unityrefs.asset_users(repo, keep_listed, gone_cs, until)
+    out = []
+    for path, guid in sorted(gone_cs.items()):
+        users = got["users"].get(path, [])
+        if users:
+            out.append(gate._finding(ITEM, "warn", path, 0, "", t("gate.deltype.unity", path, guid[:8], len(users), _few(users)),
+                                     t("gate.deltype.unity.fix"), path))
+    return out[:MAX_ROWS]
+
+
+def _gate_godot(repo, files, old, deleted, listed, until):
+    prefix = godotrefs.project_prefix(listed)
+    if prefix is None:
+        return []
+    gone_probes = {}
+    for f in files:
+        was = f.get("old_path") or f["path"]
+        if f["status"] in ("D", "R") and was.lower().endswith((".gd", ".cs", ".tscn", ".tres")):
+            probes = []
+            rp = godotrefs.res_path(was, prefix)
+            if rp:
+                probes.append(rp)
+            old_text = "\n".join(file_at(repo, old, was) or [])
+            if was.lower().endswith(".gd"):
+                probes += godotrefs.gd_classes_in(old_text)
+            uid_lines = file_at(repo, old, was + ".uid")
+            if uid_lines:
+                m = godotrefs._UID_RE.search("\n".join(uid_lines))
+                if m:
+                    probes.append(m.group(0))
+            if probes:
+                gone_probes[was] = list(dict.fromkeys(probes))
+    if not gone_probes:
+        return []
+    keep_listed = [p for p in listed if p not in deleted]
+    got = godotrefs.asset_users(repo, keep_listed, gone_probes, until)
+    out = []
+    for path in sorted(gone_probes):
+        users = [u for u in got["users"].get(path, []) if u != path]
+        if users:
+            out.append(gate._finding(ITEM, "warn", path, 0, "", t("gate.deltype.godot", path, len(users), _few(users)),
+                                     t("gate.deltype.godot.fix"), path))
+    return out[:MAX_ROWS]
+
+
 def gate_check(repo, cfg, *, files=None, target=None, old=None, new=None, top=None, profile=None, **_):
-    if getattr(profile, "NAME", "") != "Unreal" or not files or not old:
+    pname = getattr(profile, "NAME", "")
+    if pname not in ("Unreal", "Unity", "Godot") or not files or not old:
         return []
     if target and new != top:
         return []                                      # the assets on disk are those of the newest commit
+    if pname in ("Unity", "Godot"):
+        listed = tracked(repo)
+        deleted = {f["path"] for f in files if f["status"] == "D"} | {f["old_path"] for f in files if f["status"] == "R"}
+        rest = left()
+        until = time.time() + (30.0 if rest is None else max(0.0, rest - RESERVE))
+        return _gate_unity(repo, files, old, deleted, listed, until) if pname == "Unity" else _gate_godot(repo, files, old, deleted, listed, until)
     # ---- which types are gone
     gone: dict = {}                                    # C++ name -> (macro, the file it was in)
     now: dict = {}                                     # changed header -> its new text

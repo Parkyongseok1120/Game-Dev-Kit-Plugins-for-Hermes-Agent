@@ -161,9 +161,96 @@ def check_edit(tool_name: str, args: dict | None, base_dir: str, cfg: dict | Non
 
 
 # ------------------------------------------------------------------ files that a terminal command writes
+_SCRIPT_WRITE_HINT = re.compile(r"write_text|write_bytes|writeFile|Set-Content|Add-Content|Out-File|\bopen\s*\(|<<", re.I)
+_SOURCE_LINT_EXTS = frozenset({
+    ".h", ".hpp", ".hh", ".hxx", ".inl", ".cpp", ".cc", ".cxx", ".c",
+    ".cs", ".gd", ".uproject", ".uplugin", ".ps1",
+})
+_PY_OPEN_WRITE = re.compile(
+    r"""\bopen\s*\(\s*(?:r?["']([^"'\n]+)["'])\s*,\s*["'][^"'\n]*[wa+x][^"'\n]*["']"""
+    r"""|\bPath\s*\(\s*r?["']([^"'\n]+)["']\s*\)\s*\.\s*(?:write_text|write_bytes|open\s*\(\s*["'][^"'\n]*[wa+x])"""
+    r"""|\b(?:writeFileSync|writeFile|appendFileSync|appendFile)\s*\(\s*["'`]([^"'`\n]+)["'`]"""
+    r"""|\b([A-Za-z_]\w*)\s*=\s*(?:pathlib\.)?Path\s*\(\s*r?["']([^"'\n]+)["']\s*\)""",
+    re.I,
+)
+_QUOTED_PATH = re.compile(r"""["'`]([^"'`\n]{2,260}\.[A-Za-z]\w{0,10})["'`]""")
+
+
+def _script_write_paths(text: str, cwd: str) -> list[str]:
+    """Extract literal file paths written by inline Python/Node/PowerShell scripts or execute_code."""
+    if not text or not _SCRIPT_WRITE_HINT.search(text):
+        return []
+    found: list[str] = []
+    var_paths: dict[str, str] = {}
+    for m in _PY_OPEN_WRITE.finditer(text[:40000]):
+        direct = m.group(1) or m.group(2) or m.group(3)
+        if direct:
+            found.append(direct)
+        elif m.group(4) and m.group(5):
+            var_paths[m.group(4)] = m.group(5)
+    for var, raw in var_paths.items():
+        if re.search(r"\b" + re.escape(var) + r"\s*\.\s*(?:write_text|write_bytes|open\s*\(\s*[\"'][^\"']*[wa+x])", text):
+            found.append(raw)
+    out: list[str] = []
+    for raw in found:
+        if "$" in raw or "{" in raw:
+            continue
+        p = native_path(raw.strip())
+        if not os.path.isabs(p) and cwd:
+            p = os.path.join(cwd, p)
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def check_code(code: str, cwd: str, cfg: dict | None = None) -> dict | None:
+    """Inspect execute_code body for writes to protected game assets / generated headers."""
+    mode = _mode(cfg)
+    if mode == "off" or not code or not _NAMED.search(code):
+        return None
+    for path in _script_write_paths(code, cwd):
+        hit = _check_game_asset_path(path)
+        if hit is not None:
+            return _decision(mode, hit[0], hit[1])
+    return None
+
+
+def written_source_paths(command: str, cwd: str, *, code: bool = False) -> list[str]:
+    """Candidate source files that a terminal command or execute_code snippet is about to create or modify,
+    so post-command quicklint and missing-include checks can run on them too."""
+    if not command:
+        return []
+    raws: list[str] = []
+    if code:
+        raws.extend(_script_write_paths(command, cwd))
+    else:
+        if _SCRIPT_WRITE_HINT.search(command):
+            raws.extend(_script_write_paths(command, cwd))
+        if any(tok in command for tok in (">", "tee", "sed", "perl", "Set-Content", "Add-Content", "Out-File")):
+            from . import gate
+            steps = gate.Steps(command[:20000], cwd)
+            if steps.ok:
+                for here, _, seg in steps.rows:
+                    plain_seg = [gate._plain(w) for w in seg]
+                    targets = [plain_seg[2]] if (plain_seg[0] == ">" and len(plain_seg) == 3) else _targets(plain_seg)
+                    for raw in targets:
+                        if raw == "*" or any(ch in raw for ch in "*?["):
+                            continue
+                        p = native_path(raw)
+                        if not os.path.isabs(p) and here:
+                            p = os.path.join(here, p)
+                        raws.append(p)
+    out: list[str] = []
+    for p in raws:
+        ext = os.path.splitext(p)[1].lower()
+        if ext in _SOURCE_LINT_EXTS and p not in out:
+            out.append(p)
+    return out[:12]
+
+
 def may_write(command: str) -> bool:
     """The fast test for every terminal command: names a protected file, or writes a here-document to a file."""
-    return bool(_NAMED.search(command)) or ("<<" in command and ">" in command)
+    return bool(_NAMED.search(command)) or ("<<" in command and (">" in command or bool(_SCRIPT_WRITE_HINT.search(command))))
 
 
 def _name_of(word: str) -> str:
@@ -199,11 +286,16 @@ def _targets(seg: list[str]) -> list[str]:
 
 
 def check_command(command: str, cwd: str, cfg: dict | None = None) -> dict | None:
-    """Inspect a terminal command before it runs: `> file`, tee, sed -i, Set-Content and the like."""
+    """Inspect a terminal command before it runs: `> file`, tee, sed -i, Set-Content, and inline script writes."""
     from . import gate
     mode = _mode(cfg)
     if mode == "off" or not may_write(command):
         return None
+    if _NAMED.search(command):
+        for path in _script_write_paths(command, cwd):
+            hit = _check_game_asset_path(path)
+            if hit is not None:
+                return _decision(mode, hit[0], hit[1])
     steps = gate.Steps(command, cwd)
     if not steps.ok:
         return None

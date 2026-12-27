@@ -14,7 +14,7 @@ import re
 import time
 from pathlib import Path
 
-from . import answercheck, config, deltypes, folder, gate, refs, repomap
+from . import answercheck, config, deltypes, folder, gate, godotrefs, profiles, refs, repomap, unityrefs
 from .gitio import run_git, tracked
 from .msg import t
 from .util import decode, native_path
@@ -36,12 +36,14 @@ _USE = re.compile(r"호출|참조|사용|불리|쓰이|쓰는|부르는|소비|�
 _NOBODY = re.compile(r"아무도|아무\s*(?:데|곳)|누구도|어디에도|어디서도|어디에서도|어느\s*곳|한\s*번도|\b(?:nobody|nothing|no\s+one)\b", re.I)
 _REMOVE = re.compile(r"(?:삭제|제거)(?:$|[\s:.,()]|한다|합니다|할|하고|하며|하기|함|대상|후보)|지운다|지웁니다|지우고|지울|없앤다|없앱니다|없애고|걷어낸다|걷어냅니다|"
                      r"\b(?:delete[sd]?|deleting|remov(?:e[sd]?|al|ing)|drop(?:s|ped|ping)?|get\s+rid\s+of)\b", re.I)
-_CHANGE = re.compile(r"수정|변경|추가|삭제|제거|교체|고친다|고칩|고치고|고칠|바꾼다|바꿉|바꾸고|바꿀|지운다|지웁|지우고|지울|옮긴다|옮깁|옮기고|옮길|이동|분리|통합|나눈다|나눕|"
+_CHANGE = re.compile(r"수정|변경|추가|삭제|제거|교체|고친다|고칩|고치고|고칠|바꾼다|바꿉|바꾸고|바꿀|지운다|지웁|지우고|지울|옮긴다|옮깁|옮기고|옮길|"
+                     r"이동(?!\s*(?:컴포넌트|속도|거리|방향|애니|모션|상태|입력|로직|처리|중|시|할\s*때|기능|시스템))|분리|통합|나눈다|나눕|"
                      r"합친다|합칩|줄인다|줄입|"
                      r"\b(?:modif(?:y|ies)|chang(?:e|es|ing)|edit(?:s|ing)?|updat(?:e|es|ing)|delet(?:e|es|ing)|remov(?:e|es|ing)|replac(?:e|es|ing)|"
                      r"renam(?:e|es|ing)|mov(?:e|es|ing)|split(?:s|ting)?|merg(?:e|es|ing)|add(?:s|ing)?|fix(?:es|ing)?|rewrit(?:e|es|ing)|extract(?:s|ing)?|refactor(?:s|ing)?)\b", re.I)
 _BEFORE = re.compile(r"(?:수정|변경|추가|삭제|제거|교체|이동|분리|통합)\s*(?:전|후|시|이력|여부|없)(?![가-힣])|\b(?:before|after)\s+\w+ing\b", re.I)
-_FROM = re.compile(r"[`'\")]*(?::\d[\d,:~-]*)?[`'\")]*\s?에서(?:만(?!\s*(?:수정|변경|추가|삭제|제거))|[^,.\n]{0,20}?(?:호출|불리|불린|쓰이|쓰인|참조|사용|읽|확인))")
+_FROM = re.compile(r"[`'\")]*(?::\d[\d,:~-]*)?[`'\")]*\s?에서(?:만(?!\s*(?:수정|변경|추가|삭제|제거|뺀|빼))|[^,.\n]{0,28}?(?:호출|불리|불린|쓰이|쓰인|참조|사용|읽|확인|부착|include\s*(?:하|함|했|되|됨|된)|인클루드\s*(?:하|함|했)|선언|정의|생성|초기화|컴포넌트|멤버|상속|구현|적용))", re.I)
+_SEP_LIST = re.compile(r"^[`'\")]*(?::\d[\d,:~-]*)?[`'\")]*(?:\s*,\s*|\s+(?:및|와|과)\s+)[`'\"(]*$")
 _NOT = re.compile(r"않|안\s*됩|안\s*된|말고|말\s*것|금지|없이|유지|제외|그대로|남긴|남겨|아니다|아닙|아님|아니며|\bnot\b|n't\b|\bnever\b|\bwithout\b|\bkeep(?:s|ing)?\b|\bleave\b|\bexclud\w+|\bexcept\b|\buntouched\b", re.I)
 # said of a removal: what is taken off the list, or only searched for
 _KEPT = re.compile(r"빼고|뺀다|뺍니다|뺐|빠진|빠졌|(?:없|있)는지|(?:대상|후보|목록)\S*\s*(?:이름|검색|확인)|(?:삭제|제거)(?:보다|\s*전)")
@@ -59,7 +61,17 @@ _PART_LIST = re.compile(_PART + r"\s{0,2}(?:\d{1,4}\s?(?:개|곳|줄|건)\s{0,2}
 _PART_AFTER = re.compile(r"(?:(?<=[^\w])|^)[`'\"(]{0,3}[A-Za-z_][\w:]{2,80}[`'\")\]]*\s{1,2}(?:\d{1,4}\s?(?:개|곳|줄|건)\S?\s{1,2})?(?=" + _PART + ")", re.I)
 _PART_BEFORE = re.compile(_PART + r"\s{1,2}(?:to|of|for)\s{1,2}(?:the\s)?[`'\"]*[A-Za-z_][\w:]{2,80}[`'\"]*", re.I)
 _QUOTED = re.compile(r"`([^`\n]*)`")                    # `A -> B`, `grep A Content`: code or a command, it names nothing to remove
-_IF = re.compile(r"\w{0,12}(?:하면|되면|고치면|바꾸면|지우면|옮기면|없애면)|\b(?:if|when|once|unless)\b[^,.]*", re.I)
+_IF = re.compile(
+    r"\w{0,12}(?:하면|되면|고치면|바꾸면|지우면|옮기면|없애면)|"
+    r"(?:[\w/`'\"()·\s-]{0,40}?(?:사라진|삭제된|제거된|지운|없앤|없어진|바뀐|수정된)\s*(?:뒤|후)(?:에|에는|엔)?)|"
+    r"\b(?:if|when|once|unless)\b[^,.]*|"
+    r"\bafter\s+(?:removing|deleting|dropping)\s+[^,.]{0,60}",
+    re.I,
+)
+_COMPARISON_PARENS = re.compile(
+    r"(?:대응\s*(?:파일|클래스|구현|버전|컴포넌트|시스템)|대응물|예시?|예를\s*들어|비교|\b(?:counterparts?|equivalents?|e\.g\.|such\s+as|for\s+example)\b)[^(\n]{0,24}\([^()\n]{0,400}\)",
+    re.I,
+)
 _SCOPE = re.compile(r"(?:에서|에는|내부|안에|안의|외부|바깥|밖)|\bC\+\+|Source|소스|코드(?:에|상|만)|말고|외에|\b(?:in|inside|within|outside|besides|except|from)\b", re.I)
 # the place of a use, not the thing that is not used: "FooB에서", "in FooB"
 _PLACE_AFTER = re.compile(r"(?:\(\))?[`'\")\]]*\s?(?:에서|에는|에게|의|와|과|로|으로|처럼|보다|대신|쪽|안(?=에|의|\s)|내부|속(?=에|의|\s))(?![A-Za-z])")
@@ -318,10 +330,28 @@ def unused_claim(sentence: str) -> bool:
 
 _UNTOUCHED_SECTION = re.compile(
     r"^(?:#{1,6}\s*6\b.*(?:건드리지\s*않|not\s*touched)|"
-    r"(?:#{1,6}\s*|\*\*|\[)?(?:[^\n]{0,40})(?:건드리지\s*않|유지할\s*파일|보류(?:\s*[:\-–—(]|$|\s)|"
-    r"\b(?:not\s*touched|files?\s+to\s+keep|deferred|postponed|out\s+of\s+scope)\b))",
+    r"(?:#{1,6}\s*|\*\*|\[)?(?:[^\n]{0,40})(?:건드리지\s*않|반드시\s*유지|유지\s*(?:할\s*파일|대상|목록|범위|클래스|헤더|코드)|남길\s*(?:파일|코드|것)|보류(?:\s*[:\-–—(]|$|\s)|"
+    r"\b(?:not\s*touched|files?\s+to\s+keep|must\s+keep|to\s+keep|keep\s+list|kept\s+files?|deferred|postponed|out\s+of\s+scope)\b))",
     re.I,
 )
+_UNTOUCHED_ROOT_LINE = re.compile(
+    r"(?:건드릴\s*파일이?\s*없|건드리지\s*않|수정하지\s*않|변경하지\s*않|\b(?:not\s+touched|untouched|no\s+files?\s+(?:to\s+)?(?:change|touch|modify))\b)",
+    re.I,
+)
+_ROOT_DIR = re.compile(r"(?<![\w./\\-])([A-Za-z_][\w-]*/[A-Za-z_][\w/-]*)(?![\w./\\-])")
+
+
+def _untouched_roots(text: str) -> set[str]:
+    """Top folders the text explicitly declares out-of-scope (e.g. `게임(Source/JRPG)은 이 계획에서 건드릴 파일이 없습니다`)."""
+    roots: set[str] = set()
+    for block, title, section in _rows(text):
+        for s in ([block] if block == title else SENTENCE.split(block)):
+            if _UNTOUCHED_SECTION.match(section) or _UNTOUCHED_ROOT_LINE.search(s):
+                for m in _ROOT_DIR.finditer(s):
+                    cand = m.group(1).strip("/").lower()
+                    if "." not in cand.rsplit("/", 1)[-1]:
+                        roots.add(cand)
+    return roots
 _DEFERRED_LINE = re.compile(
     r"(?:이번\s*(?:계획|작업|단계)[^\n.]{0,35}(?:하지\s*않|제외|보류)|"
     r"(?:단계|step)\s*\d+\s*(?:로|으로)\s*보류|"
@@ -346,27 +376,43 @@ def claimed(text: str) -> dict:
     for s, heading, section in rows:
         if _UNTOUCHED_SECTION.match(section) or _DEFERRED_LINE.search(s):
             continue
-        unused = _targets(_without_place(s), unused_claim) if unused_claim(s) else []
-        rest = _without_parts(s) if _REMOVE.search(s) else ""
+        clean_s = _COMPARISON_PARENS.sub(" ", s)
+        no_pre = _IF.sub(" ", clean_s)
+        unused = _targets(_without_place(no_pre), unused_claim) if unused_claim(no_pre) else []
+        rest = _without_parts(clean_s) if _REMOVE.search(clean_s) else ""
         remove = [n for n in _targets(rest, _removes)[:4 * MAX_NAMES] if _goes(rest, n)] if rest else []
         if heading != s and len(heading) <= 80 and not _subjects(heading) and not _NOT.search(heading) and not _spared(s):      # "## Classes to remove" over "- `AHero`: ..."
-            first = _subjects(_without_parts(s))[:1]
-            if first and s.lstrip("`'\"*([").startswith(first[0]):
+            first = _subjects(_without_parts(clean_s))[:1]
+            if first and clean_s.lstrip("`'\"*([").startswith(first[0]):
                 remove = remove or (first if _removes(heading) or _ONLY_REMOVAL.match(heading) else [])
                 unused = unused or (first if unused_claim(heading) else [])
         for name in dict.fromkeys(unused + remove):
             row = out.setdefault(name, {"unused": False, "scoped": False, "remove": False})
             row["remove"] |= name in remove
             if name in unused:                         # in a list it is not sure whom "the latter two" means
-                row["scoped" if _SCOPE.search(s) or len(unused) > 2 or _without_place(s) != s else "unused"] = True
+                row["scoped" if _SCOPE.search(clean_s) or len(unused) > 2 or _without_place(no_pre) != no_pre else "unused"] = True
     return {n: v for n, v in out.items() if n not in stays or v["unused"]}
 
 
 def _files(text: str) -> list:
-    """The file mentions of a text, in order; `Lamp.h/.cpp` is two."""
+    """The file mentions of a text, in order; `Lamp.h/.cpp` is two.
+    A comma-separated consumer list ending with `에서 ...` (e.g. `A.cpp:40, B.cpp:8에서 호출`) is excluded in O(n)."""
+    matches = list(FILE.finditer(text))
+    skip: set[int] = set()
+    i = len(matches) - 1
+    while i >= 0:
+        if _FROM.match(text, matches[i].end()):
+            skip.add(i)
+            j = i - 1
+            while j >= 0 and _SEP_LIST.match(text[matches[j].end():matches[j + 1].start()]):
+                skip.add(j)
+                j -= 1
+            i = j
+        else:
+            i -= 1
     out: list = []
-    for m in FILE.finditer(text):
-        if _FROM.match(text, m.end()):
+    for idx, m in enumerate(matches):
+        if idx in skip:
             continue                                   # "called in A.cpp:290": where something is, not what changes
         path = m.group(1).replace("\\", "/")
         out.append(path)
@@ -467,11 +513,13 @@ def to_change(text: str) -> list:
     """The files that a text announces to change or to remove, in order."""
     raw_rows = _rows(text)
     untouched = {f for block, _, section in raw_rows if _UNTOUCHED_SECTION.match(section) for f in _files(block)}
+    untouched_roots = _untouched_roots(text)
     out = [f for block, title, section in raw_rows if not _UNTOUCHED_SECTION.match(section)
            for s in ([block] if block == title else SENTENCE.split(block))
-           if s.strip() and _changes(s) for f in _files(s)]
+           if s.strip() and not _DEFERRED_LINE.search(s) and not _STAYS.search(s) and _changes(s) for f in _files(s)]
     out += [f for files, changes, _ in file_lists(text) if changes for f in files]
-    return [p for p in dict.fromkeys(out) if p.lower().endswith(SOURCE) and p not in untouched]
+    return [p for p in dict.fromkeys(out) if p.lower().endswith(SOURCE) and p not in untouched
+            and not any(p.lower().startswith(r + "/") for r in untouched_roots)]
 
 
 def to_remove(repo: Path, text: str, by: dict) -> list:
@@ -502,9 +550,13 @@ class Opened:
         self.tails: set = set()                        # paths whose folder is not sure, lower case
         self.globs: list = []
         self.unsure = False                            # something read files that cannot be told from the call
+        self.engine_checked = False                    # whether an installed engine source file or symbol lookup was consulted
 
     def _add(self, word: str, here: str, sure: bool = True) -> None:
         path = native_path(word.strip().strip("\"'"))
+        low_p = path.replace("\\", "/").lower()
+        if "engine/source/" in low_p or "engine/plugins/" in low_p:
+            self.engine_checked = True
         if "$" in path:                                # $ROOT/Source/x.cpp: the part after the variable
             path, sure = re.sub(r"^.*\$[^/\\]*[/\\]?", "", path), False
         if not path or path.startswith("-") or len(self.files) + len(self.tails) > 5000:
@@ -531,6 +583,9 @@ class Opened:
                     self.call(str(one.get("name") or ""), one.get("arguments"), here)
             return
         if not isinstance(args, dict) or tool in _OWN:
+            return
+        if "unreal_symbol_lookup" in tool or "unreal_rag_search" in tool:
+            self.engine_checked = True
             return
         if tool == "terminal":
             base = args.get("workdir")
@@ -658,36 +713,72 @@ def biggest(repo: Path, files: list, n: int = 10) -> list:
     return [f for _, f in sorted(rows, reverse=True)[:n]] if len(rows) >= 3 * n else []
 
 
+def _is_plain(repo: Path) -> bool:
+    return folder.is_plain(repo) or not (Path(repo) / ".git").exists()
+
+
+def _repo_files(repo: Path) -> list[str]:
+    return folder.files(repo) if _is_plain(repo) else tracked(repo)
+
+
+def _header_hits(repo: Path, spelled: dict, listed: list[str]) -> list[str]:
+    if not _is_plain(repo):
+        args = [x for w in spelled for x in ("-e", w)]
+        cp = run_git(repo, "grep", "-l", "-w", "-F", "-I", "--untracked", *args, "--", "*.h", "*.hpp")
+        return cp.stdout.decode("utf-8", "replace").splitlines()
+    pat = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in spelled) + r")\b")
+    out = []
+    for rel in listed:
+        if not rel.lower().endswith((".h", ".hpp")):
+            continue
+        try:
+            text = decode((Path(repo) / rel).read_bytes())
+        except OSError:
+            continue
+        if pat.search(text):
+            out.append(rel)
+    return out
+
+
 # ------------------------------------------------------------------ A. who uses what is called unused
-def project_types(repo: Path, names: list) -> dict:
+def project_types(repo: Path, names: list, untouched_roots: set[str] | None = None) -> dict:
     """{name as written: (C++ name, name in assets, module, header)} for the names that are engine types of this project."""
     words = {n: n for n in names if re.fullmatch(r"[A-Za-z_]\w*", n)}      # "AHero::Jump is unused" says nothing about AHero
     spelled: dict = {}
     for w, given in words.items():
-        for one in (w, "U" + w, "A" + w, "F" + w, "E" + w):
-            spelled.setdefault(one, given)
+        spelled.setdefault(w, (given, True))                               # exact spelling written by the model
+        for pfx in ("U", "A", "F", "E"):
+            spelled.setdefault(pfx + w, (given, False))                    # synthesized Unreal prefix guess
     if not spelled:
         return {}
-    args = [x for w in spelled for x in ("-e", w)]
-    cp = run_git(repo, "grep", "-l", "-w", "-F", "-I", "--untracked", *args, "--", "*.h", "*.hpp") if not folder.is_plain(repo) else None
-    if cp is None:
-        return {}
-    modules = deltypes.modules_of(tracked(repo))
+    listed = _repo_files(repo)
+    modules = deltypes.modules_of(listed)
+    untouched = untouched_roots or set()
     out: dict = {}
-    for rel in cp.stdout.decode("utf-8", "replace").splitlines():
+    synthesized: dict = {}
+    for rel in _header_hits(repo, spelled, listed):
         try:
             types = deltypes.reflected_types(decode((Path(repo) / rel).read_bytes()))
         except OSError:
             continue
+        in_untouched = any(rel.lower().startswith(r + "/") for r in untouched)
         for cpp in types:
-            if cpp in spelled:
-                out.setdefault(spelled[cpp], (cpp, deltypes.asset_name(cpp), deltypes.module_at(rel, modules), rel))
+            if cpp not in spelled:
+                continue
+            given, exact = spelled[cpp]
+            val = (cpp, deltypes.asset_name(cpp), deltypes.module_at(rel, modules), rel)
+            if exact:
+                out.setdefault(given, val)
+            elif not in_untouched:
+                synthesized.setdefault(given, val)
+    for given, val in synthesized.items():
+        out.setdefault(given, val)
     return out
 
 
 def types_of_files(repo: Path, files: list) -> dict:
     """The engine types that these headers define: {C++ name: (C++ name, name in assets, module, header)}"""
-    modules = deltypes.modules_of(tracked(repo)) if files and not folder.is_plain(repo) else {}
+    modules = deltypes.modules_of(_repo_files(repo)) if files else {}
     out: dict = {}
     for rel in files:
         if rel.lower().endswith(deltypes.HEADERS):
@@ -711,10 +802,90 @@ def checked(repo: Path, name: str, since: float = 0.0) -> str:
     return "code" if a.get("skipped") or not a.get("checked") else "all"
 
 
-def asset_facts(repo: Path, text: str, until: float) -> dict | None:
-    """Assets that use a type the text calls unused or wants to remove; None when it names no such type."""
-    names, listed = claimed(text), tracked(repo)
-    types = dict(project_types(repo, list(names)[:MAX_NAMES])) if names else {}
+def _unity_asset_facts(repo: Path, text: str, listed: list[str], until: float) -> dict | None:
+    names = claimed(text)
+    rem_files = to_remove(repo, text, answercheck._index(listed))[:MAX_NAMES]
+    gmap = unityrefs.load_guid_map(repo, listed)
+    if not gmap:
+        return None
+    targets: dict[str, str] = {}
+    for rel in rem_files:
+        if rel.lower().endswith(".cs") and rel in gmap:
+            targets[os.path.basename(rel)] = gmap[rel]
+    if names:
+        wanted = {n for n in list(names)[:MAX_NAMES] if re.fullmatch(r"[A-Za-z_]\w*", n)}
+        for rel, guid in gmap.items():
+            if not rel.lower().endswith(".cs"):
+                continue
+            stem = os.path.splitext(os.path.basename(rel))[0]
+            if stem in wanted:
+                targets.setdefault(stem, guid)
+            else:
+                try:
+                    for tp in unityrefs.cs_types_in(decode((Path(repo) / rel).read_bytes())):
+                        if tp in wanted:
+                            targets.setdefault(tp, guid)
+                except OSError:
+                    continue
+    if not targets:
+        return None
+    got = unityrefs.asset_users(repo, listed, targets, until)
+    if not got["of"]:
+        return None
+    return {"types": sorted(targets), "users": got["users"], "of": got["of"], "unread": got["unread"], "late": got["late"],
+            "asked": [n for n in targets if checked(repo, n) == "all"]}
+
+
+def _godot_asset_facts(repo: Path, text: str, listed: list[str], until: float) -> dict | None:
+    prefix = godotrefs.project_prefix(listed)
+    if prefix is None:
+        return None
+    names = claimed(text)
+    rem_files = to_remove(repo, text, answercheck._index(listed))[:MAX_NAMES]
+    targets: dict[str, list[str]] = {}
+    for rel in rem_files:
+        if rel.lower().endswith((".gd", ".cs", ".tscn", ".tres")):
+            probes = godotrefs.probes_for_files(repo, listed, [rel])
+            if rel.lower().endswith(".gd"):
+                try:
+                    probes += godotrefs.gd_classes_in(decode((Path(repo) / rel).read_bytes()))
+                except OSError:
+                    pass
+            if probes:
+                targets[os.path.basename(rel)] = list(dict.fromkeys(probes))
+    if names:
+        wanted = {n for n in list(names)[:MAX_NAMES] if re.fullmatch(r"[A-Za-z_]\w*", n)}
+        for rel in listed:
+            if not rel.lower().endswith(".gd"):
+                continue
+            try:
+                classes = godotrefs.gd_classes_in(decode((Path(repo) / rel).read_bytes()))
+            except OSError:
+                continue
+            for cls in classes:
+                if cls in wanted:
+                    targets.setdefault(cls, list(dict.fromkeys([cls] + godotrefs.probes_for_files(repo, listed, [rel]))))
+    if not targets:
+        return None
+    got = godotrefs.asset_users(repo, listed, targets, until)
+    if not got["of"]:
+        return None
+    return {"types": sorted(targets), "users": got["users"], "of": got["of"], "unread": got["unread"], "late": got["late"],
+            "asked": [n for n in targets if checked(repo, n) == "all"]}
+
+
+def asset_facts(repo: Path, text: str, until: float, cfg: dict | None = None) -> dict | None:
+    """Assets that use a type/script the text calls unused or wants to remove; supports Unreal, Unity, and Godot."""
+    listed = _repo_files(repo)
+    prof = profiles.active(cfg or {}, listed)
+    pname = getattr(prof, "NAME", "")
+    if pname == "Unity":
+        return _unity_asset_facts(repo, text, listed, until)
+    if pname == "Godot":
+        return _godot_asset_facts(repo, text, listed, until)
+    names = claimed(text)
+    untouched = _untouched_roots(text)
+    types = dict(project_types(repo, list(names)[:MAX_NAMES], untouched_roots=untouched)) if names else {}
     types.update(types_of_files(repo, to_remove(repo, text, answercheck._index(listed))[:MAX_NAMES]))
     if not types:
         return None
@@ -751,12 +922,89 @@ def code_facts(repo: Path, cfg: dict, text: str, until: float, most: int = 6) ->
 
 
 # ------------------------------------------------------------------ the note under an answer
+_STAGE_HEAD = re.compile(
+    r"^\s*(?:#{1,6}\s*|\*\*|\[)?(?:단계\s*(\d+)|(\d+)\s*단계|step\s*(\d+)|S(\d+))\b[^\n]{0,80}",
+    re.I,
+)
+_ENGINE_LIFECYCLE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:AActor::EndPlay|UActorComponent::EndPlay|EndPlay|BeginPlay|TickComponent|DestroyActor|"
+    r"ConditionalBeginDestroy|MarkAsGarbage|OnDestroy|Awake|MonoBehaviour::OnDestroy|_exit_tree|_ready)(?![A-Za-z0-9_])"
+)
+_LIFECYCLE_BUG = re.compile(
+    r"이중\s*(?:호출|실행|해제|파괴)|두\s*번\s*(?:호출|실행|불리|돌)|중복\s*(?:호출|실행)|재진입|크래시|누수|"
+    r"\b(?:called\s+twice|runs?\s+twice|double[\s-]?(?:call|invok|execut|destroy|free)|re-?entr(?:y|ant)|crash(?:es|ing)?|leak(?:s|ing)?)\b",
+    re.I,
+)
+
+
+def _stage_removal_breaks(repo: Path, cfg: dict, text: str, listed: list[str], until: float) -> list[str]:
+    """Post-answer safety net: if the response outlines a multi-stage removal plan without calling plan_check,
+    verify stage-by-stage dependency order via delorder."""
+    if time.time() > until:
+        return []
+    stages: list[tuple[str, str]] = []
+    cur_id, buf = "", []
+    for line in text[:MAX_TEXT].replace("\r\n", "\n").splitlines():
+        m = _STAGE_HEAD.match(line)
+        if m:
+            if cur_id and buf:
+                stages.append((cur_id, "\n".join(buf)))
+            num = next(g for g in m.groups() if g)
+            cur_id, buf = f"S{num}", [line]
+        elif cur_id:
+            buf.append(line)
+    if cur_id and buf:
+        stages.append((cur_id, "\n".join(buf)))
+    if len(stages) < 2:
+        return []
+    by = answercheck._index(listed)
+    stage_removed: list[tuple[str, list[str]]] = []
+    for sid, body in stages:
+        rem = to_remove(repo, body, by)
+        if rem:
+            stage_removed.append((sid, rem))
+    if len(stage_removed) < 2 or time.time() > until:
+        return []
+    all_gone = list(dict.fromkeys(f for _, fs in stage_removed for f in fs))
+    try:
+        from . import delorder
+        data = repomap.load(repo, cfg)
+        rows = delorder.needs(repo, data, all_gone)
+    except Exception:
+        return []
+    gone_so_far: set[str] = set()
+    breaks: list[str] = []
+    for sid, fs in stage_removed[:-1]:
+        gone_so_far.update(fs)
+        bad = delorder.broken(rows, gone_so_far)
+        if bad:
+            sample = ", ".join(f"`{os.path.basename(u)}:{no}` → `{os.path.basename(dep)}`" for u, (no, dep) in list(bad.items())[:2])
+            breaks.append(f"{sid}: {sample}")
+    return breaks
+
+
+def _engine_lifecycle_unverified(text: str, opened: Opened | None) -> list[str]:
+    """Flag engine lifecycle double-call/crash assertions made without any recorded engine source read/lookup."""
+    if opened is None or opened.unsure or opened.engine_checked:
+        return []
+    hits: list[str] = []
+    for block, title, section in _rows(text):
+        if _UNTOUCHED_SECTION.match(section):
+            continue
+        for s in ([block] if block == title else SENTENCE.split(block)):
+            if _LIFECYCLE_BUG.search(s) and not re.search(r"막고\s*있|방지|차단|이미\s*가드|already\s+guard|prevents?\s+re-?entr", s, re.I):
+                for m in _ENGINE_LIFECYCLE.finditer(s):
+                    if m.group(0) not in hits:
+                        hits.append(m.group(0))
+    return hits
+
+
 def note(text: str, repo: Path, cfg: dict, opened: Opened | None, whole: bool, seconds: float) -> str | None:
     """Facts for the reader of a plan that was written in the chat. whole: the question was about the whole structure."""
     until = time.time() + seconds
-    if config.load(repo).get("answer_check") in ("off", False) or folder.is_plain(repo):
+    if config.load(repo).get("answer_check") in ("off", False):
         return None
-    listed = tracked(repo)
+    listed = _repo_files(repo)
     parts: list = []
     if opened is not None and not opened.unsure:
         rows = unopened(repo, to_change(text), opened, answercheck._index(listed))
@@ -769,7 +1017,7 @@ def note(text: str, repo: Path, cfg: dict, opened: Opened | None, whole: bool, s
             parts.append(t("claims.noneopened", len(code)))
         elif len(rest) * 2 > len(top):
             parts.append(t("claims.biggest", len(top), len(rest), _some(rest)))
-    facts = asset_facts(repo, text, until - 0.4)
+    facts = asset_facts(repo, text, until - 0.4, cfg=cfg)
     if facts:
         used = sorted(facts["users"].items(), key=lambda kv: -len(kv[1]))
         if used:
@@ -782,6 +1030,12 @@ def note(text: str, repo: Path, cfg: dict, opened: Opened | None, whole: bool, s
             parts.append(t("claims.assets.none", len(facts["types"]), facts["of"]))
     for n, places in code_facts(repo, cfg, text, until - 0.4):
         parts.append(t("claims.code", n, _some(places)))
+    order_breaks = _stage_removal_breaks(repo, cfg, text, listed, until - 0.3)
+    if order_breaks:
+        parts.append(t("claims.delorder", len(order_breaks), "; ".join(order_breaks[:4])))
+    eng_hits = _engine_lifecycle_unverified(text, opened)
+    if eng_hits:
+        parts.append(t("claims.engine", ", ".join("`%s`" % x for x in eng_hits[:4])))
     if not parts:
         return None
     return t("claims.head") + "\n" + "\n".join("- " + p for p in parts)

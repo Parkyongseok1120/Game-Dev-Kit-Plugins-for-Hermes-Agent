@@ -21,6 +21,7 @@ Every hook keeps its own time budget and never fails the user's work.
 """
 import argparse
 import importlib
+import importlib.util
 import json
 import logging
 import os
@@ -33,6 +34,33 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 _HERE = Path(__file__).resolve().parent
+
+
+def _load_sibling(stem):
+    """Load a sibling module next to this __init__.py (works under both package import and spec_from_file_location)."""
+    mod_name = f"{__name__}._{stem}"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, str(_HERE / f"{stem}.py"))
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_schemas = _load_sibling("tool_schemas")
+_slash = _load_sibling("slash_cmds")
+DEV_STATUS = _schemas.DEV_STATUS
+REPO_MAP = _schemas.REPO_MAP
+CODE_IMPACT = _schemas.CODE_IMPACT
+SYMBOL_REFS = _schemas.SYMBOL_REFS
+SHARED_STATE = _schemas.SHARED_STATE
+UE_LOG_TAIL = _schemas.UE_LOG_TAIL
+PLAN_CHECK = _schemas.PLAN_CHECK
+SHORT = _slash.SHORT
+NO_REPO_ARG = _slash.NO_REPO_ARG
+PLAIN_OK = _slash.PLAIN_OK
+_dev_argv = _slash.dev_argv
 
 
 def _load_kit():
@@ -80,6 +108,7 @@ _ctx = None
 _lock = threading.Lock()
 _pending = {}            # tool_call_id -> [(repo, gate result, decision)]: read back by transform_tool_result
 _edit_paths = {}         # tool_call_id -> (repo, path, optional warn text): post-edit quicklint/warn
+_term_writes = {}        # tool_call_id -> (repo, [(path, (mtime_ns, size) | None)]): post-terminal quicklint/includes
 _fresh = set()           # conversations that just started
 _refused = {}            # session id -> True: Hermes refused a delete in it
 _opened = {}             # session id -> claims.Opened: the files this conversation has looked into
@@ -88,6 +117,9 @@ _hinted = {}             # session id -> the kinds of hints it has had
 _errors = []             # the kit's own recent errors: (time, hook, text)
 _cwd_of = {}             # session_id -> workspace seen during a turn: /dev commands get no cwd scope from Hermes
 _turns = {}              # turn_id (or session_id) -> what this turn did: {"review": bool, "checked": str, "folders": [...]}
+_repo_size_cache = {}    # repo str -> (ts, is_small)
+_SMALL_SRC_MAX = 35
+_GAME_ASSET_EXTS = (".uasset", ".umap", ".prefab", ".unity", ".asset", ".tscn", ".tres")
 TERMINAL = "terminal"
 EDIT_TOOLS = frozenset({"write_file", "patch", "edit_file"})
 
@@ -189,6 +221,30 @@ def _target_path(args, task_id, session_id):
     return p
 
 
+def _file_sig(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _snapshot_term_writes(tool_call_id, command, folder, repo, code=False):
+    if not tool_call_id or not command:
+        return
+    try:
+        paths = editguard.written_source_paths(command, folder, code=code)
+        if not paths:
+            return
+        snaps = [(p, _file_sig(p)) for p in paths]
+        with _lock:
+            _term_writes[tool_call_id] = (repo, snaps)
+            while len(_term_writes) > 100:
+                _term_writes.pop(next(iter(_term_writes)))
+    except Exception as exc:
+        _note_error("pre_tool_call term_writes", exc)
+
+
 # ------------------------------------------------------------------ hooks
 def on_pre_tool_call(tool_name="", args=None, task_id="", session_id="", tool_call_id="", **kwargs):
     if tool_name in EDIT_TOOLS:
@@ -219,10 +275,26 @@ def on_pre_tool_call(tool_name="", args=None, task_id="", session_id="", tool_ca
         return None
 
     if tool_name == "execute_code" and isinstance(args, dict) and isinstance(args.get("code"), str):
-        note = _delete_check(args["code"], lambda: _session_folder(task_id, session_id), session_id, code=True)
+        code_body = args["code"]
+        base_dir = _session_folder(task_id, session_id)
+        repo = _repo_of(base_dir)
+        cfg = _load_cfg(repo)
+        eg = None
+        try:
+            eg = editguard.check_code(code_body, base_dir, cfg)
+        except Exception as exc:
+            _note_error("pre_tool_call edit_code", exc)
+        if eg is not None and eg["action"] in ("block", "approve"):
+            return {k: eg[k] for k in ("action", "message", "rule_key") if k != "rule_key" or eg["action"] == "approve"}
+        if eg is not None:
+            _keep(tool_call_id, [(None, None, {"message": eg["message"]})])
+        note = _delete_check(code_body, lambda: base_dir, session_id, code=True)
         if note and note["action"] == "warn":
             _keep(tool_call_id, [(None, None, {"message": note["message"]})])
-        return note if note and note["action"] != "warn" else None
+        if note and note["action"] != "warn":
+            return note
+        _snapshot_term_writes(tool_call_id, code_body, base_dir, repo, code=True)
+        return None
 
     if tool_name != TERMINAL or not isinstance(args, dict):
         return None
@@ -235,10 +307,11 @@ def on_pre_tool_call(tool_name="", args=None, task_id="", session_id="", tool_ca
     if note:
         _keep(tool_call_id, [(None, None, {"message": note["message"]})])
     note = None
+    cmd_folder = None
     if editguard.may_write(command):
         try:
-            folder = _command_folder(args, task_id)
-            eg = editguard.check_command(command, folder, _load_cfg(_repo_of(folder)))
+            cmd_folder = _command_folder(args, task_id)
+            eg = editguard.check_command(command, cmd_folder, _load_cfg(_repo_of(cmd_folder)))
             if eg is not None and eg["action"] in ("block", "approve"):
                 return {k: eg[k] for k in ("action", "message", "rule_key") if k != "rule_key" or eg["action"] == "approve"}
             note = eg["message"] if eg else None
@@ -246,6 +319,10 @@ def on_pre_tool_call(tool_name="", args=None, task_id="", session_id="", tool_ca
             _note_error("pre_tool_call edit", exc)
     if note:
         _keep(tool_call_id, [(None, None, {"message": note})])
+    if any(tok in command for tok in (">", "tee", "sed", "perl", "Set-Content", "Add-Content", "Out-File", "write_text", "write_bytes", "writeFile", "open(")):
+        if cmd_folder is None:
+            cmd_folder = _command_folder(args, task_id)
+        _snapshot_term_writes(tool_call_id, command, cmd_folder, _repo_of(cmd_folder), code=False)
     if not (gate.mentions_commit(command) or gate.may_alias(command)):
         return None                                   # the common case: plain string checks only
     try:
@@ -541,7 +618,9 @@ def on_transform_llm_output(response_text="", session_id="", turn_id="", **kwarg
             started = time.monotonic()
             notes.append(answercheck.note(response_text, folders[:20], review, turn.get("checked") or ""))
             if plan:
-                repo = _repo_of(base) or answercheck.pick_repo(folders[:20], answercheck.citations(response_text))[0]
+                repo = (_repo_of(base)
+                        or answercheck.pick_repo(folders[:20], answercheck.citations(response_text))[0]
+                        or _tool_repo("", "", session_id, plain=True)[0])
                 if repo is not None:
                     notes.append(claims.note(response_text, repo, cfg, _opened_of(session_id), bool(turn.get("whole")),
                                              _budget(cfg) - (time.monotonic() - started) - 0.3))
@@ -588,11 +667,12 @@ def _tool_notes(tool_name, result, tool_call_id):
         return None
     with _lock:
         kept = _pending.pop(tool_call_id, None)
-    if not kept:
+        tw = _term_writes.pop(tool_call_id, None)
+    if not kept and not tw:
         return None
     try:
         notes = []
-        for repo, res, decision in kept:
+        for repo, res, decision in (kept or ()):
             if res is None or res["findings"]:
                 notes.append(decision["message"])
             if res is None or _exit_code(result) != 0:
@@ -600,6 +680,23 @@ def _tool_notes(tool_name, result, tool_call_id):
             done = anchor.commit_passed(repo, res)
             if done:
                 notes.append(t("hook.task_done", done["id"], done["id"]))
+        if tw:
+            tw_repo, snaps = tw
+            cfg = _load_cfg(tw_repo)
+            checked = 0
+            for path, before in snaps:
+                if checked >= 5:
+                    break
+                after = _file_sig(path)
+                if after is None or after == before:
+                    continue
+                checked += 1
+                ql = quicklint.check_file(path, cfg)
+                if ql:
+                    notes.append(ql)
+                inc = includes.check_file(path, cfg)
+                if inc:
+                    notes.append(inc)
         if not notes:
             return None
         text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
@@ -674,6 +771,34 @@ def _know_files(session_id, task_id, user_message, history):
         got.pasted(user_message, folder)              # code that came with the question
 
 
+def _is_small_repo(repo):
+    """True for small non-game-engine repos (<35 source files, 0 game assets, no UE/Unity/Godot markers).
+    Game-engine repos always keep full hints because binary/GUID/scene asset refs matter even in small projects."""
+    key = str(repo)
+    now = time.monotonic()
+    with _lock:
+        hit = _repo_size_cache.get(key)
+        if hit and now - hit[0] < 60.0:
+            return hit[1]
+    try:
+        repomap_mod = _m("repomap")
+        profiles_mod = _m("profiles")
+        listed = rootfinder.files(Path(repo)) if rootfinder.is_plain(Path(repo)) else gitio.tracked(Path(repo))
+        if profiles_mod.detect(listed) is not None:
+            small = False
+        else:
+            src_n = sum(1 for f in listed if repomap_mod.language(f) and not repomap_mod._skipped(f))
+            asset_n = sum(1 for f in listed if f.lower().endswith(_GAME_ASSET_EXTS))
+            small = src_n < _SMALL_SRC_MAX and asset_n == 0
+    except Exception:
+        small = False
+    with _lock:
+        _repo_size_cache[key] = (now, small)
+        while len(_repo_size_cache) > 50:
+            _repo_size_cache.pop(next(iter(_repo_size_cache)))
+    return small
+
+
 def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=False, turn_id="", **kwargs):
     try:
         try:
@@ -699,7 +824,9 @@ def on_pre_llm_call(session_id="", task_id="", user_message="", is_first_turn=Fa
             box["text"] = anchor.reminder(repo, cfg, session_id, first)
             if started:
                 box["started"] = t("hook.started", started["id"], started["sheet"])
-            box["refs"] = refs.hint(user_message, _hints_of(session_id)) if isinstance(user_message, str) else None
+            sr_mode = cfg.get("small_repo_hints", "auto")
+            is_small = (sr_mode == "off") or (sr_mode == "auto" and _is_small_repo(repo))
+            box["refs"] = refs.hint(user_message, _hints_of(session_id), small_repo=is_small) if isinstance(user_message, str) else None
             asks = refs.about(user_message) if isinstance(user_message, str) else {}
             if first:
                 box["handoff"] = handoff.take_for_new_session(repo)
@@ -738,24 +865,6 @@ def on_transform_terminal_output(command="", output="", returncode=0, session_id
 
 
 # ------------------------------------------------------------------ the tools
-DEV_STATUS = {
-    "name": "dev_status",
-    "description": (
-        "Facts about the current development work, from scripts (not guesses): the task in progress and its "
-        "completion criteria, the last build/test run, the plan in use, and what the commit gate would report if all "
-        "current changes were committed now (weakened tests, conflict markers, secrets, files the task names but "
-        "the change does not touch, ...). Read-only. Call it before committing and before saying work is done."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
-            "gate": {"type": "boolean", "description": "Include the gate preview of the current changes (default true)."},
-        },
-    },
-}
-
-
 def _dev_status(params=None, task_id="", session_id="", **kwargs):
     params = params if isinstance(params, dict) else {}
     try:
@@ -778,111 +887,6 @@ def _dev_status(params=None, task_id="", session_id="", **kwargs):
     except Exception as exc:
         _note_error("dev_status", exc)
         return json.dumps({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}, ensure_ascii=False)
-
-
-REPO_MAP = {
-    "name": "repo_map",
-    "description": (
-        "The structure of the current project, extracted by scripts from the HEAD commit, or from the files themselves "
-        "when the folder is not a git repository (an approximation "
-        "from regular expressions, not a compiler): languages and sizes, build files and entry points, modules and "
-        "the dependencies between them, dependency cycles, hub files, files that change often or together, top-level "
-        "definitions, where the tests are, the build/test commands. view=overview (at most 120 lines) first; "
-        "focus=<file|module|folder> for one part: what it uses, what uses it, what changes with it, "
-        "related tests. view=module lists modules and the links between them (default limit 40). view=cycles (default 30) "
-        "and view=hotspots (default 25 per section) return top entries; pass limit to adjust. Read-only."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "focus": {"type": "string", "description": "A file, module or folder of the repository: show that part only."},
-            "view": {"type": "string", "enum": ["overview", "module", "cycles", "hotspots"],
-                     "description": "Default overview (or the focus when focus is given)."},
-            "limit": {"type": "integer", "description": "Max items per section for hotspots (default 25), cycles (default 30), or module (default 40)."},
-            "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
-        },
-    },
-}
-CODE_IMPACT = {
-    "name": "code_impact",
-    "description": (
-        "Before changing a symbol (function, type, field, RPC ...) or a file: every place to look at, as file:line. "
-        "Definitions and declarations, uses in code and in tests apart (hits in comments and strings left out), the "
-        "files that include or import the defining files, files that changed together with them, marks that make it "
-        "visible to other code, the engine, the editor or the network (exported, public header, virtual, serialized, "
-        "Unreal UPROPERTY/UFUNCTION replication and RPC, Unity SerializeField, Godot @export), and related tests. "
-        "Before a plan that removes several files or types: remove=[all of them] in one call gives what outside the list "
-        "still uses them, the assets that use them, and an order of removal in which every build in between passes. Read-only."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "target": {"type": "string", "description": "A symbol (Name, Class::Name, Type.Name) or a tracked file path. Use this or remove."},
-            "remove": {"type": "array", "items": {"type": "string"},
-                       "description": "Everything that is to be removed together: file paths, folders or type names. Use this or target."},
-            "limit": {"type": "integer", "description": "Most place lines to list; past that, counts per file. Default 35."},
-            "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
-        },
-    },
-}
-SYMBOL_REFS = {
-    "name": "symbol_refs",
-    "description": (
-        "Every place a name is referred to, so that 'unused', 'never called' and 'nothing references it' are checked, "
-        "not guessed: definitions, uses in code and in tests (comments and strings left out), lines that include or import "
-        "a file, and engine assets and data files (.uasset/.umap, Unity .prefab/.asset, Godot .tscn/.tres, "
-        "json/ini/yaml). Several names in `targets` cost about as much as one and give one line each: use that instead of "
-        "a loop or a script of your own. Give a folder or file as target to see what outside it uses the definitions "
-        "inside (before deleting a Legacy folder). Ends with a conclusion. The result is recorded for review check. Read-only."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "target": {"type": "string", "description": "A symbol (Name, Class::Name), the name of a header or script (Name, Name.h), or a folder/file path inside the repository. Lists every place."},
-            "targets": {"type": "array", "items": {"type": "string"},
-                        "description": "Several symbols or paths at once (up to 40): one line per name. Use this or target."},
-            "assets": {"type": "boolean", "description": "Also search asset and data files (default true)."},
-            "full_assets": {"type": "boolean", "description": "Rarely needed. Default false, which already finds every Unreal asset "
-                            "that uses a class, struct or enum. true also looks for text inside string values and HLSL; takes a minute."},
-            "limit": {"type": "integer", "description": "Most lines per group for one target. Default 40."},
-            "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
-        },
-    },
-}
-SHARED_STATE = {
-    "name": "shared_state",
-    "description": (
-        "Who reads and who writes one variable, function by function: a table of file/function, reads, writes by kind "
-        "(assign, increase, decrease, mutating call, by reference) with line numbers, and a note when two or more "
-        "functions do the same kind of write (a timer decremented in two places, a counter two systems both reset). "
-        "Call it for every member or global that more than one system touches before judging state-machine or timing "
-        "code. The result is recorded for review check. Read-only."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "name": {"type": "string", "description": "The variable (Name or Class::Name)."},
-            "where": {"type": "string", "description": "A file or folder to limit the search. Omit for the whole repository."},
-            "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
-        },
-        "required": ["name"],
-    },
-}
-UE_LOG_TAIL = {
-    "name": "ue_log_tail",
-    "description": (
-        "Read-only compact extractor for Unreal Engine Saved/Logs/*.log and Saved/Crashes/*/CrashContext.runtime-xml. "
-        "Reads only the tail of large logs (up to 512 KiB) and pulls Fatal error, Assertion failed, Ensure condition "
-        "failed, ErrorMessage, and key callstack frames in ~25 lines so multi-MB logs never blow up context."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "description": "Unreal project folder, Saved/ folder, or specific .log / CrashContext.runtime-xml file. Omit for the session folder."},
-            "lines": {"type": "integer", "description": "Max error lines to extract (default 25, max 60)."},
-        },
-    },
-}
 
 
 def _ue_log_tail(params=None, task_id="", session_id="", **kwargs):
@@ -992,29 +996,6 @@ def _repo_map(params=None, task_id="", session_id="", **kwargs):
     return _run_tool("repo_map", params, task_id, session_id, work)
 
 
-PLAN_CHECK = {
-    "name": "plan_check",
-    "description": (
-        "Create or check a plan against the repository. With action='new' and title, creates a plan file in ~/.dev-kit "
-        "without running a terminal command (avoids git checkpoint delays). With action='check' (default): pass `plan` "
-        "(label or path) for the full 8-section dev-plan check, or pass `draft` (inline plan text) for a fast check of "
-        "files, line quotes, unused/asset-referenced deletions, and removal build order without needing a saved file. "
-        "ok=false means the plan must be fixed before coding or replying."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "action": {"type": "string", "enum": ["check", "new"],
-                       "description": "Default check. Use new with title to create a plan file without terminal overhead."},
-            "plan": {"type": "string", "description": "The plan's label (as plan new printed it) or the path of its file (for action=check)."},
-            "title": {"type": "string", "description": "Task ID or plan title (for action=new)."},
-            "draft": {"type": "string", "description": "Inline plan text to verify without saving a file or filling all 8 sections (for action=check)."},
-            "repo": {"type": "string", "description": "Absolute path of the project folder (git not required). Omit for the session folder."},
-        },
-    },
-}
-
-
 def _plan_check(params=None, task_id="", session_id="", **kwargs):
     params = params if isinstance(params, dict) else {}
     try:
@@ -1033,6 +1014,8 @@ def _plan_check(params=None, task_id="", session_id="", **kwargs):
             return json.dumps({"ok": True, "path": str(path), "label": label, "text": t("plan.made", path)}, ensure_ascii=False)
 
         draft = params.get("draft")
+        if not (isinstance(draft, str) and draft.strip()) and action == "draft":
+            draft = params.get("text") or params.get("plan")
         if isinstance(draft, str) and draft.strip():
             def work_draft():
                 with _lock:
@@ -1090,74 +1073,13 @@ def _shared_state(params=None, task_id="", session_id="", **kwargs):
 
 
 # ------------------------------------------------------------------ /dev in the chat
-SHORT = {"done": ["task", "done"], "clear": ["task", "clear"]}
-NO_REPO_ARG = ("verdict", "crash")
-PLAIN_OK = ("map", "impact", "refs", "state", "review", "plan", "index")      # these also work on a project folder without git
-
-
-def _dev_argv(raw):
-    raw = (raw or "").strip()
-    first = raw.split(None, 1)
-    if first and first[0].lower() == "handoff" and len(first) == 2 and first[1].strip().lower() not in ("show", "clear"):
-        return ["handoff", "--", first[1].strip()]            # a note is prose: apostrophes and backslashes stay
-    try:
-        words = shlex.split(raw.replace("\\", "/"))
-    except ValueError:                                        # an apostrophe that is no quote
-        words = raw.replace("\\", "/").split()
-    if not words:
-        return ["status"]
-    head = words[0] = words[0].lower()
-    if head in SHORT:
-        return SHORT[head] + words[1:]
-    if head == "task" and len(words) >= 2 and words[1] not in ("start", "show", "done", "clear", "remind", "detect"):
-        return ["task", "start"] + words[1:]
-    if head == "task" and len(words) == 1:
-        return ["task", "show"]
-    if head == "plan" and len(words) == 1:
-        return ["plan", "show"]
-    if head == "plan" and words[1] not in ("new", "check", "use", "show", "list", "clear", "done"):
-        return ["plan", "use"] + words[1:]
-    return words
-
-
 def _dev_command(raw_args="", session_id="", **kwargs):
-    try:
-        if (raw_args or "").strip().lower() in ("help", "-h", "--help", "?"):
-            return t("dev.help")
-        argv = _dev_argv(raw_args)
-        folder = _command_session_folder(session_id)
-        options = argv[:argv.index("--")] if "--" in argv else argv
-        if argv[0] != "verdict" and not any(a == "--repo" or a.startswith("--repo=") for a in options):
-            if argv[0] not in NO_REPO_ARG + PLAIN_OK and _repo_of(folder) is None:
-                return "[dev-kit] " + _why_norepo(folder)
-            argv = argv[:1] + ["--repo", folder] + argv[1:]
-        box = {}
-
-        def work():
-            box["out"] = cli.run_captured(argv)
-        _, err = gate.run_budgeted(work, 120.0)
-        if err == "timeout":                                  # the thread goes on: a long build still ends in a record
-            return t("dev.still")
-        if err:
-            return "[dev-kit] %s" % err
-        code, text = box["out"]
-        if argv[0] == "status":
-            with _lock:
-                recent = list(_errors[-3:])
-            for line in config.problems(_repo_of(folder)):
-                text += "\n  ! " + line
-            if recent:
-                text += "\n" + "\n".join("  ! %s %s: %s" % e for e in recent)
-        return text or ("exit %d" % code)
-    except Exception as exc:
-        _note_error("/dev", exc)
-        return "[dev-kit] %s: %s" % (type(exc).__name__, exc)
+    return _slash.run_dev_command(sys.modules[__name__], raw_args=raw_args, session_id=session_id)
 
 
 # ------------------------------------------------------------------ hermes dev-kit ...
 def _cli_setup(parser):
-    parser.add_argument("words", nargs=argparse.REMAINDER, help="the same as python -m devkit ... (gate, task, status, config, ...)")
-    parser.set_defaults(func=_cli_run)
+    _slash.cli_setup(parser, _cli_run)
 
 
 def _cli_run(args):

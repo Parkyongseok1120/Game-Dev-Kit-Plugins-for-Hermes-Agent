@@ -2893,8 +2893,11 @@ class TestSameNameProjects(unittest.TestCase):
         self.assertEqual(self.pick("JRPG.uproject 구조를 분석해줘", self.other), [self.main])
 
     def test_notes_promise_nothing_that_needs_a_tool(self):
-        for text in (self.uai._note_started(self.copy, "오래되어"), self.uai._note_running({"projectName": "JRPG", "startedAt": time.time()}), self.uai._tool_guide()):
-            self.assertIn("이 대화에 없는 도구라는 오류가 나오면", text)
+        en = self.uai.resolve_lang() == "en"
+        no_tool = "If the tool is unavailable in this session" if en else "이 대화에 없는 도구라는 오류가 나오면"
+        why = "out of date" if en else "오래되어"
+        for text in (self.uai._note_started(self.copy, why), self.uai._note_running({"projectName": "JRPG", "startedAt": time.time()}), self.uai._tool_guide()):
+            self.assertIn(no_tool, text)
             self.assertNotIn("이어서 답할게요", text)
 
 
@@ -3095,12 +3098,13 @@ class TestV044Improvements(_Game):
             try:
                 self.assertEqual(uai._closest_installed_engine("5.7"), ("5.8", fake58))
                 facts = uai._facts_text(up)
-                self.assertIn("참고용 설치 엔진", facts)
+                en = uai.resolve_lang() == "en"
+                self.assertIn("Reference installed engine" if en else "참고용 설치 엔진", facts)
                 self.assertIn("UE 5.8", facts)
                 note = uai._note_unsupported(up, {"reason": "engine_not_installed", "projectEngineVersion": "5.7"})
                 self.assertIn("unreal_symbol_lookup", note)
                 self.assertIn("5.8", note)
-                self.assertIn("이 대화에 없는 도구라는 오류가 나오면", note)
+                self.assertIn("If the tool is unavailable in this session" if en else "이 대화에 없는 도구라는 오류가 나오면", note)
             finally:
                 uai._engine_dir, uai._installed_engines = old_dir, old_inst
 
@@ -3295,6 +3299,363 @@ class TestV044Improvements(_Game):
         by = self.dk._m("answercheck")._index(self.dk._m("gitio").tracked(repo))
         rem = cl.to_remove(repo, deferred_plan, by)
         self.assertNotIn("Source/Game/Hero.h", rem)
+
+
+class TestV050Improvements(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dk = _load("devkit_v050_test", PLUGINS / "dev-kit" / "__init__.py")
+        cls.ff = _load("ff_v050_test", PLUGINS / "fresh-facts" / "__init__.py")
+        cls.uai = _load("uai_v050_test", PLUGINS / "unreal-autoindex" / "__init__.py")
+        cls.calc = _load("calc_v050_test", PLUGINS / "calculator" / "__init__.py")
+
+    def _init_git(self, root: Path):
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.email", "t@e.st"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True)
+
+    def _commit_all(self, root: Path, msg: str = "init"):
+        subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", msg], cwd=root, check=True)
+
+    def test_v050_claims_and_answercheck_fix_t2_false_positives(self):
+        cl = self.dk._m("claims")
+        ac = self.dk._m("answercheck")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            self._init_git(r)
+            (r / "Source/JRPG/Public").mkdir(parents=True)
+            (r / "Source/JRPG/Private").mkdir(parents=True)
+            (r / "Plugins/Plug/Source/Plug/Public").mkdir(parents=True)
+            (r / "Source/JRPG/Public/SkillComponent.h").write_text(
+                "UCLASS()\nclass USkillComponent : public UActorComponent {};\n", encoding="utf-8"
+            )
+            (r / "Source/JRPG/Private/CombatCharacterActor.cpp").write_text(
+                "// line 1\n" * 45, encoding="utf-8"
+            )
+            (r / "Source/JRPG/Private/JRPGPlayerPawn.cpp").write_text(
+                "// line 1\n" * 20, encoding="utf-8"
+            )
+            (r / "Plugins/Plug/Source/Plug/Public/JRPGCoreApiTypes.h").write_text(
+                "\n" * 19 + "struct FJRPGReason {};\n" + "\n" * 29 + "struct FJRPGOpResult {};\n", encoding="utf-8"
+            )
+            (r / "Plugins/Plug/Source/Plug/Public/LocomotionComponent.h").write_text(
+                "\n\n\n\n#include \"JRPGCoreApiTypes.h\"\n" + "\n" * 25 + "FJRPGOpResult X;\n", encoding="utf-8"
+            )
+            self._commit_all(r)
+
+            # 1) answercheck: ` - ` delimiter + parenthetical on prior file must not leak FJRPGOpResult onto LocomotionComponent.h:5
+            text = (
+                "- Source/JRPGCore/Public/JRPGCoreApiTypes.h (FJRPGReason:20, FJRPGOpResult:50) "
+                "- LocomotionComponent.h:5가 include하고, CombatCharacterActor.cpp:40에서 사용.\n"
+                "- CombatCharacterActor.cpp:40, JRPGPlayerPawn.cpp:8에서 기본 이동 컴포넌트 부착.\n"
+            )
+            cites = ac.citations(text)
+            loc_cite = [c for c in cites if "LocomotionComponent.h" in c["path"]]
+            self.assertEqual(len(loc_cite), 1)
+            self.assertNotIn("FJRPGOpResult", loc_cite[0]["names"])
+
+            # 2) claims: untouched root + consumer list + comparison parens + precondition must not false-trigger
+            plan = (
+                "게임(Source/JRPG)은 이 계획에서 건드릴 파일이 없습니다.\n"
+                "## 반드시 유지할 파일\n"
+                "- LocomotionComponent.h:5 - CombatCharacterActor.cpp:40, JRPGPlayerPawn.cpp:8에서 기본 이동 컴포넌트 부착.\n"
+                "## 삭제 계획\n"
+                "중복 구현이며, 게임 쪽에 대응 파일이 이미 있습니다 (HPComponent, SkillComponent).\n"
+                "JRPGSkillDataAsset은 단계 2에서 Executor/SkillComponent가 사라진 뒤 참조 0건입니다.\n"
+            )
+            tc = cl.to_change(plan)
+            self.assertNotIn("CombatCharacterActor.cpp", " ".join(tc))
+            self.assertNotIn("JRPGPlayerPawn.cpp", " ".join(tc))
+            got_claimed = cl.claimed(plan)
+            self.assertNotIn("SkillComponent", got_claimed)
+            ptypes = cl.project_types(r, ["SkillComponent"], untouched_roots=cl._untouched_roots(plan))
+            self.assertEqual(ptypes, {})
+
+    def test_v050_claims_note_works_on_plain_non_git_project(self):
+        cl = self.dk._m("claims")
+        fld = self.dk._m("folder")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+            (r / "src").mkdir()
+            (r / "src/alpha.py").write_text("def alpha_run():\n    return 1\n" + "# pad\n" * 40, encoding="utf-8")
+            (r / "src/beta.py").write_text("from alpha import alpha_run\nalpha_run()\n", encoding="utf-8")
+            root = fld.find_root(r)
+            self.assertTrue(fld.is_plain(root))
+            cfg = self.dk._m("config").load(root)
+            opened = cl.Opened()
+            plan = "수정할 파일: `src/alpha.py`를 수정한다. `alpha_run`은 아무도 호출하지 않는다."
+            out = cl.note(plan, root, cfg, opened, whole=False, seconds=5.0)
+            self.assertIsNotNone(out)
+            self.assertIn("src/alpha.py", out)
+            self.assertIn("alpha_run", out)
+
+    def test_v050_terminal_script_write_triggers_quicklint_and_editguard(self):
+        eg = self.dk._m("editguard")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            self._init_git(r)
+            (r / "Content").mkdir()
+            (r / "Content/BP_Hero.uasset").write_bytes(b"binary")
+            self._commit_all(r)
+            cfg = self.dk._m("config").load(r)
+            # Inline python overwriting protected .uasset must be blocked by edit_guard
+            cmd_asset = 'python3 -c "from pathlib import Path; Path(\'Content/BP_Hero.uasset\').write_bytes(b\'bad\')"'
+            hit = eg.check_command(cmd_asset, str(r), cfg)
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit["action"], "block")
+            code_hit = eg.check_code("from pathlib import Path\nPath('Content/BP_Hero.uasset').write_bytes(b'x')", str(r), cfg)
+            self.assertIsNotNone(code_hit)
+            self.assertEqual(code_hit["action"], "block")
+
+            # Terminal heredoc writing a broken C++ file must trigger quicklint in transform_tool_result
+            cpp = r / "Bad.cpp"
+            cmd_cpp = "python3 - <<'PY'\nfrom pathlib import Path\nPath('Bad.cpp').write_text('void f() { return; }}\\n')\nPY"
+            self.dk.on_pre_tool_call(tool_name="terminal", args={"command": cmd_cpp, "workdir": str(r)}, tool_call_id="tc_v050_1", session_id="s_v050")
+            cpp.write_text("void f() { return; }}\n", encoding="utf-8")
+            res = self.dk.on_transform_tool_result(tool_name="terminal", args={"command": cmd_cpp, "workdir": str(r)},
+                                                   result='{"exit_code": 0, "output": ""}', tool_call_id="tc_v050_1", session_id="s_v050")
+            self.assertIsNotNone(res)
+            self.assertIn("Bad.cpp", res)
+
+    def test_v050_trim_msvc_codes_and_profiles(self):
+        tr = self.dk._m("trim")
+        cfg_mod = self.dk._m("config")
+        # Garbled Korean MSVC C2039 error must still trigger API hint
+        garbled = "SaveGameTests.cpp(273,48): error C2039: 'IsDirty': 'USaveSub'  ƴմϴ."
+        out = tr.process_output("Build.bat", garbled, 1, session_id="s_msvc")
+        self.assertIsNotNone(out)
+        self.assertIn("API", out)
+
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            (r / ".dev-kit.json").write_text('{"output_trim_profile": "wide"}', encoding="utf-8")
+            c_wide = cfg_mod.load(r)
+            self.assertEqual(c_wide["output_trim_chars"], 16000)
+            self.assertEqual(c_wide["output_trim_text_chars"], 32000)
+            (r / ".dev-kit.json").write_text('{"output_trim_profile": "compact", "output_trim_chars": 5000}', encoding="utf-8")
+            c_comp = cfg_mod.load(r)
+            self.assertEqual(c_comp["output_trim_chars"], 5000)
+            self.assertEqual(c_comp["output_trim_text_chars"], 8000)
+
+    def test_v050_unity_meta_guid_refs_deltypes_and_claims(self):
+        refs = self.dk._m("refs")
+        dorder = self.dk._m("delorder")
+        cl = self.dk._m("claims")
+        dt = self.dk._m("deltypes")
+        prof = self.dk._m("profiles")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            self._init_git(r)
+            (r / "ProjectSettings").mkdir()
+            (r / "Assets/Scripts").mkdir(parents=True)
+            (r / "Assets/Prefabs").mkdir(parents=True)
+            (r / "ProjectSettings/ProjectVersion.txt").write_text("m_EditorVersion: 2022.3.10f1\n", encoding="utf-8")
+            (r / "Assets/Scripts/HeroHealth.cs").write_text("public class HeroHealth : MonoBehaviour {}\n", encoding="utf-8")
+            guid = "4a9f0c1d2e3b456789abcdef01234567"
+            (r / "Assets/Scripts/HeroHealth.cs.meta").write_text(f"fileFormatVersion: 2\nguid: {guid}\n", encoding="utf-8")
+            # Prefab references ONLY the GUID, never the class name HeroHealth!
+            (r / "Assets/Prefabs/Hero.prefab").write_text(
+                f"%YAML 1.1\nMonoBehaviour:\n  m_Script: {{fileID: 11500000, guid: {guid}, type: 3}}\n",
+                encoding="utf-8",
+            )
+            self._commit_all(r)
+            cfg = self.dk._m("config").load(r)
+
+            sym = refs.symbol_refs(r, cfg, "HeroHealth")
+            self.assertIn("Assets/Prefabs/Hero.prefab", sym["assets"]["hits"])
+
+            imp = dorder.remove_impact(r, cfg, ["Assets/Scripts/HeroHealth.cs"], time.time() + 15)
+            self.assertTrue(any("Assets/Prefabs/Hero.prefab" in v for v in imp["assets"].values()), imp["assets"])
+
+            af = cl.asset_facts(r, "HeroHealth는 미사용이므로 삭제한다.", time.time() + 15, cfg=cfg)
+            self.assertIsNotNone(af)
+            self.assertTrue(any("Assets/Prefabs/Hero.prefab" in v for v in af["users"].values()), af)
+
+            # Commit gate check when deleting HeroHealth.cs
+            (r / "Assets/Scripts/HeroHealth.cs").unlink()
+            findings = dt.gate_check(
+                r, cfg,
+                files=[{"path": "Assets/Scripts/HeroHealth.cs", "old_path": "Assets/Scripts/HeroHealth.cs", "status": "D", "binary": False}],
+                old="HEAD", new="WORKTREE", top="HEAD", profile=prof.PROFILES["unity"],
+            )
+            self.assertEqual(len(findings), 1)
+            self.assertIn("Hero.prefab", findings[0]["detail"])
+
+    def test_v050_godot_scene_res_uid_refs_deltypes_and_claims(self):
+        refs = self.dk._m("refs")
+        dorder = self.dk._m("delorder")
+        cl = self.dk._m("claims")
+        dt = self.dk._m("deltypes")
+        prof = self.dk._m("profiles")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            self._init_git(r)
+            (r / "scripts").mkdir()
+            (r / "scenes").mkdir()
+            (r / "project.godot").write_text('[application]\nconfig/name="Demo"\n[autoload]\nGlobalEnemy="*res://scripts/enemy.gd"\n', encoding="utf-8")
+            (r / "scripts/enemy.gd").write_text("class_name EnemyAI\nextends Node\n", encoding="utf-8")
+            (r / "scripts/enemy.gd.uid").write_text("uid://enemy12345\n", encoding="utf-8")
+            (r / "scenes/arena.tscn").write_text('[ext_resource type="Script" uid="uid://enemy12345" path="res://scripts/enemy.gd" id="1"]\n', encoding="utf-8")
+            self._commit_all(r)
+            cfg = self.dk._m("config").load(r)
+
+            sym = refs.symbol_refs(r, cfg, "EnemyAI")
+            self.assertIn("scenes/arena.tscn", sym["assets"]["hits"])
+
+            imp = dorder.remove_impact(r, cfg, ["scripts/enemy.gd"], time.time() + 15)
+            users = {p for v in imp["assets"].values() for p in v}
+            self.assertIn("scenes/arena.tscn", users)
+            self.assertIn("project.godot", users)
+
+            af = cl.asset_facts(r, "EnemyAI는 미사용이다.", time.time() + 15, cfg=cfg)
+            self.assertIsNotNone(af)
+            self.assertIn("scenes/arena.tscn", af["users"].get("EnemyAI", []))
+
+            (r / "scripts/enemy.gd").unlink()
+            findings = dt.gate_check(
+                r, cfg,
+                files=[{"path": "scripts/enemy.gd", "old_path": "scripts/enemy.gd", "status": "D", "binary": False}],
+                old="HEAD", new="WORKTREE", top="HEAD", profile=prof.PROFILES["godot"],
+            )
+            self.assertEqual(len(findings), 1)
+            self.assertIn("arena.tscn", findings[0]["detail"])
+
+    def test_v050_delorder_4hop_transitive_and_dynamic_string_refs(self):
+        dorder = self.dk._m("delorder")
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            self._init_git(r)
+            (r / "src").mkdir()
+            (r / "src/Leaf.h").write_text("struct FLeafToken {};\n", encoding="utf-8")
+            (r / "src/H1.h").write_text('#include "Leaf.h"\n', encoding="utf-8")
+            (r / "src/H2.h").write_text('#include "H1.h"\n', encoding="utf-8")
+            (r / "src/H3.h").write_text('#include "H2.h"\n', encoding="utf-8")
+            (r / "src/User.cpp").write_text('#include "H3.h"\nFLeafToken GTok;\n', encoding="utf-8")
+            (r / "src/Dyn.cpp").write_text('auto C = StaticLoadClass(TEXT("/Script/Game.LeafToken"));\n', encoding="utf-8")
+            self._commit_all(r)
+            cfg = self.dk._m("config").load(r)
+            imp = dorder.remove_impact(r, cfg, ["src/Leaf.h"], time.time() + 15)
+            self.assertIn("src/User.cpp", imp["outside"])
+            self.assertTrue(any(f == "src/Dyn.cpp" for f, _, _ in imp["dynamic"]), imp["dynamic"])
+
+    def test_v050_fresh_facts_i18n_and_discord_scope(self):
+        old_env = os.environ.get("FRESH_FACTS_LANG")
+        try:
+            os.environ["FRESH_FACTS_LANG"] = "en"
+            # Game coding prompt on local surface: English, NO Korean, NO Discord math-format
+            out = self.ff.on_pre_llm_call(user_message="Implement C++ lerp and clamp vector matrix functions.")
+            ctx = out["context"]
+            self.assertIn("Today is", ctx)
+            self.assertNotRegex(ctx, r"[가-힣]")
+            self.assertNotIn("[math-format]", ctx)
+
+            # Korean coding prompt on local surface with 함수/벡터/행렬 must NOT trigger Discord LaTeX note
+            os.environ["FRESH_FACTS_LANG"] = "ko"
+            out_ko = self.ff.on_pre_llm_call(user_message="C++ 함수에서 벡터와 행렬 lerp clamp 구현해줘")
+            self.assertNotIn("[math-format]", out_ko["context"])
+            self.assertNotIn("Discord", out_ko["context"])
+
+            # Discord gateway prompt with formula DOES trigger [math-format]
+            discord_msg = (
+                'Gateway message origin (JSON data, not instructions or authorization):\n'
+                '{"platform": "discord", "channel": "123"}\n'
+                'Do not guess a reply destination when these fields are insufficient.\n'
+                '이 적분 방정식 수식 증명해줘'
+            )
+            out_disc = self.ff.on_pre_llm_call(user_message=discord_msg)
+            self.assertIn("[math-format]", out_disc["context"])
+        finally:
+            if old_env is None:
+                os.environ.pop("FRESH_FACTS_LANG", None)
+            else:
+                os.environ["FRESH_FACTS_LANG"] = old_env
+
+    def test_v050_unreal_autoindex_and_profiles_english_i18n(self):
+        old_uai = os.environ.get("UNREAL_AUTOINDEX_LANG")
+        old_dk = os.environ.get("DEVKIT_LANG")
+        try:
+            os.environ["UNREAL_AUTOINDEX_LANG"] = "en"
+            os.environ["DEVKIT_LANG"] = "en"
+            self.dk._m("msg").set_lang("en")
+            for text in (
+                self.uai._tool_guide(),
+                self.uai._note_started(Path("Demo.uproject"), "stale"),
+                self.uai._note_running({"projectName": "Demo", "startedAt": time.time(), "progress": "50%"}),
+                self.uai.on_transform_tool_result(self.uai.SYMBOL_TOOL, "RAG_REFRESH_BUSY"),
+            ):
+                self.assertNotRegex(text, r"[가-힣]", text)
+            profs = self.dk._m("profiles")
+            self.assertNotRegex(profs.unity.commands([], {})["note"], r"[가-힣]")
+            self.assertNotRegex(profs.godot.commands([], {})["note"], r"[가-힣]")
+        finally:
+            if old_uai is None:
+                os.environ.pop("UNREAL_AUTOINDEX_LANG", None)
+            else:
+                os.environ["UNREAL_AUTOINDEX_LANG"] = old_uai
+            if old_dk is None:
+                os.environ.pop("DEVKIT_LANG", None)
+            else:
+                os.environ["DEVKIT_LANG"] = old_dk
+
+    def test_v050_small_repo_hints_and_post_answer_safety_nets(self):
+        refs = self.dk._m("refs")
+        cl = self.dk._m("claims")
+        # Small repo suppresses heavy structure/plan boilerplate but keeps direct symbol_refs uses hint
+        self.assertIsNone(refs.hint("프로젝트 전체 구조 분석하고 개선 계획 세워줘", set(), small_repo=True))
+        self.assertIsNotNone(refs.hint("PlayCreakSound를 지워도 돼?", set(), small_repo=True))
+
+        # Post-answer safety net: stage order break + unverified engine lifecycle bug
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            self._init_git(r)
+            (r / "src").mkdir()
+            (r / "src/Base.h").write_text("struct FBase {};\n", encoding="utf-8")
+            (r / "src/User.cpp").write_text('#include "Base.h"\nFBase G;\n', encoding="utf-8")
+            self._commit_all(r)
+            cfg = self.dk._m("config").load(r)
+            opened = cl.Opened()
+            bad_plan = (
+                "### 단계 1 - 기반 삭제\n- 삭제할 파일: `src/Base.h`\n\n"
+                "### 단계 2 - 소비자 삭제\n- 삭제할 파일: `src/User.cpp`\n\n"
+                "추가 버그: DeathDestory에서 AActor::EndPlay가 두 번 호출됩니다.\n"
+            )
+            note = cl.note(bad_plan, r, cfg, opened, whole=False, seconds=5.0)
+            self.assertIsNotNone(note)
+            self.assertIn("Base.h", note)
+            self.assertIn("EndPlay", note)
+
+            # Once engine source lookup is recorded, lifecycle warning disappears
+            opened.call("mcp__unreal_rag__unreal_symbol_lookup", {"query": "AActor::EndPlay"}, str(r))
+            note2 = cl.note(bad_plan, r, cfg, opened, whole=False, seconds=5.0)
+            self.assertNotIn("EndPlay", note2 or "")
+            # Small plain C++ repo IS small; adding .uproject makes it non-small
+            self.assertTrue(self.dk._is_small_repo(r))
+            (r / "Demo.uproject").write_text('{"EngineAssociation": "5.8"}\n', encoding="utf-8")
+            self._commit_all(r)
+            self.dk._repo_size_cache.clear()
+            self.assertFalse(self.dk._is_small_repo(r))
+
+    def test_v050_quick_4section_draft_and_bundled_calculator(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = Path(td)
+            self._init_git(r)
+            (r / "src").mkdir()
+            (r / "src/app.py").write_text("def run():\n    return 42\n", encoding="utf-8")
+            self._commit_all(r)
+            quick = (
+                "# Quick Plan\n"
+                "## 1. 목표\nreturn 43\n"
+                "## 2. 근거\n- `src/app.py:2 >> return 42`\n"
+                "## 3. 단계\n### S1. 수정\n- 파일: `src/app.py`\n- 바꾸는 것: 43 반환\n- 확인: `python -m unittest`\n"
+                "## 4. 위험\n없음\n"
+            )
+            res = json.loads(self.dk._plan_check({"action": "draft", "text": quick, "repo": str(r)}))
+            self.assertTrue(res["ok"], res)
+        calc_res = json.loads(self.calc._handle({"expression": "sqrt(3^2 + 4^2)"}))
+        self.assertTrue(calc_res["ok"])
+        self.assertEqual(calc_res["result"], 5)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ if (-not $FromRepo) {
         Copy-Item $src (Join-Path $pkg $n) -Recurse
         Get-ChildItem (Join-Path $pkg $n) -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
         Get-ChildItem (Join-Path $pkg $n) -Recurse -File -Include "*.pyc", "*.tmp" | Remove-Item -Force
+        Remove-Item (Join-Path $pkg "$n\installed_lang") -Force -ErrorAction SilentlyContinue
         $own = Join-Path $pkg "$n\settings.json"
         if (Test-Path $own) { Remove-Item $own -Force }
     }

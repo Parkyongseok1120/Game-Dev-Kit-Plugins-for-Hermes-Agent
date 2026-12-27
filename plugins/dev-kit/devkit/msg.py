@@ -41,6 +41,14 @@ M = {
     "gate.deltype.more": ("에셋이 쓰는 지운 타입 %d개 더: %s", "%d more removed types that assets use: %s"),
     "gate.deltype.late": ("지운 타입(%s)을 에셋이 쓰는지 끝까지 확인하지 못했다: 에셋 %d/%d개를 못 읽었다. 통과한 것이 아니다. 이 호출로 확인한다: %s",
                           "Whether assets use the removed types (%s) was not fully checked: %d of %d assets were not read. This is not a pass. Check with: %s"),
+    "gate.deltype.unity": ("지운 Unity 스크립트 %s (GUID %s), 에셋·씬·프리팹 %d개가 아직 참조한다: %s. 지우면 에디터에서 Missing Script가 된다.",
+                           "Removed Unity script %s (GUID %s) is still referenced by %d assets/scenes/prefabs: %s. Removing it leaves Missing Script errors."),
+    "gate.deltype.unity.fix": ("해당 프리팹·씬·ScriptableObject에서 컴포넌트를 떼거나 새 스크립트로 교체한 뒤 저장한다.",
+                               "Remove or replace the script component on those prefabs/scenes/assets and re-save."),
+    "gate.deltype.godot": ("지운 Godot 스크립트 %s, 씬·리소스·project.godot %d개가 아직 참조한다: %s.",
+                           "Removed Godot script %s is still referenced by %d scenes/resources/project.godot: %s."),
+    "gate.deltype.godot.fix": ("해당 .tscn/.tres/project.godot의 참조(res://·uid://·class_name·autoload)를 함께 정리한다.",
+                               "Update or remove those res://, uid://, class_name, or autoload references."),
     "gate.conflict": ("병합 충돌 표시가 남아 있다.", "A merge conflict marker is left in the file."),
     "gate.conflict.fix": ("충돌을 풀고 표시 줄을 지운다.", "Resolve the conflict and delete the marker lines."),
     "gate.secret": ("비밀값(개인 키나 토큰) 형태의 글자가 들어갔다.", "Text shaped like a secret (a private key or a token) was added."),
@@ -660,6 +668,10 @@ M = {
     "claims.assets.late": ("에셋 확인 안 끝남: 에셋 %d/%d개를 읽지 못해 타입 %d개는 에셋이 쓰는지 모른다. 이 호출로 확인한다: %s",
                            "Assets not fully checked: %d of %d could not be read in time, so for %d types it is unknown whether assets use them. Check with: %s"),
     "claims.code": ("`%s`: 안 쓰인다고 했지만 코드에서 쓴다. %s", "`%s` is called unused, but code uses it: %s"),
+    "claims.delorder": ("단계별 삭제 순서 깨짐 위험(%d건): %s. 단계마다 빌드한다면 의존 순서를 조정하거나 마지막에 한 번 빌드한다.",
+                        "Stage-by-stage removal order may break intermediate builds (%d): %s. Reorder dependencies or build once after removing all."),
+    "claims.engine": ("엔진 라이프사이클/내부 동작(%s)을 문제 근거로 들었지만 이 대화에서 설치된 엔진 소스를 조회한 기록이 없다. 실제 엔진 구현을 확인한 뒤 단정한다.",
+                      "Engine lifecycle/internal behavior (%s) is cited as a bug basis, but no installed engine source lookup was recorded in this conversation. Verify the engine implementation first."),
     "answer.unchecked": ("**[dev-kit]** code-review의 검토문 검사(`review check`)를 돌리지 않은 답이다. 확신도와 \"없다\"는 주장은 확인되지 않았다.",
                          "**[dev-kit]** This answer did not go through code-review's `review check`: its confidence levels and \"unused/none\" claims are not verified."),
     "answer.failed": ("**[dev-kit]** 검토문 검사(`review check`)에 고칠 것이 남은 채 끝난 답이다.",
@@ -766,6 +778,8 @@ M = {
     "delorder.assets.none": ("지울 타입을 쓰는 에셋: 없음 (에셋·데이터 파일 %d개 검사)", "Assets that use the types: none (%d asset/data files checked)"),
     "delorder.outside": ("목록 밖에서 쓰는 파일 %d개. 지우기 전에 고치거나, 목록에 넣는다:", "%d files outside the list use them. Change them before the removal, or add them to the list:"),
     "delorder.outside.none": ("목록 밖에서 쓰는 코드: 없음", "Code outside the list that uses them: none"),
+    "delorder.dynamic": ("문자열·리플렉션으로 부르는 의심 위치 %d건 (빌드는 통과해도 실행 중 실패할 수 있다):",
+                         "%d suspected reflection/string-lookup uses outside the list (builds may pass but fail at runtime):"),
     "delorder.twice": ("목록 밖에도 같은 이름의 타입이 있는 %d개는 include로 이어진 파일만 셌다: %s", "%d types also exist outside the list; for them only files that include the removed ones were counted: %s"),
     "delorder.order": ("지우는 순서 (같은 번호 안은 순서가 상관없고, [ ]로 묶은 파일은 서로 써서 한 단계에서 함께 지운다):",
                        "Order of removal (any order inside a number; files in [ ] use each other and go in one step):"),
@@ -811,13 +825,17 @@ M = {
                             "Tools for when you need them: every use of several names at once, in code, tests and assets (the evidence for \"unused\" and \"duplicate\"): %s. "
                             "What changing one name touches: %s. If a tool is not there in this conversation, search as usual."),
     "refs.hint.plan": ("[dev-kit] 계획에는 문제마다 고친 뒤 그 피해가 사라졌는지 확인하는 방법을 적는다(로그만 늘리면 피해는 남는다). \"검색해서 0건이면 진행\" 같은 단계를 넣으면, "
-                       "있는 게 확실한 이름 하나로 그 검색이 되는지 먼저 보게 한다. 엔진이나 라이브러리 함수의 동작이 근거인 버그는 설치된 소스에서 그 함수를 열어 확인하고, 그 파일의 절대 경로와 줄을 함께 적는다. 확인하지 못했으면 그렇게 적는다.",
+                       "있는 게 확실한 이름 하나로 그 검색이 되는지 먼저 보게 한다. 엔진이나 라이브러리 함수의 동작이 근거인 버그는 설치된 소스에서 그 함수를 열어 확인하고, 그 파일의 절대 경로와 줄을 함께 적는다. 확인하지 못했으면 그렇게 적는다. "
+                       "단계별 계획을 답하기 전에 plan_check({\"draft\": \"<초안>\"})로 인용·에셋·삭제 순서를 한 번 검증한다.",
                        "[dev-kit] For every problem in the plan, say how to see that its harm is gone after the fix (more logging alone leaves the harm). A step like \"search, and go on when there are 0 hits\" "
-                       "must first show that the same search finds a name that is surely there. When a bug rests on how an engine or library function behaves, open that function in the installed source and give the absolute path and line with it. If you could not check it, say so."),
+                       "must first show that the same search finds a name that is surely there. When a bug rests on how an engine or library function behaves, open that function in the installed source and give the absolute path and line with it. If you could not check it, say so. "
+                       "Before posting a multi-step plan, validate citations, asset uses, and removal order once with plan_check({\"draft\": \"<draft>\"})."),
     "refs.hint.remove": ("[dev-kit] 코드를 지우기 전에 쓰는 곳을 확인한다. 여러 이름을 한 번에, 코드·테스트·에셋까지: %s. 폴더째 지울 때는 그 안의 정의를 밖에서 쓰는 곳: %s. "
-                         "에셋이 쓰는 타입을 지우면 빌드는 통과해도 에셋이 깨진다. 지울 것이 정해지면 계획을 쓰기 전에 모두 한 번에 넘겨 목록 밖에서 쓰는 곳과 지우는 순서를 받는다: %s.",
+                         "에셋이 쓰는 타입을 지우면 빌드는 통과해도 에셋이 깨진다. 지울 것이 정해지면 계획을 쓰기 전에 모두 한 번에 넘겨 목록 밖에서 쓰는 곳과 지우는 순서를 받는다: %s. "
+                         "단계별 삭제 계획을 썼다면 답하기 전에 plan_check({\"draft\": \"<초안>\"})로 삭제 순서를 검증한다.",
                          "[dev-kit] Before removing code, check what uses it. Several names at once, in code, tests and assets: %s. For a whole folder, what outside uses the definitions inside: %s. "
-                         "Removing a type that assets use breaks those assets even when the build passes. Once it is clear what goes, pass all of it in one call before writing the plan, for what outside uses it and the order of removal: %s."),
+                         "Removing a type that assets use breaks those assets even when the build passes. Once it is clear what goes, pass all of it in one call before writing the plan, for what outside uses it and the order of removal: %s. "
+                         "After drafting a staged removal plan, validate the removal order once with plan_check({\"draft\": \"<draft>\"})."),
     "refs.some.partial": ("결론: %s 참조 있음. 위에 적은 대로 검사하지 못한 곳이 있어, 더 있을 수 있다.", "Conclusion: %s is referenced. The places named above were not checked, so there may be more."),
     "refs.some": ("결론: %s 참조 있음. 위 목록이 전부다.", "Conclusion: %s is referenced; the list above is all of it."),
     "state.toplevel": ("(함수 밖)", "(outside any function)"),
@@ -886,6 +904,25 @@ M = {
     "review.c.fix": ("고칠 것 %d개 (검토문을 고친 뒤 review check를 다시 실행한다. 증거를 못 대면 확신도를 내리거나 5절로 옮긴다):",
                      "%d things to fix (fix the review, then run review check again. Lower the confidence or move it to section 5 when you cannot show evidence):"),
     "review.c.pass": ("검사 통과: 항목마다 확인된 증거가 있고, 부정 주장에는 도구 기록이 있다.", "Check passed: every item has verified evidence and every negative claim has a tool record."),
+    # ---- engine profiles (i18n)
+    "prof.unreal.replicated": ("복제되는 속성 (UPROPERTY Replicated)", "Replicated property (UPROPERTY Replicated)"),
+    "prof.unreal.rpc": ("RPC (UFUNCTION Server/Client/NetMulticast)", "RPC (UFUNCTION Server/Client/NetMulticast)"),
+    "prof.unreal.bp": ("블루프린트에서 보이는 함수 (UFUNCTION Blueprint...)", "Blueprint-visible function (UFUNCTION Blueprint...)"),
+    "prof.unreal.prop": ("에디터·블루프린트·설정에서 보이는 속성 (UPROPERTY)", "Editor/Blueprint/Config property (UPROPERTY)"),
+    "prof.unreal.dorep": ("복제 등록 (DOREPLIFETIME)", "Replication registration (DOREPLIFETIME)"),
+    "prof.unreal.api": ("다른 모듈에 내보내는 선언 (*_API)", "Exported symbol across modules (*_API)"),
+    "prof.unity.serfield": ("인스펙터에 저장되는 필드 ([SerializeField])", "Inspector-serialized field ([SerializeField])"),
+    "prof.unity.sertype": ("직렬화되는 타입 ([Serializable])", "Serializable type ([Serializable])"),
+    "prof.unity.pubfield": ("인스펙터에 보이는 public 필드", "Inspector-visible public field"),
+    "prof.unity.rpc": ("네트워크 RPC·동기화 표시", "Network RPC / sync attribute"),
+    "prof.unity.note": ("유니티 프로젝트다. 테스트는 Unity -batchmode -runTests 명령을 PC의 에디터 경로와 함께 설정에 적는다.",
+                        "Unity project. Configure the test command with your local Unity Editor path (`Unity -batchmode -runTests`)."),
+    "prof.godot.export": ("인스펙터에 보이는 속성 (@export)", "Inspector-exposed property (@export)"),
+    "prof.godot.signal": ("시그널 (signal)", "Signal declaration (signal)"),
+    "prof.godot.class": ("전역 클래스 이름 (class_name)", "Global class name (class_name)"),
+    "prof.godot.rpc": ("네트워크 RPC (@rpc)", "Network RPC (@rpc)"),
+    "prof.godot.note": ("고도 프로젝트다. 테스트 명령(GUT, GdUnit 등)을 설정에 적는다.",
+                        "Godot project. Configure your test command (GUT, GdUnit, etc.) in settings."),
 }
 
 

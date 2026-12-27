@@ -1,10 +1,10 @@
-# Benchmarks (`OFF` · `v0.4.2` – `v0.4.5`)
+# Benchmarks (`OFF` · `v0.4.2` – `v0.5.0`)
 
 [한국어 실측 보고서 (Korean)](benchmarks.ko.md) · [English README](../README.md)
 
-On 2026-12-26 we ran a 20-run controlled comparison on a large Unreal Engine 5.8 C++ project (`JRPGMainGame`, 5,916 `.uasset`/`.umap` assets), testing plugin-`OFF` against `v0.4.2` through `v0.4.5` across four zero-hint tasks. This page also summarizes the 2026-12-25 `OFF` vs `ON` runs on two small test projects (`skyforge` and `skybag`) and direct tool micro-benchmarks from `v0.4.2` to `v0.4.3`+.
+On 2026-12-26 we ran a 20-run controlled comparison on a large Unreal Engine 5.8 C++ project (`JRPGMainGame`, 5,916 `.uasset`/`.umap` assets), testing plugin-`OFF` against `v0.4.2` through `v0.4.5` across four zero-hint tasks. On 2026-12-27 we added `v0.5.0` core regressions (`T1`, `T2`, `T4`), a small plain C++ repo `OFF` vs `v0.5.0` test, and live smoke runs for Unity, Godot, English (`-Lang en`), and `Gemma 4 12B`. This page also keeps the 2026-12-25 small-repo runs (`skyforge` and `skybag`) and `v0.4.2`→`v0.4.3`+ micro-benchmarks.
 
-At `v0.4.2`, slow asset scans and code-hiding output compression made the plugin bundle slower than `OFF` (5,228.5s vs 4,394.9s across the four tasks). Starting with `v0.4.3` (3,544.0s), faster header-only asset indexing and code-preserving compression reversed that gap, and bounded tool outputs plus coordinated indexing brought `v0.4.4` (3,020.0s) and `v0.4.5` (2,999.7s) down to **31.7% faster than `OFF`** and **42.6% faster than `v0.4.2`**. On a ~20-file C++ repo (`skybag`), however, `OFF` caught every hidden trap and passed all tests faster and with fewer tokens. The practical gains are concentrated in large Unreal repositories.
+At `v0.4.2`, slow asset scans and code-hiding output compression made the plugin bundle slower than `OFF` (5,228.5s vs 4,394.9s across the four tasks). Starting with `v0.4.3` (3,544.0s), faster header-only asset indexing and code-preserving compression reversed that gap, and bounded tool outputs plus coordinated indexing brought `v0.4.4` (3,020.0s) and `v0.4.5` (2,999.7s) down to **31.7% faster than `OFF`** and **42.6% faster than `v0.4.2`**. In `v0.5.0`, small-repo lightweight mode eliminated the small-C++ slowdown (`v0.5.0` 195.1s / 24,450 tokens vs `OFF` 192.1s / 29,758 tokens), and voluntary `plan_check` calls jumped from `0` across all five prior versions to `6` (`T1`) and `5` (`T2`) with zero false-positive post-answer warnings.
 
 ---
 
@@ -137,21 +137,50 @@ With plugins and skills disabled (`OFF`), the model was tested on a planning tas
 
 ---
 
-## 4. What Clearly Improved vs Remaining Limits
+## 4. `v0.5.0` Core Regressions & New Live Environments (2026-12-27)
+
+Verified on the same local stack (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL`, Hermes `v1.0.8`, UE 5.8, RTX 3090, `checkpoints.enabled=false`).
+
+### `JRPGMainGame` Core Regressions (`T1`, `T2`, `T4` — Verbatim Zero-Hint Prompts)
+
+| Task | Wall Time (vs `v0.4.5`) | Tools (`dev-kit` / `plan_check`) | Key Verified Outcome | Observed Variance / Limits |
+|---|---:|---:|---|---|
+| **`T1` Structure & Plan** | **575.3s** (-62.6s) | 63 (11 / **6**) | Checked installed UE 5.8 source (`SkeletalMeshComponent.cpp:3750-3752`) directly to prove `GetAnimInstance()` null dereference; caught 3 real gameplay bugs (death anim null deref, rematch state leak, `SynergyPointSubsystem` bind order); 24/24 citations in bounds (`plan_check` 27/27 pass), **0 false positives** | Still included the test branch's `.uproject` 5.7 vs `Target.cs` 5.8 gap as Issue 1 |
+| **`T2` Removal Plan** | **489.8s** (+92.1s) | 75 (9 / **5**) | One batched `code_impact(remove=...)` call + 5 `plan_check` runs produced a 7-stage, 49-file plan with **0 real `#include` stage breaks** and 8/8 valid citations. All `v0.4.5 T2` false alarms (`LocomotionComponent.h:5`, kept `Source/JRPG` files, `USkillComponent`) dropped to **0**; post-answer check accurately caught 1 real slip where the model listed game file `ThreatTypes.h` instead of plugin file `CombatThreatTypes.h` | Extra `plan_check` passes and 49 `read_file` calls took longer than `v0.4.5` (397.7s) while remaining 59.0% faster than `OFF` (1,193.3s) |
+| **`T4` Save Hardening** | **1,025.8s** (+2.4s) | 60 (0 / 0) | Unified all 4 save subsystems via `FJRPGSaveGameHelper`; passed independent Editor build (45.2s), Game build (122.3s), 104/104 asset loads (0 errors), and 5/5 tests. Locale-independent `[dev-kit API 힌트]` fired live twice on MSVC errors | On this single run the model omitted a `SAVG` header guard and removed its raw-byte corruption subcheck (disclosed honestly in its summary) |
+
+### Small Plain C++ Repo (`skybag`-style, 15 files, 0 game assets): `OFF` vs `v0.5.0`
+
+| Mode | Wall Time (Active) | Tool Calls | Prompt Tokens | 6 Hidden Traps | Notes |
+|---|---:|---:|---:|---:|---|
+| **`OFF`** | 192.1s (171.2s) | 24 | 29,758 | **6/6** | All plugins and skills disabled |
+| **`v0.5.0`** | **195.1s** (183.9s) | 25 | **24,450** | **6/6** | `small_repo_hints=auto` suppressed heavy `repo_map` boilerplate; matched `OFF` within 3s with 18% fewer prompt tokens |
+
+### Unity, Godot, English Install (`-Lang en`), and `Gemma 4 12B` Live Smokes
+
+| Scenario | Wall Time | Tools (`dev-kit`) | Outcome |
+|---|---:|---:|---|
+| **Unity sample** (`EnemyAI.cs` + `.cs.meta` GUID + `Boss.prefab`) | 135.7s | 17 (6) | `symbol_refs` and `code_impact` resolved `Boss.prefab` via `.cs.meta` GUID; model voluntarily passed `plan_check` and separated `UnusedHelper.cs` |
+| **Godot sample** (`loot_table.gd` + `.uid` + `chest.tscn` + `project.godot`) | 69.2s | 11 (0) | Separated `chest.tscn` (`ext_resource`/`uid://`) and `project.godot` `[autoload]` refs into a safe removal order |
+| **English live install** (`-Lang en`, `Demo.uproject` + `BP_Hero.uasset`) | 68.6s | 7 (2) | Caught `BP_Hero.uasset` ref; **0 Korean character leaks** in plugin contexts and `dev-kit` tool outputs |
+| **`Gemma 4 12B` 3-run smoke** (`gemma-4-12b-it-qat-q4_0`) | 61.6s / 47.8s / 49.0s | 3 / 8 / 8 | 3/3 completed without hangs and opened source files directly; run 2 still skipped `.uasset` checks and marked `AHero` safe to delete |
+
+---
+
+## 5. What Clearly Improved vs Remaining Limits
 
 ### Clearly Improved
 
-- **End-to-end speed on large Unreal repos:** Total model time across `T1`–`T4` on `JRPGMainGame` dropped from 73.2m (`OFF`) and 87.1m (`v0.4.2`) to 50.3m (`v0.4.4`) and **50.0m (`v0.4.5`)** (-31.7% vs `OFF`, -42.6% vs `v0.4.2`).
-- **Asset-coupled removal analysis and cleanup:** `T2` dropped from 1,193.3s (`OFF`) and 2,006.2s (`v0.4.2`) to 397.7s (`v0.4.5`); `T3` dropped from 1,345.2s (`OFF`) to 940.7s (`v0.4.5`).
-- **Build log compression and `.uasset` reference recall:** >50% lower time and tokens on noisy build logs (`skyforge`), 110,557→1,848 chars on long UE logs, and 9/9 vs 4/5 `.uasset` reference recall on `Door.h`.
-- **Automatic post-answer checks:** In both `v0.4.4` and `v0.4.5` `T2`, post-answer hooks caught two real line-symbol mismatches each plus unopened target files and asset-referenced types.
-- **Save corruption defense depth (`T4`):** `v0.4.3`–`v0.4.5` prevented the `SAVG` missing-header crash that `OFF` and `v0.4.2` left open, and `v0.4.5` implemented all five defense layers with 10/10 passing tests.
+- **End-to-end speed on large Unreal repos:** Total model time across `T1`–`T4` on `JRPGMainGame` dropped from 73.2m (`OFF`) and 87.1m (`v0.4.2`) to 50.3m (`v0.4.4`) and **50.0m (`v0.4.5`)** (-31.7% vs `OFF`, -42.6% vs `v0.4.2`). In `v0.5.0`, `T1` improved further to 575.3s (vs `v0.4.5`'s 637.9s).
+- **Voluntary `plan_check` usage and zero false-alarm precision (`v0.5.0`):** Voluntary `plan_check` calls rose from `0` across `OFF`–`v0.4.5` to `6` (`T1`), `5` (`T2`), and `1` (Unity smoke). All `v0.4.5 T2` false positives (`LocomotionComponent.h:5`, kept `Source/JRPG` files, `USkillComponent`) dropped to `0`, while post-answer verification caught a real `ThreatTypes.h` vs `CombatThreatTypes.h` slip.
+- **Small plain-repo slowdown eliminated (`v0.5.0`):** With `small_repo_hints=auto`, a 15-file plain C++ repo ran at 195.1s / 24,450 tokens vs `OFF` 192.1s / 29,758 tokens (both 6/6 traps), reversing the `v0.4.2` overhead.
+- **Multi-engine asset recall and build-log compression:** >50% lower time and tokens on noisy build logs (`skyforge`), 110,557→1,848 chars on long UE logs, Unreal `.uasset` recall (9/9 vs 4/5 on `Door.h`), plus live Unity `.cs.meta` GUID (`Boss.prefab`) and Godot `.tscn`/`project.godot` recall.
+- **Locale-independent MSVC hints & clean English mode (`v0.5.0`):** Compiler-code API hints fired twice on real MSVC errors during `T4`, and `-Lang en` produced 0 Korean leaks in live chat.
 
 ### Where Plugins Did Not Help or Limits Remain
 
-- **Small repos (~20 files):** In `skybag`, `OFF` already read every relevant file, caught every trap, passed every test, and ran faster with fewer tokens.
-- **`calculator` plugin:** When terminal Python is available, the model already uses Python accurately, leaving no measured gain from `calculator`.
-- **12B small models (`Gemma 4 12B`):** Structure guidance in `v0.4.3` caused `Gemma 4 12B` to open source files less often (dropping from 3/3 to 5/19). Adjusting the prompt restored 4/4 opens (with one stalled run), and 12B models remain outside the target scope.
-- **No voluntary `plan_check` calls without a prompt mention:** Across all five versions of `T2`, the model never invoked `plan_check` on its own, leaving four `#include` ordering breaks unfixed in `v0.4.4 T2`.
-- **Engine-internal hallucinations:** Even on `v0.4.5 T1`, the model falsely reported a double `EndPlay` bug without checking UE 5.8's `Actor.cpp` implementation.
-- **Sample size and untested areas:** The 20-run `JRPGMainGame` matrix is 1 run per version×task cell, so individual run variance (such as `v0.4.2 T4`'s 601s or topic choice in `T1`) is present. Live Unity/Godot sessions, live English sessions, and interactive gameplay testing have not been benchmarked yet.
+- **`calculator` plugin:** When terminal Python is available, the model already uses Python accurately (kept enabled by default for non-terminal surfaces).
+- **12B small models (`Gemma 4 12B`):** Although `v0.5.0` completed 3/3 smoke runs with no hangs and direct file reads, run 2 still missed a `.uasset` reference; 12B models remain outside the recommended target scope.
+- **Single-run model variance:** Even with the same prompt, `v0.4.5 T4` implemented all five save defense layers while `v0.5.0 T4` omitted the `SAVG` guard and raw-byte test on that run.
+- **Structural boundaries of static hooks:** `delete_guard`/`edit_guard` cannot intercept pre-existing script files, runtime-assembled paths, or compiled binaries; static reference/order analysis cannot replace the actual linker (`LNK2019`) or macro-constructed symbols.
+- **Untested areas:** Interactive in-editor gameplay QA and multi-trial statistical runs remain outside this suite.

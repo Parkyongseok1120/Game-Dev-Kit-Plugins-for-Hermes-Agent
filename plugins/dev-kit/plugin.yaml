@@ -1,5 +1,5 @@
 name: dev-kit
-version: "0.4.5"
+version: "0.5.0"
 requires_hermes: ">=1.0.0"
 description: >-
   Non-overlapping mechanical checks and game-dev safety rails for local-LLM coding: commit gate,
@@ -44,6 +44,10 @@ config_schema:
     type: string
     default: "on"
     description: "Cut long build logs down (code and search results stay) and summarize C++/UBT/MSVC/C# compiler errors and failed Unreal tests: on or off."
+  output_trim_profile:
+    type: string
+    default: "balanced"
+    description: "Preset for trim budgets: compact (4k/8k), balanced (8k/12k), or wide (16k/32k). Explicit numeric limits below override the preset."
   output_trim_chars:
     type: integer
     default: 8000
@@ -60,6 +64,10 @@ config_schema:
     type: integer
     default: 12000
     description: "Max characters returned by dev-kit tools (repo_map, code_impact, symbol_refs, shared_state) before trimming and saving full output."
+  small_repo_hints:
+    type: string
+    default: "auto"
+    description: "Skip heavy exploration/planning hints on small repos (<35 source files and <20 binary game assets): auto, on, or off."
   quicklint:
     type: string
     default: "on"

@@ -115,8 +115,8 @@ for p in "${SELECTED[@]}"; do
   cp -R "$SRC_PLUGINS/$p" "$DST"
   find "$DST" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
   echo "Installed plugin: $p"
-  if [[ "$p" == "dev-kit" ]]; then
-    printf '%s' "$LANG_ARG" > "$DST/installed_lang"      # the kit speaks this language (its own setting still wins)
+  if [[ "$p" == "dev-kit" || "$p" == "fresh-facts" || "$p" == "unreal-autoindex" ]]; then
+    printf '%s' "$LANG_ARG" > "$DST/installed_lang"      # plugins speak this language (their own setting still wins)
   fi
   SHARED="$HERMES_HOME_ARG/toolkit/hcalc.py"
   if [[ "$p" == "calculator" && -f "$SHARED" ]]; then    # the calculator prefers this shared copy: an old one would stay in use

@@ -88,7 +88,7 @@ def _surface(prof, path: str, lines: list, no: int) -> list:
     out = []
     for rx, label in (getattr(prof, "SURFACE", ()) if prof is not None else ()):
         if any(re.search(rx, x) for x in near):
-            out.append(label)
+            out.append(t(label))
     line = lines[no - 1] if 0 < no <= len(lines) else ""
     for rx, key in GENERAL_SURFACE:
         if re.search(rx, line) or (key == "general.serial" and any(re.search(rx, x) for x in near)):

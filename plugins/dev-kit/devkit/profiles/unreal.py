@@ -14,13 +14,13 @@ CHECK_INCLUDES = False
 ENTRY_HINTS = ("*.uproject", "Source/*/*.Build.cs", "Source/*.Target.cs", "Plugins/*/*.uplugin")
 # marks that make a symbol part of what other code, Blueprints or the network see
 SURFACE = (
-    (r"\bUPROPERTY\s*\([^)]*\bReplicated(?:Using\s*=\s*\w+)?", "복제되는 속성 (UPROPERTY Replicated)"),
-    (r"\bUFUNCTION\s*\([^)]*\b(?:Server|Client|NetMulticast)\b", "RPC (UFUNCTION Server/Client/NetMulticast)"),
-    (r"\bUFUNCTION\s*\([^)]*\bBlueprint\w*", "블루프린트에서 보이는 함수 (UFUNCTION Blueprint...)"),
+    (r"\bUPROPERTY\s*\([^)]*\bReplicated(?:Using\s*=\s*\w+)?", "prof.unreal.replicated"),
+    (r"\bUFUNCTION\s*\([^)]*\b(?:Server|Client|NetMulticast)\b", "prof.unreal.rpc"),
+    (r"\bUFUNCTION\s*\([^)]*\bBlueprint\w*", "prof.unreal.bp"),
     (r"\bUPROPERTY\s*\([^)]*\b(?:EditAnywhere|EditDefaultsOnly|VisibleAnywhere|BlueprintReadWrite|BlueprintReadOnly|Config|SaveGame)\b",
-     "에디터·블루프린트·설정에서 보이는 속성 (UPROPERTY)"),
-    (r"\bGetLifetimeReplicatedProps\b|\bDOREPLIFETIME\w*\s*\(", "복제 등록 (DOREPLIFETIME)"),
-    (r"\b[A-Z0-9_]+_API\b", "다른 모듈에 내보내는 선언 (*_API)"),
+     "prof.unreal.prop"),
+    (r"\bGetLifetimeReplicatedProps\b|\bDOREPLIFETIME\w*\s*\(", "prof.unreal.dorep"),
+    (r"\b[A-Z0-9_]+_API\b", "prof.unreal.api"),
 )
 
 

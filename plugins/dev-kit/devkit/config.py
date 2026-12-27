@@ -36,12 +36,19 @@ DEFAULTS = {
     "edit_guard": "block",        # off | warn | approve | block: write_file truncation/placeholder & game-asset guard
     "delete_guard": "approve",    # off | warn | approve | block: a script on the command line deletes a whole folder (python -c rmtree)
     "output_trim": "on",          # off | on: trim long build logs + compiler error and failed test summary + loop/API hints
+    "output_trim_profile": "balanced",  # compact (4k/8k) | balanced (8k/12k) | wide (16k/32k)
     "output_trim_chars": 8000,    # output up to this many characters is never trimmed
     "output_trim_text_chars": 12000,  # code/search terminal outputs stay whole up to ~this size, then head/tail trimmed
     "output_trim_lines": 120,     # the most lines that stay of a trimmed log
     "tool_output_max_chars": 12000,   # max characters returned by dev-kit tools before head/tail trimming + saved log
+    "small_repo_hints": "auto",   # auto | on | off: skip heavy exploration hints on small repos (<35 source, <20 binary assets)
     "quicklint": "on",            # off | on: fast syntax check for game-dev files (.uproject/.uplugin/C++/C#/GD/.ps1) and missing includes
     "answer_check": "on",         # off | on: file:line in the final answer compared with the files; skipped review check named
+}
+TRIM_PROFILES = {
+    "compact": (4000, 8000, 80, 8000),
+    "balanced": (8000, 12000, 120, 12000),
+    "wide": (16000, 32000, 200, 24000),
 }
 TYPES = {k: type(v) for k, v in DEFAULTS.items() if v is not None}
 CHOICES = {
@@ -55,6 +62,8 @@ CHOICES = {
     "edit_guard": ("off", "warn", "approve", "block"),
     "delete_guard": ("off", "warn", "approve", "block"),
     "output_trim": ("off", "on"),
+    "output_trim_profile": ("compact", "balanced", "wide"),
+    "small_repo_hints": ("auto", "on", "off"),
     "quicklint": ("off", "on"),
     "answer_check": ("off", "on"),
 }
@@ -164,8 +173,9 @@ def set_host(fn) -> None:
     _host = fn
 
 
-HOST_KEYS = ("gate", "edit_guard", "delete_guard", "output_trim", "output_trim_chars", "output_trim_text_chars",
-             "output_trim_lines", "tool_output_max_chars", "quicklint", "answer_check", "lang", "unreal_engine")
+HOST_KEYS = ("gate", "edit_guard", "delete_guard", "output_trim", "output_trim_profile", "output_trim_chars",
+             "output_trim_text_chars", "output_trim_lines", "tool_output_max_chars", "small_repo_hints",
+             "quicklint", "answer_check", "lang", "unreal_engine")
 
 
 def load(repo=None, issues: list | None = None) -> dict:
@@ -185,15 +195,24 @@ def load(repo=None, issues: list | None = None) -> dict:
             if v is not None and v != "":
                 host[k] = v
         found.append(("Hermes", host))
+    explicit: set[str] = set()
     for where, data in found:
         for k, v in data.items():
             if k not in DEFAULTS or v is None and DEFAULTS[k] is not None:
                 continue
             try:
                 cfg[k] = clean(k, v)
+                explicit.add(k)
             except ValueError as exc:                  # one bad value must not switch a whole check off
                 if issues is not None:
                     issues.append(msg.t("cfg.ignored", k, short(json.dumps(v, ensure_ascii=False, default=str), 60), exc, where))
+    prof = cfg.get("output_trim_profile")
+    if prof in TRIM_PROFILES and prof != "balanced":
+        c_lim, t_lim, l_lim, tool_lim = TRIM_PROFILES[prof]
+        for k, val in (("output_trim_chars", c_lim), ("output_trim_text_chars", t_lim),
+                       ("output_trim_lines", l_lim), ("tool_output_max_chars", tool_lim)):
+            if k not in explicit:
+                cfg[k] = val
     resolved = resolve_lang(cfg.get("lang"))
     cfg["lang"] = resolved
     msg.set_lang(resolved)

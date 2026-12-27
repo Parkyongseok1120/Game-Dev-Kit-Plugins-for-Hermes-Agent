@@ -1,4 +1,4 @@
-"""calculator: exposes hcalc.py (hermes/toolkit, or the bundled copy) as the `calculator` tool."""
+"""calculator: exposes the bundled hcalc.py engine as the `calculator` tool."""
 
 from __future__ import annotations
 
@@ -6,13 +6,7 @@ import importlib.util
 import json
 import os
 
-# Engine: the shared toolkit copy when this PC has one (also used by the `hcalc` CLI), else the copy
-# bundled next to this file, so the plugin works on a PC that only got the plugin folder.
-_HERMES_HOME = os.environ.get("HERMES_HOME") or os.path.join(
-    os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local"), "hermes")
-_SHARED = os.path.join(_HERMES_HOME, "toolkit", "hcalc.py")
-_BUNDLED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hcalc.py")
-_ENGINE = _SHARED if os.path.isfile(_SHARED) else _BUNDLED
+_ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hcalc.py")
 
 
 def _load_engine():

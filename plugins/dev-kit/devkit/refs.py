@@ -24,15 +24,15 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import assetindex, config, fileuse, folder, impact, profiles, repomap
+from . import assetindex, config, fileuse, folder, godotrefs, impact, profiles, repomap, unityrefs
 from .gitio import run_git, state_dir
 from .lang import SKIP_DIRS, Lang, chain_at, code_mask, units_of
 from .msg import t
 from .util import Fail, read_json, say, short
 
 ASSET_EXTS = (".uasset", ".umap", ".asset", ".prefab", ".unity", ".mat", ".anim", ".controller", ".tscn", ".tres", ".scn",
-              ".res", ".pck", ".blend", ".fbx", ".json", ".ini", ".cfg", ".xml", ".yaml", ".yml", ".txt", ".md", ".csv")
-TEXT_ASSET = (".prefab", ".unity", ".mat", ".anim", ".controller", ".asset", ".tscn", ".tres", ".json", ".ini", ".cfg", ".xml",
+              ".res", ".pck", ".godot", ".blend", ".fbx", ".json", ".ini", ".cfg", ".xml", ".yaml", ".yml", ".txt", ".md", ".csv")
+TEXT_ASSET = (".prefab", ".unity", ".mat", ".anim", ".controller", ".asset", ".tscn", ".tres", ".godot", ".json", ".ini", ".cfg", ".xml",
               ".yaml", ".yml", ".txt", ".md", ".csv")
 SETTINGS = (".json", ".ini", ".cfg", ".xml", ".yaml", ".yml", ".txt", ".md", ".csv")       # looked through with the assets, but none
 ASSET_SKIP = (SKIP_DIRS - {"content", "packages", "external"}) | {".git"}     # Unreal keeps its assets in Content
@@ -231,9 +231,22 @@ def _left_out(repo: Path, missing: list) -> int:
     return len(set(missing) & {x[2:] for x in rows if x[:2] == "S "})
 
 
-def _asset_hits(repo: Path, files: list, words: list, full: bool = False, exact: bool = False) -> dict:
+def _engine_asset_probes(repo: Path, files: list, def_files: list) -> list:
+    """Extra asset lookup keys for Unity (.meta GUIDs) and Godot (res://, uid://)."""
+    if not def_files:
+        return []
+    out: list = []
+    if any(f.lower().endswith(".meta") for f in files):
+        out += unityrefs.guids_for_files(repo, files, def_files)
+    if godotrefs.project_prefix(files) is not None:
+        out += godotrefs.probes_for_files(repo, files, def_files)
+    return list(dict.fromkeys(out))
+
+
+def _asset_hits(repo: Path, files: list, words: list, full: bool = False, exact: bool = False, extra_probes: list | None = None) -> dict:
     """The same for one name and its spellings."""
-    return asset_search(repo, files, {"": words if exact else asset_words(words)}, full=full, exact=exact)[""]
+    probes = list(dict.fromkeys((words if exact else asset_words(words)) + list(extra_probes or ())))
+    return asset_search(repo, files, {"": probes}, full=full, exact=exact)[""]
 
 
 NO_ASSETS = {"hits": {}, "via": {}, "checked": 0, "skipped": 0, "packages": 0, "bodies": 0, "unread": 0}
@@ -250,8 +263,9 @@ def symbol_refs(repo: Path, cfg: dict, symbol: str, assets: bool = True, full: b
     files = shared.get("files") or _files(repo)
     low = word.lower()
     named = [f for f in files if low in os.path.basename(f).lower() and not repomap._skipped(f)]
-    asset = dict(NO_ASSETS) if not assets else shared["assets"][symbol] if shared else _asset_hits(repo, files, res["words"], full)
     def_files = set(res["def_files"])
+    extra = _engine_asset_probes(repo, files, sorted(def_files)) if assets and not shared else []
+    asset = dict(NO_ASSETS) if not assets else shared["assets"][symbol] if shared else _asset_hits(repo, files, res["words"], full, extra_probes=extra)
     member = re.compile(r"(?<![\w$])%s\s*::\s*~?\w+\s*\(" % re.escape(word))
     code, inside, members = [], [], []
     for p in res["places"]:
@@ -297,7 +311,8 @@ def path_refs(repo: Path, cfg: dict, target: str, assets: bool = True, full: boo
     data, files = repomap.load(repo, cfg), _files(repo)
     out = _path_names(repo, cfg, data, files, target, called)
     _path_uses(repo, data, files, out, impact._grep(repo, *out["words"]) if out["words"] else {}, {})
-    found = _asset_hits(repo, files, out["probe"], full, bool(out["plain"])) if out["probe"] and assets else None
+    extra = _engine_asset_probes(repo, files, out["inside"]) if assets else []
+    found = _asset_hits(repo, files, out["probe"], full, bool(out["plain"]) and not extra, extra_probes=extra) if (out["probe"] or extra) and assets else None
     return _path_result(repo, out, found)
 
 
@@ -486,10 +501,17 @@ def many(repo: Path, cfg: dict, targets: list, assets: bool = True, full: bool =
             symbols.append(target)
         except Fail as exc:
             rows[target] = {"mode": "error", "error": str(exc)}
-    groups = {s: asset_words(words[s]) for s in symbols}
-    groups.update({p: asset_words(r["probe"]) for p, r in paths.items() if r["probe"] and not r["plain"]})
+    groups = {}
+    for s in symbols:
+        sym_defs = [f for f, rows in data["defs"].items() for _, _, nm in rows if re.split(r"::|\.", nm)[-1] in words[s]]
+        extra = _engine_asset_probes(repo, files, sym_defs) if assets else []
+        groups[s] = list(dict.fromkeys(asset_words(words[s]) + extra))
+    for p, r in paths.items():
+        if r["probe"] and not r["plain"]:
+            extra = _engine_asset_probes(repo, files, r["inside"]) if assets else []
+            groups[p] = list(dict.fromkeys(asset_words(r["probe"]) + extra))
     found = asset_search(repo, files, groups, full=full) if assets and groups else {}
-    plain = {p: r["probe"] for p, r in paths.items() if r["plain"]}                   # "Idle" is an asset, "Idle_Run" another one
+    plain = {p: list(dict.fromkeys(r["probe"] + _engine_asset_probes(repo, files, r["inside"]))) for p, r in paths.items() if r["plain"]}
     if assets and plain:
         found = {**found, **asset_search(repo, files, plain, full=full, exact=True)}
     every = dict.fromkeys([w for s in symbols for w in words[s]] + [w for r in paths.values() for w in r["words"]])
@@ -659,10 +681,11 @@ def about(message: str) -> dict:
             "remove": bool(ASKS_REMOVE.search(message) or any(a in names or b in names for a, b in NAME_REMOVED.findall(message)))}
 
 
-def hint(message: str, seen: set | None = None) -> str | None:
+def hint(message: str, seen: set | None = None, *, small_repo: bool = False) -> str | None:
     """The ready calls for a question about the uses of a name, for a plan, for structural problems and for removing code
     (the tools are behind tool_search, so they are easily passed over). seen: the kinds this session has had already;
-    the general ones are shown once per session, the one with the names of this message every time."""
+    the general ones are shown once per session, the one with the names of this message every time.
+    small_repo: skip heavy exploration/planning boilerplate on small repos while keeping direct symbol_refs hints."""
     message = message or ""
     if message.lstrip().startswith("/"):              # a skill or a command: it brings its own instructions
         return None
@@ -671,6 +694,8 @@ def hint(message: str, seen: set | None = None) -> str | None:
     if names and ASKS_USES.search(message):
         args = {"target": names[0]} if len(names) == 1 else {"targets": names}
         return t("refs.hint", call_text(("symbol_refs", args)))
+    if small_repo:
+        return None
     asks = about(message)
     sample = names or [t("refs.hint.name", 1), t("refs.hint.name", 2)]
     plan = t("refs.hint.plan") if asks["plan"] and "plan" not in seen else ""

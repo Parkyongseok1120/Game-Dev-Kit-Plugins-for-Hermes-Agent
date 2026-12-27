@@ -14,7 +14,7 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from . import claims, deltypes, fileuse, folder, impact, profiles, refs, repomap
+from . import claims, deltypes, fileuse, folder, godotrefs, impact, profiles, refs, repomap, unityrefs
 from .lang import Lang, code_mask
 from .msg import t
 from .util import Fail, strip_dot
@@ -60,9 +60,18 @@ def needs(repo: Path, data: dict, gone) -> list:
     return out + _transitive_c(repo, data, gone, out) + _unresolved(repo, data, gone) + _by_name(repo, data, gone)
 
 
+MAX_TRANSITIVE_HOPS = 4
+_DYNAMIC_LOAD = re.compile(
+    r"\b(?:LoadClass|StaticLoadObject|StaticLoadClass|StaticFindObject|FindObject|FSoftClassPath|FSoftObjectPath|"
+    r"FClassFinder|FObjectFinder|Type\.GetType|Resources\.Load|AddComponent|SendMessage|ResourceLoader\.load|"
+    r"preload|load)\s*[<(]",
+    re.I,
+)
+
+
 def _transitive_c(repo: Path, data: dict, gone: set, direct: list) -> list:
-    """1-2 hop transitive C++ header type dependencies: user includes H1 (or H1 -> H2) which includes a removed header H,
-    and user uses a type defined exclusively in H. Catches code that breaks when H or the intermediate include goes."""
+    """Bounded (up to 4-hop, cycle-safe BFS) transitive C++ header type dependencies: user includes a header chain
+    reaching a removed header H, and uses a type defined exclusively in H."""
     gone_headers = [f for f in gone if _ext(f) in impact.HEADERS]
     if not gone_headers:
         return []
@@ -92,12 +101,21 @@ def _transitive_c(repo: Path, data: dict, gone: set, direct: list) -> list:
                 if is_h:
                     rev_headers[dep].add(user)
     direct_pairs = {(u, d) for u, _, deps, _ in direct for d in deps}
-    # candidate user -> set of removed headers reachable in 1-2 intermediate header hops
     cand_headers: dict[str, set[str]] = defaultdict(set)
     for h in header_types:
-        hop1 = rev_headers.get(h, set()) - {h}
-        hop2 = {m2 for m1 in hop1 for m2 in rev_headers.get(m1, set())} - {h} - hop1
-        for mid in hop1 | hop2:
+        visited = {h}
+        frontier = rev_headers.get(h, set()) - visited
+        reachable_mids: set[str] = set()
+        for _ in range(MAX_TRANSITIVE_HOPS):
+            if not frontier:
+                break
+            reachable_mids |= frontier
+            visited |= frontier
+            nxt: set[str] = set()
+            for mid in frontier:
+                nxt |= rev_headers.get(mid, set())
+            frontier = nxt - visited
+        for mid in reachable_mids:
             for user in rev_all.get(mid, ()):
                 if user != h and (user, h) not in direct_pairs and (repo / user).is_file():
                     cand_headers[user].add(h)
@@ -116,6 +134,26 @@ def _transitive_c(repo: Path, data: dict, gone: set, direct: list) -> list:
                     break
             if hit_line is not None:
                 out.append((user, hit_line, [h], True))
+    return out
+
+
+def _dynamic_refs(repo: Path, gone: set, names: list[str]) -> list[tuple[str, int, str]]:
+    """Detect string/reflection-based dynamic loads outside `gone` (LoadClass, Type.GetType, load('res://...'), etc.)."""
+    probes = sorted({n for n in names if len(n) > 3} | {deltypes.asset_name(n) for n in names if len(n) > 4}
+                    | {fileuse.stem(f) for f in gone if len(fileuse.stem(f)) > 3})[:200]
+    if not probes:
+        return []
+    out: list[tuple[str, int, str]] = []
+    seen: set[tuple[str, int]] = set()
+    for path, rows in sorted(impact._grep(repo, *probes).items()):
+        if path in gone or not repomap.language(path) or repomap._skipped(path):
+            continue
+        for no, text in rows:
+            if (path, no) not in seen and _DYNAMIC_LOAD.search(text) and re.search(r"""["'][^"'\n]+["']""", text):
+                seen.add((path, no))
+                out.append((path, no, text.strip()[:140]))
+                if len(out) >= 25:
+                    return out
     return out
 
 
@@ -475,15 +513,49 @@ def remove_impact(repo: Path, cfg: dict, given: list, until: float) -> dict:
             if p["path"] not in gone and (name not in twice or p["path"] in needing):      # another type of that name may be meant
                 outside[p["path"]].setdefault(p["line"], p["text"])
     prof = profiles.active(cfg, list(data["files"]))
-    if hits and getattr(prof, "NAME", "") == "Unreal":     # a name inside another name, or the same class of another module
+    pname = getattr(prof, "NAME", "")
+    all_files = refs._files(repo)
+    if hits and pname == "Unreal":     # a name inside another name, or the same class of another module
         real = claims.types_of_files(repo, files)
-        got = deltypes.asset_users(repo, refs._files(repo), {v[0]: (v[1], v[2], "") for v in real.values()}, until)
+        got = deltypes.asset_users(repo, all_files, {v[0]: (v[1], v[2], "") for v in real.values()}, until)
         hits = {n: [p for p in users if p not in gone] for n, users in got["users"].items()}
         hits = {n: users for n, users in hits.items() if users}
         skipped = max(skipped, got["unread"])
+    elif pname == "Unity":
+        gmap = unityrefs.load_guid_map(repo, all_files)
+        utargets = {os.path.basename(f): gmap[f] for f in files if f in gmap}
+        if utargets:
+            got = unityrefs.asset_users(repo, all_files, utargets, until)
+            for n, users in got["users"].items():
+                clean_u = [p for p in users if p not in gone]
+                if clean_u:
+                    hits[n] = sorted(set(hits.get(n, ())) | set(clean_u))
+            skipped = max(skipped, got["unread"])
+            checked = max(checked, got["of"])
+    elif pname == "Godot":
+        gtargets = {}
+        for f in files:
+            pr = godotrefs.probes_for_files(repo, all_files, [f])
+            if f.lower().endswith(".gd"):
+                try:
+                    pr += godotrefs.gd_classes_in("\n".join(impact._read(repo, f)))
+                except Exception:
+                    pass
+            if pr:
+                gtargets[os.path.basename(f)] = list(dict.fromkeys(pr))
+        if gtargets:
+            got = godotrefs.asset_users(repo, all_files, gtargets, until)
+            for n, users in got["users"].items():
+                clean_u = [p for p in users if p not in gone]
+                if clean_u:
+                    hits[n] = sorted(set(hits.get(n, ())) | set(clean_u))
+            skipped = max(skipped, got["unread"])
+            checked = max(checked, got["of"])
+    dynamic = _dynamic_refs(repo, gone, names)
     return {"files": files, "bad": bad, "by_type": by_type, "types": names[:MAX_TYPES], "left": names[MAX_TYPES:], "twice": sorted(twice),
             "outside": {f: sorted(x.items()) for f, x in sorted(outside.items())}, "needing": sorted(needing), "assets": hits, "settings": sorted(settings),
-            "checked": checked, "skipped": skipped, "rounds": order(rows, [f for f in files if repomap.language(f) or f.lower().endswith(MODULE)], data)}
+            "dynamic": dynamic, "checked": checked, "skipped": skipped,
+            "rounds": order(rows, [f for f in files if repomap.language(f) or f.lower().endswith(MODULE)], data)}
 
 
 def render(res: dict, limit: int = 35) -> str:
@@ -519,6 +591,10 @@ def render(res: dict, limit: int = 35) -> str:
             L.append("    " + t("map.more", len(rows) - limit))
     else:
         L.append(t("delorder.outside.none"))
+    if res.get("dynamic"):
+        L.append(t("delorder.dynamic", len(res["dynamic"])))
+        for f, no, text in res["dynamic"][:10]:
+            L.append("    %s:%d >> %s" % (f, no, text))
     if res["twice"]:
         L.append("  " + t("delorder.twice", len(res["twice"]), ", ".join(res["twice"][:8])))
     if res["rounds"]:

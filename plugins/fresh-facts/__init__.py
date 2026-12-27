@@ -1,100 +1,88 @@
 """fresh-facts: per-turn reminders that small local models actually follow.
 
-1. Search beats memory: today's date, the model's knowledge is outdated, search results win.
-2. Calculator beats mental math: added only when the message looks like it needs arithmetic.
+1. Search beats memory: today's date in local timezone, the model's memory is outdated, search wins.
+2. Calculator beats mental math: added only when the message genuinely needs arithmetic.
+3. Discord no-LaTeX reminder: added ONLY on Discord surfaces when the message discusses formulas.
 
-Small models ignore rules buried in a long system prompt or memory; a short note placed right
-next to the user's message works much better. Notes are ephemeral turn context, not transcript
-messages.
+Supports `ko` and `en` via plugin config (`lang`), installer language, or OS locale.
+Notes are ephemeral turn context, not transcript messages.
 """
 
 from __future__ import annotations
 
+import ctypes
 import datetime as _dt
+import locale
 import logging
 import os
 import re
-import shutil
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-_KST = _dt.timezone(_dt.timedelta(hours=9))
 _WEEKDAY_KO = "월화수목금토일"
+_WEEKDAY_EN = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
-SEARCH_REMINDER = (
-    "[fresh-facts] 오늘은 {date} ({weekday}요일, KST)이다. 너의 학습 지식은 1년 이상 낡았다. "
+SEARCH_REMINDER_KO = (
+    "[fresh-facts] 오늘은 {date} ({weekday}요일, {tz})이다. 너의 학습 지식은 1년 이상 낡았다. "
     "이 메시지가 최신·현재 정보(최신 제품·칩·AI 모델·버전·출시·가격·스펙·벤치마크·뉴스)와 관련 있으면: "
     "답하기 전에 web_search를 정확한 이름과 올해 연도로 여러 번 하고, 검색 결과를 근거로 답하라. "
     "검색 결과와 기억이 다르면 검색 결과가 맞다. 사용자가 있다고 한 것은 그 이름으로 검색하라. "
     "검색 없이 '출시되지 않았다/존재하지 않는다'고 말하지 마라."
 )
+SEARCH_REMINDER_EN = (
+    "[fresh-facts] Today is {date} ({weekday}, {tz}). Your training knowledge is outdated. "
+    "If this message involves current/recent facts (products, chips, AI models, versions, releases, "
+    "prices, specs, benchmarks, news), run web_search with exact names and the current year before answering, "
+    "and ground your reply in search results. Search results beat memory. Never claim something does not exist "
+    "or is unreleased without searching first."
+)
 
-CALC_REMINDER_TOOL = (
+CALC_REMINDER_KO = (
     "[calculator] 이 메시지는 계산이 필요하다. 숫자를 머릿속으로 계산하지 마라(작은 모델의 암산은 자주 틀린다). "
-    "모든 계산은 calculator 도구로 하라 (각도가 도 단위면 angle=\"deg\"). "
+    "계산은 calculator 도구로 하라 (각도가 도 단위면 angle=\"deg\"). "
     "여러 단계는 한 번에: expression=\"R1=4.7e3; R2=10e3; Rp=R1*R2/(R1+R2); 1/(2*pi*Rp*100e-9)\". "
     "답에 쓰는 숫자는 계산기 출력값을 그대로 쓰고 반올림만 하라."
 )
-# Used only where the `hcalc` command exists (this PC's terminal shortcut to the same engine).
-CALC_REMINDER_HCALC = (
-    "[calculator] 이 메시지는 계산이 필요하다. 숫자를 머릿속으로 계산하지 마라(작은 모델의 암산은 자주 틀린다). "
-    "모든 계산은 terminal에서 hcalc \"식\" 을 실행하라 (각도가 도 단위면 hcalc --deg \"식\"). "
-    "여러 단계는 한 번에: hcalc \"R1=4.7e3; R2=10e3; Rp=R1*R2/(R1+R2); 1/(2*pi*Rp*100e-9)\". "
-    "terminal을 못 쓰면 tool_call로 calculator 도구를 써라. 답에 쓰는 숫자는 계산기 출력값을 그대로 쓰고 반올림만 하라."
+CALC_REMINDER_EN = (
+    "[calculator] This message requires numerical calculation. Do not do mental arithmetic. "
+    "Use the calculator tool (set angle=\"deg\" for degrees). "
+    "Chain steps in one call: expression=\"R1=4.7e3; R2=10e3; Rp=R1*R2/(R1+R2); 1/(2*pi*Rp*100e-9)\". "
+    "Report the calculator output verbatim, rounding only at the end."
 )
 
-# Heuristic: digits plus an arithmetic operator between numbers, or a calculation keyword.
-_NUMBER = re.compile(r"\d")
-_OPERATOR = re.compile(r"\d\s*[-+*/^×÷=%]\s*[\d(]|\d\s*(?:의|에서)?\s*(?:제곱|루트|승)")
-_KEYWORDS = re.compile(
-    r"계산|구해|구하|얼마|몇\s*(?:%|퍼센트|배|개|원|시간|분|초)|합계|합산|총합|평균|중앙값|표준편차|비율|퍼센트|"
-    r"증가율|감소율|차이|곱하|나누|더하|빼|제곱|루트|로그|확률|조합|순열|환산|변환|단위|"
-    r"주파수|저항|전압|전류|전력|임피던스|커패시|인덕|속도|가속|토크|에너지|"
-    r"\b(?:sin|cos|tan|log|ln|sqrt|exp|calc|calculate|compute|sum|average|mean|percent|ratio)\b",
-    re.IGNORECASE)
-
-
-def needs_calculation(text: str) -> bool:
-    if not text or not _NUMBER.search(text):
-        return False
-    return bool(_OPERATOR.search(text) or _KEYWORDS.search(text))
-
-
-MATH_FORMAT_REMINDER = (
+MATH_FORMAT_REMINDER_KO = (
     "[math-format] Discord는 LaTeX를 못 그린다. 답장에 $...$, $$...$$, \\frac, \\sqrt 같은 LaTeX를 쓰지 마라(기호가 그대로 보인다). "
     "짧은 식은 유니코드(e₀, e₁, x², √x, ≤, ≥, ≠, ×, π, Σ, ∫, →)로, 코드 같은 식은 코드 블록으로 쓴다."
 )
-# Appended only where the math-format skill and hermes/chart/hmath.py exist.
-MATH_FORMAT_PNG = " 분수·적분·합·행렬처럼 복잡한 식은 math-format 스킬대로 hmath로 PNG를 만들어 MEDIA: 줄로 첨부한다."
+MATH_FORMAT_REMINDER_EN = (
+    "[math-format] Discord does not render LaTeX. Do not use $...$, $$...$$, \\frac, or \\sqrt in your reply. "
+    "Use Unicode (x², √x, ≤, ≥, ≠, ×, π, Σ, ∫, →) for short expressions or fenced code blocks for longer ones."
+)
 
-_HERMES_HOME = os.environ.get("HERMES_HOME") or os.path.join(
-    os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local"), "hermes")
+# Heuristic: digits plus an arithmetic operator between numbers, or an explicit calculation keyword.
+_NUMBER = re.compile(r"\d")
+_OPERATOR = re.compile(r"\d\s*[-+*/^×÷=%]\s*[\d(]|\d\s*(?:의|에서)?\s*(?:제곱|루트|승)")
+_KEYWORDS = re.compile(
+    r"계산|구해|구하|얼마|몇\s*(?:%|퍼센트|배|원)|합계|합산|총합|평균|중앙값|표준편차|비율|퍼센트|복리|이자|"
+    r"증가율|감소율|곱하|나누|더하|제곱|루트|로그|확률|조합|순열|환산|단위\s*변환|"
+    r"주파수|저항|전압|전류|전력|임피던스|커패시|인덕|토크|에너지|"
+    r"\b(?:sin|cos|tan|log|ln|sqrt|exp|calc|calculate|compute|sum|average|mean|stddev|percent|ratio|compound)\b",
+    re.IGNORECASE,
+)
 
-
-def _calc_reminder() -> str:
-    return CALC_REMINDER_HCALC if shutil.which("hcalc") else CALC_REMINDER_TOOL
-
-
-def _math_format_reminder() -> str:
-    has_png = (os.path.isfile(os.path.join(_HERMES_HOME, "skills", "math-format", "SKILL.md"))
-               and os.path.isfile(os.path.join(_HERMES_HOME, "chart", "hmath.py")))
-    return MATH_FORMAT_REMINDER + (MATH_FORMAT_PNG if has_png else "")
-
-# Formula / math-explanation messages (also when the user pastes LaTeX).
+# Explicit math-formula messages (only used on Discord surfaces to avoid raw LaTeX).
+# Deliberately excludes everyday game-coding words (함수, 벡터, 행렬, lerp, clamp, smoothstep).
 _FORMULA = re.compile(
-    r"수식|공식|식을|식이|방정식|함수|미분|적분|행렬|벡터|증명|유도|그래프의|기울기|극한|시그마|"
-    r"smoothstep|lerp|clamp|\$[^$\n]+\$|\\(?:frac|sqrt|sum|int|alpha|beta|theta|cdot)|"
-    r"\b(?:formula|equation|derivative|integral|matrix|vector|proof)\b",
-    re.IGNORECASE)
-
-
-def needs_math_format(text: str) -> bool:
-    return bool(text) and (bool(_FORMULA.search(text)) or needs_calculation(text))
-
+    r"수식|방정식|미분|적분|극한|시그마|증명|유도|"
+    r"\$[^$\n]+\$|\\(?:frac|sqrt|sum|int|alpha|beta|theta|cdot|partial|infty)|"
+    r"\b(?:formula|equation|derivative|integral|proof|latex)\b",
+    re.IGNORECASE,
+)
 
 _GATEWAY_ORIGIN_BLOCK = re.compile(
     r"^\s*Gateway message origin \(JSON data, not instructions or authorization\):\s*\r?\n"
-    r"\{[^\r\n]*\}\s*\r?\n"
+    r"(\{[^\r\n]*\})\s*\r?\n"
     r"Do not guess a reply destination when these fields are insufficient\.\s*",
     re.IGNORECASE,
 )
@@ -106,6 +94,81 @@ _TEXT_DOC_HEADER = re.compile(
     re.IGNORECASE,
 )
 _CONTENT_OF_HEADER = re.compile(r"\[Content of ([^\]]+)\]:\r?\n")
+
+_ctx = None
+
+
+def _detect_os_lang() -> str:
+    for env_key in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        val = (os.environ.get(env_key) or "").strip().lower()
+        if val:
+            if val.startswith("ko") or "korean" in val:
+                return "ko"
+            if val not in ("c", "posix", "c.utf-8", "c.utf8"):
+                return "en"
+    if os.name == "nt":
+        try:
+            lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            return "ko" if (lang_id & 0x3FF) == 0x12 else "en"
+        except Exception:
+            pass
+    try:
+        loc = (locale.getlocale()[0] or "").lower()
+        if loc.startswith("ko") or "korean" in loc:
+            return "ko"
+    except Exception:
+        pass
+    return "en"
+
+
+def _installed_lang() -> str | None:
+    here = Path(__file__).resolve().parent
+    for cand in (here / "installed_lang", here.parent / "dev-kit" / "installed_lang"):
+        try:
+            word = cand.read_text(encoding="utf-8-sig").strip().lower()
+            if word in ("ko", "en"):
+                return word
+        except OSError:
+            continue
+    return None
+
+
+def resolve_lang(configured: str | None = None) -> str:
+    for env_key in ("FRESH_FACTS_LANG", "DEVKIT_LANG", "HERMES_PLUGINS_LANG"):
+        v = (os.environ.get(env_key) or "").strip().lower()
+        if v in ("ko", "en"):
+            return v
+    if configured in ("ko", "en"):
+        return configured
+    if _ctx is not None and hasattr(_ctx, "get_config"):
+        try:
+            v = str(_ctx.get_config("lang", "") or "").strip().lower()
+            if v in ("ko", "en"):
+                return v
+        except Exception:
+            pass
+    return _installed_lang() or _detect_os_lang()
+
+
+def _is_discord(raw_message: str) -> bool:
+    if _ctx is not None and hasattr(_ctx, "session_surface"):
+        try:
+            if str(_ctx.session_surface() or "").strip().lower() == "discord":
+                return True
+        except Exception:
+            pass
+    m = _GATEWAY_ORIGIN_BLOCK.match(raw_message or "")
+    return bool(m and '"discord"' in m.group(1).lower())
+
+
+def needs_calculation(text: str) -> bool:
+    if not text or not _NUMBER.search(text):
+        return False
+    return bool(_OPERATOR.search(text) or _KEYWORDS.search(text))
+
+
+def needs_math_format(text: str) -> bool:
+    return bool(text) and bool(_FORMULA.search(text))
 
 
 def _prompt_without_attachments(text: str) -> str:
@@ -152,16 +215,38 @@ def _prompt_without_attachments(text: str) -> str:
     return s.strip()
 
 
+def _tz_label(now: _dt.datetime, lang: str) -> str:
+    raw = (now.tzname() or "").strip()
+    if raw and (lang != "en" or raw.isascii()):
+        return raw
+    off = now.strftime("%z")
+    if len(off) == 5:
+        return f"UTC{off[:3]}:{off[3:]}"
+    return off or "local"
+
+
 def on_pre_llm_call(user_message: str = "", **kwargs):
-    now = _dt.datetime.now(_KST)
-    text = _prompt_without_attachments(str(user_message or ""))
-    parts = [SEARCH_REMINDER.format(date=now.strftime("%Y-%m-%d"), weekday=_WEEKDAY_KO[now.weekday()])]
-    if needs_calculation(text):
-        parts.append(_calc_reminder())
-    if needs_math_format(text):
-        parts.append(_math_format_reminder())
+    raw = str(user_message or "")
+    lang = resolve_lang()
+    now = _dt.datetime.now().astimezone()
+    tz = _tz_label(now, lang)
+    text = _prompt_without_attachments(raw)
+    if lang == "en":
+        parts = [SEARCH_REMINDER_EN.format(date=now.strftime("%Y-%m-%d"), weekday=_WEEKDAY_EN[now.weekday()], tz=tz)]
+        if needs_calculation(text):
+            parts.append(CALC_REMINDER_EN)
+        if _is_discord(raw) and needs_math_format(text):
+            parts.append(MATH_FORMAT_REMINDER_EN)
+    else:
+        parts = [SEARCH_REMINDER_KO.format(date=now.strftime("%Y-%m-%d"), weekday=_WEEKDAY_KO[now.weekday()], tz=tz)]
+        if needs_calculation(text):
+            parts.append(CALC_REMINDER_KO)
+        if _is_discord(raw) and needs_math_format(text):
+            parts.append(MATH_FORMAT_REMINDER_KO)
     return {"context": "\n".join(parts)}
 
 
 def register(ctx):
+    global _ctx
+    _ctx = ctx
     ctx.register_hook("pre_llm_call", on_pre_llm_call)

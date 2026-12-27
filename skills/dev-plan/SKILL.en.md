@@ -18,6 +18,11 @@ It works with any language, engine or project, also outside a git repository. Al
 5. **Do not invent completion criteria.** They come from the task sheet, the issue or the user's words. If there are none, ask the user.
 6. **Write the plan in English,** unless the user writes in or asks for another language. Keep the section titles and numbers of the form. Keep code, identifiers, file paths, commands and quoted lines as they are.
 
+## Choosing Quick vs Full Path
+
+- **Quick plan (≤ 5 files, single module, focused bug fix):** Skip Step 1 (`plan new` file creation) and the full 8-section template. Read the target files directly, draft a compact 4-section plan (1. Goal & criteria, 2. Evidence `file:line >> text`, 3. Steps `### S1.` with `- Files:` / `- Change:` / `- Check:`, 4. Risks & unknowns), validate it once with `plan_check(draft="<draft>")`, and ask for approval.
+- **Full plan (multi-module refactor, bulk removal, architecture change, or task-ID gate registration):** Follow Steps 1–5 with the full 8-section template below.
+
 ## Step 1. Make the form
 
 First call the `plan_check` tool with `action="new"` and `title="<task ID or title>"` (add `repo=<absolute repository path>` when outside the repository). This avoids terminal checkpoint delays. Fall back to the terminal command only if the `plan_check` tool is unavailable.

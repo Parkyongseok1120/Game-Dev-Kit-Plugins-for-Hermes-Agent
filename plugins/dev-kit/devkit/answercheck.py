@@ -44,7 +44,8 @@ LONE = 100              # a bare number after "a.cpp:" or in "a.cpp(...)" below 
 FENCE = re.compile(r"^(```|~~~).*?^\1[ \t]*$", re.S | re.M)
 FILE = re.compile(r"(?<![\w./\\+@-])[\w./\\+@-]+\.(?:cpp|cc|cxx|hpp|h|c|cs|py|gd|js|ts|tsx|ini|json|uasset|umap)\b", re.A | re.I)
 NAME = re.compile(r"(?<![\w./\\:-])(?:[A-Za-z_]\w*(?:::|\.|->))*([A-Za-z_]\w{4,})(?![\w/\\]|\.[a-z]{1,4}\b)", re.A)
-SENTENCE = re.compile(r"(?<=[\w)`*])[.!?。](?=\s|$)|[;|]|\*\*")      # a name in another sentence belongs to something else
+SENTENCE = re.compile(r"(?<=[\w)`*])[.!?。](?=\s|$)|[;|]|\*\*|\s+[-—–]\s+")      # a name in another sentence or dash-separated clause belongs to something else
+_FILE_PARENS = re.compile(r"(?<![\w./\\+@-])[\w./\\+@-]+\.(?:cpp|cc|cxx|hpp|h|c|cs|py|gd|js|ts|tsx|ini|json|uasset|umap)\b[`*\"']*\s*\([^()\n]{0,200}\)", re.A | re.I)
 NEAR = 8                # lines around the cited ones that still count as "there"
 BODY = 120              # lines below a function's first line that still count as its body
 MAX_NAMES = 3           # names taken from each side of a citation, the closest ones
@@ -108,7 +109,7 @@ def _names(line: str, start: int, end: int, lo: int, hi: int, path: str) -> list
     stem = re.split(r"[/\\]", path)[-1].rsplit(".", 1)[0].lower()
     out = []
     for text, words in ((before, lambda x: x[-MAX_NAMES:]), (after, lambda x: x[:MAX_NAMES])):
-        text = re.sub(r"[/\\]", " ", FILE.sub(" ", text))
+        text = re.sub(r"[/\\]", " ", FILE.sub(" ", _FILE_PARENS.sub(" ", text)))
         near = [w for w in (x.group(1) for x in NAME.finditer(text))
                 if re.search(r"[a-z][A-Z]|_|[A-Z]{2}[a-z]", w)
                 and w.lower() not in (stem, "u" + stem, "a" + stem, "f" + stem, "s" + stem)]

@@ -32,21 +32,21 @@ if (-not $Plugins.Count -and $env:HERMES_PLUGINS_SELECT) {
 
 $PluginMeta = [ordered]@{
     "dev-kit" = @{
-        Version = "v0.4.5"
+        Version = "v0.5.0"
         Accent  = "#8B5CFF"
         Title   = @("개발 도우미", "Dev helper")
         Desc    = @("코드가 잘린 채 덮어써지거나 게임 에셋이 깨지는 걸 막고, 긴 빌드 에러를 핵심만 추려 줘요.", "Blocks truncated code and broken game assets, and sums up build errors.")
         Tip     = @("/dev handoff 라고 치면 하던 작업을 다음 대화로 넘겨요.", "Type /dev handoff to carry your current work into the next chat.")
     }
     "unreal-autoindex" = @{
-        Version = "v2.1"
+        Version = "v2.2"
         Accent  = "#5FE3F0"
         Title   = @("언리얼 자동 인식", "Unreal auto-detect")
         Desc    = @("대화에서 언리얼 프로젝트를 알아채고 엔진 소스까지 검색해서 답해요. 언리얼 4/5용.", "Spots Unreal projects in chat and searches the engine source. UE 4 and 5.")
         Tip     = @("'내 프로젝트에서 데미지 처리하는 곳 찾아줘'처럼 물어보세요.", "Try asking 'Find where my project handles damage'.")
     }
     "fresh-facts" = @{
-        Version = "v1.0"
+        Version = "v1.1"
         Accent  = "#F2661A"
         Title   = @("최신 정보 확인", "Fresh facts")
         Desc    = @("오늘 날짜를 알려 주고, 바뀌었을 만한 내용은 웹에서 먼저 찾아보게 해요.", "Gives today's date and checks the web first for things that change.")
@@ -69,7 +69,7 @@ $script:Lang = $Lang
 function Tx([string]$ko, [string]$en) { if ($script:Lang -eq "en") { $en } else { $ko } }
 function Pick($pair) { if ($script:Lang -eq "en") { $pair[1] } else { $pair[0] } }
 
-$KitVersion = "v0.4.5"   # 묶음 전체 버전 = 릴리즈 태그. 플러그인별 버전은 $PluginMeta
+$KitVersion = "v0.5.0"   # 묶음 전체 버전 = 릴리즈 태그. 플러그인별 버전은 $PluginMeta
 
 $DevKitSkills = [ordered]@{
     "bug-verdict"  = @("SKILL.md", "scripts\verdict_facts.py")
@@ -294,7 +294,7 @@ $InstallEngine = {
                     Remove-Item $keepDir -Recurse -Force -ErrorAction SilentlyContinue
                 }
                 Emit-Log ("COPY    plugins/" + $n)
-                if ($n -eq "dev-kit") {            # the kit speaks the language chosen here (its own setting still wins)
+                if ($n -in @("dev-kit", "fresh-facts", "unreal-autoindex")) {  # plugins speak the language chosen here (their own setting still wins)
                     [System.IO.File]::WriteAllText((Join-Path $dst "installed_lang"), $(if ($lang -eq "en") { "en" } else { "ko" }))
                 }
                 if ($n -eq "calculator") {         # the calculator prefers this shared copy, so an old one would stay in use

@@ -70,7 +70,8 @@ class TestInstallers(unittest.TestCase):
             self.assertTrue((self.home / "plugins" / name / "plugin.yaml").is_file(), name)
         self.assertFalse((self.home / "plugins/unreal-autoindex/ue/scripts/no_longer_there.py").exists(), "a file of the old version stayed")
         self.assertEqual((self.home / "toolkit" / "hcalc.py").read_bytes(), (ROOT / "plugins/calculator/hcalc.py").read_bytes())
-        self.assertEqual((self.home / "plugins/dev-kit/installed_lang").read_text(encoding="utf-8").strip(), lang)
+        for lp in ("dev-kit", "fresh-facts", "unreal-autoindex"):
+            self.assertEqual((self.home / "plugins" / lp / "installed_lang").read_text(encoding="utf-8").strip(), lang, lp)
         for s in SKILLS:
             want = ROOT / "skills" / s / ("SKILL.en.md" if lang == "en" else "SKILL.md")
             self.assertEqual((self.home / "skills" / s / "SKILL.md").read_bytes(), want.read_bytes(), s)

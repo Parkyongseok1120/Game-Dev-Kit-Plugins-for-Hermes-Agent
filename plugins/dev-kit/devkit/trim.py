@@ -33,7 +33,9 @@ _API_HALLUCINATION = re.compile(
     r"|has no attribute\s+['\"]|cannot import name\s+['\"]"
     r"|no member named\s+['\"]|is not a member of\s+['\"]|no matching member function"
     r"|cannot find symbol\b|Property '[^']+' does not exist on type\b"
-    r"|is not a function\b|unexpected keyword argument\b",
+    r"|is not a function\b|unexpected keyword argument\b"
+    r"|\b(?:fatal\s+)?error\s+(?:C2039|C2661|C3861|C2065|C2504|C1083|CS0117|CS0103|CS1061|E0599|E0425)\b"
+    r"|\bTS2339\b",
     re.IGNORECASE,
 )
 
