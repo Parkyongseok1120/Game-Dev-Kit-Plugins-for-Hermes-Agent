@@ -260,8 +260,12 @@ def check2(project: Path) -> dict:
         return out
     fr = _freshness_with_retry(target_index, project)
     state = (fr.get("projectStates") or [{}])[0]
-    out.update({"status": state.get("status") or fr.get("freshnessStatus") or "unknown",
-                "reason": state.get("reason") or fr.get("reason") or ""})
+    status = state.get("status") or fr.get("freshnessStatus") or "unknown"
+    reason = state.get("reason") or fr.get("reason") or ""
+    if status in {"stale", "unknown", "missing"} and not _project_engine_root(project):
+        out.update({"status": "unsupported", "reason": "engine_not_installed"})
+        return out
+    out.update({"status": status, "reason": reason})
     return out
 
 
